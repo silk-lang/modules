@@ -571,6 +571,21 @@ that yield -0, compared through `1 / x`.
   about 745 ms where it took 850, though the instruction count hardly moved (moves between
   registers cost next to nothing, a value's trip through a frame slot does).
 
+- **Fragile registers by register, and object payloads beside their slot.** The lowering
+  tells the allocator which fragile registers each instruction may change
+  (`Shortcuts.clobbers`, `x64_backend.fragileClobbers`): a `release`, a `check.shape`, a
+  `check.chain` and a field read at its key (or a copy of an earlier read) change r10 at
+  most, and a `release`'s helper call keeps the fragile registers live across it
+  (`liveFragile`). A value whose payload objectIn readers (field reads and writes, shape and
+  watched checks) take at least twice gets a shadow (`Shortcuts.shadows`): a raw register
+  copy of the payload, filled at its definition, which those readers take instead of a load
+  from the slot; a copy (a retain, a repeated read) shares its home's shadow. An add, a sub
+  or a product that overflows has written its result's register when it leaves, so the
+  values its exit reads (other than its operands, which the lowering keeps) live past it
+  and the result never takes one of their registers. DeltaBlue 2,393.7M to 2,392.3M, Richards
+  -0.9%: on a baseline frame only rbx, r14 and r15 survive the rest, and shadows compete
+  with integers for them.
+
 - **A branch jumps through an empty latch.** A branch whose fall-through block holds only
   a jump with no moves (a counted loop's latch, its poll taken in front) jumps straight to
   that jump's target on its true edge (`through`): one taken jump a turn where there were

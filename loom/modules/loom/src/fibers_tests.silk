@@ -1,0 +1,1207 @@
+//! Loom 2 L1 (Fibers) end-to-end tests: inline + WorkPool fibers, early-reply / cancel races,
+//! slot `latest`/`queue`/`Draining`/`DeliveringFinal`, parking `Shell` dialog dismiss, blocking
+//! `Io` detach, dangling handle warnings, `VirtualClock` timers, `Services` & `ErasedEnv`, and real
+//! worker port gating.
+import cancel { Cancel }
+import cx { Cx, ErasedEnv, ServiceEnv, makeErasedEnv }
+import fibers {
+  DeliveredMessage,
+  FiberErr,
+  FiberScheduler,
+  Inbox,
+  Port,
+  PortQueue,
+  Services,
+  VirtualClock,
+  waitUntilWakeOrDeadline,
+}
+import handle { Handle }
+import io { Io }
+import pool { Pool, compute, computeYieldingBeforeParkForTest }
+import shell { PendingShellRequest, Shell }
+import silk.collections.list { List }
+import silk.concurrency.fiber { Fiber }
+import silk.concurrency.scheduler { Scheduler, TaskIdExhaustedError }
+import silk.concurrency.sync { Arc, Condition, Mutex }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { SpawnError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.i32
+import silk.num.usize
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+import silk.time.mark { Mark }
+import ui_transport.pool { PoolQos, WorkPool }
+
+// ---------------------------------------------------------------------------
+// Shared Messages & Synchronization Helpers
+// ---------------------------------------------------------------------------
+
+union TestMsg {
+  Done { id: i32, value: i32 },
+  Progress { value: i32 },
+  Text { value: String },
+  OptText { value: Option<String> },
+}
+
+impl Transferable for TestMsg {}
+
+struct GateState {
+  entered: usize,
+  opened: bool,
+  cancelledObserved: bool,
+  finished: usize,
+}
+
+impl Transferable for GateState {}
+
+struct Gate {
+  mutex: Arc<Mutex<GateState>>,
+  cond: Arc<Condition>,
+}
+
+impl Transferable for Gate {}
+
+impl Gate {
+  fn clone(self: &Self) -> Gate {
+    return Gate {
+      mutex: self.mutex.clone(),
+      cond: self.cond.clone(),
+    }
+  }
+}
+
+effect fn makeGate() -> Gate ! OutOfMemoryError ? &mut Allocator {
+  let mu = run Mutex<GateState>.make(GateState {
+    entered: 0,
+    opened: false,
+    cancelledObserved: false,
+    finished: 0,
+  })
+  let arcMu = run Arc<Mutex<GateState>>.make(move mu)
+  let cond = run Condition.make()
+  let arcCond = run Arc<Condition>.make(move cond)
+  return Gate { mutex: move arcMu, cond: move arcCond }
+}
+
+fn openGate(gate: &Gate) -> () {
+  let mut guard = gate.mutex.get().lock()
+  let st = guard.getMut()
+  st.opened = true
+  gate.cond.get().notifyAll()
+  drop guard
+  return ()
+}
+
+fn readGateEntered(gate: &Gate) -> usize {
+  let guard = gate.mutex.get().lock()
+  let entered = guard.get().entered
+  drop guard
+  return entered
+}
+
+fn readGateCancelledObserved(gate: &Gate) -> bool {
+  let guard = gate.mutex.get().lock()
+  let cancelled = guard.get().cancelledObserved
+  drop guard
+  return cancelled
+}
+
+fn waitGateEntered(gate: &Gate, target: usize) -> bool {
+  let mut guard = gate.mutex.get().lock()
+  let mut spins: usize = 0
+  while guard.get().entered < target && spins < 400 {
+    drop gate.cond.get().waitTimeout(&mut guard, 5_000_000)
+    spins = spins + 1
+  }
+  let ok = guard.get().entered >= target
+  drop guard
+  return ok
+}
+
+fn waitGateFinished(gate: &Gate, target: usize) -> bool {
+  let mut guard = gate.mutex.get().lock()
+  let mut spins: usize = 0
+  while guard.get().finished < target && spins < 400 {
+    drop gate.cond.get().waitTimeout(&mut guard, 5_000_000)
+    spins = spins + 1
+  }
+  let ok = guard.get().finished >= target
+  drop guard
+  return ok
+}
+
+struct PortGatePayload {
+  gate: Gate,
+  port: Port<TestMsg>,
+  tag: i32,
+  postGateTag: i32,
+  retVal: i32,
+}
+
+impl Transferable for PortGatePayload {}
+
+// Ignores cancel intentionally so Draining & Io-detach hold until test releases gate.
+fn nonCancellingGateWorker(gate: Gate, cancel: &Cancel) -> i32 {
+  let mut guard = gate.mutex.get().lock()
+  let enterSt = guard.getMut()
+  enterSt.entered = enterSt.entered + 1
+  gate.cond.get().notifyAll()
+  while !guard.get().opened {
+    drop gate.cond.get().waitTimeout(&mut guard, 5_000_000)
+  }
+  let st = guard.getMut()
+  if cancel.isRequested() {
+    st.cancelledObserved = true
+  }
+  st.finished = st.finished + 1
+  gate.cond.get().notifyAll()
+  drop guard
+  return 101
+}
+
+fn cancellableGateWorker(gate: Gate, cancel: &Cancel) -> i32 {
+  let mut guard = gate.mutex.get().lock()
+  let enterSt = guard.getMut()
+  enterSt.entered = enterSt.entered + 1
+  gate.cond.get().notifyAll()
+  while !guard.get().opened && !cancel.isRequested() {
+    drop gate.cond.get().waitTimeout(&mut guard, 2_000_000)
+  }
+  let st = guard.getMut()
+  if cancel.isRequested() {
+    st.cancelledObserved = true
+  }
+  st.finished = st.finished + 1
+  gate.cond.get().notifyAll()
+  drop guard
+  return 202
+}
+
+fn portAndGateWorker(payload: PortGatePayload, cancel: &Cancel) -> i32 {
+  let PortGatePayload { gate, port, tag, postGateTag, retVal } = move payload
+  port.send(TestMsg.Progress { value: tag })
+  let mut guard = gate.mutex.get().lock()
+  let enterSt = guard.getMut()
+  enterSt.entered = enterSt.entered + 1
+  gate.cond.get().notifyAll()
+  while !guard.get().opened {
+    drop gate.cond.get().waitTimeout(&mut guard, 5_000_000)
+  }
+  let st = guard.getMut()
+  if cancel.isRequested() {
+    st.cancelledObserved = true
+  }
+  st.finished = st.finished + 1
+  gate.cond.get().notifyAll()
+  drop guard
+  if postGateTag >= 0 {
+    port.send(TestMsg.Progress { value: postGateTag })
+  }
+  return retVal
+}
+
+effect fn stepUntilInboxMessage(
+  scheduler: &mut FiberScheduler,
+  clock: &mut VirtualClock,
+  inbox: &Inbox<TestMsg>,
+  maxSpins: usize,
+) -> Option<DeliveredMessage<TestMsg>> ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut spins: usize = 0
+  while spins < maxSpins {
+    drop run scheduler.step(&mut clock.*, 32)
+    if let Option<DeliveredMessage<TestMsg>>.Some { value } = inbox.takeNextLive() {
+      return Option<DeliveredMessage<TestMsg>>.Some { value: move value }
+    }
+    drop scheduler.waiter().waitTimeout(5_000_000)
+    spins = spins + 1
+  }
+  drop run scheduler.drainExternalEvents()
+  return inbox.takeNextLive()
+}
+
+effect fn stepUntilSlotDone(
+  scheduler: &mut FiberScheduler,
+  clock: &mut VirtualClock,
+  ownerId: u64,
+  slot: string,
+  maxSpins: usize,
+) -> bool ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut spins: usize = 0
+  while spins < maxSpins {
+    drop run scheduler.step(&mut clock.*, 32)
+    if !scheduler.isRunning(ownerId, slot) && !scheduler.isDraining(ownerId, slot) {
+      return true
+    }
+    drop scheduler.waiter().waitTimeout(5_000_000)
+    spins = spins + 1
+  }
+  return !scheduler.isRunning(ownerId, slot) && !scheduler.isDraining(ownerId, slot)
+}
+
+effect fn stepUntilPendingShell(
+  scheduler: &mut FiberScheduler,
+  clock: &mut VirtualClock,
+  maxSpins: usize,
+) -> Option<PendingShellRequest> ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut spins: usize = 0
+  while spins < maxSpins {
+    drop run scheduler.step(&mut clock.*, 32)
+    let mut pending = run scheduler.shellCoordinator().pendingRequests()
+    if pending.length() > 0 {
+      return Option<PendingShellRequest>.Some { value: pending.remove(0) }
+    }
+    drop scheduler.waiter().waitTimeout(2_000_000)
+    spins = spins + 1
+  }
+  return Option<PendingShellRequest>.None
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: l1SpawnDeliversFinalMessage
+// ---------------------------------------------------------------------------
+
+effect fn performCountTask(counter: Shared<usize>) -> () ! FiberErr {
+  Shared<usize>.withMut<()>(&counter, |v: &mut usize| -> () {
+    v.* = v.* + 1
+    return ()
+  })
+  return ()
+}
+
+effect fn spawnTimerTask() -> TestMsg ! FiberErr ? &mut MonotonicClock | &mut Allocator {
+  run MonotonicClock.waitFor(50_000_000)
+  return TestMsg.Text { value: run String.copy("spawned-ok") }
+}
+
+effect fn test1Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let perfCount = run Shared<usize>.make(0)
+  let perfClone = Shared<usize>.clone(&perfCount)
+
+  let mut cx = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx.perform(performCountTask(move perfClone))
+  cx.spawn(spawnTimerTask())
+  drop run cx.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  let ranCount = Shared<usize>.with<usize>(&perfCount, |v: &usize| -> usize { return v.* })
+  run Testing.expect(ranCount == 1, "perform executes side effect")
+  let beforeTimer = inbox.takeNextLive()
+  run Testing.expect(beforeTimer.isNone(), "timer spawn waits until virtual clock advances")
+  let dueOpt = scheduler.nextDeadline()
+  run Testing.expect(dueOpt.isSome(), "timer arms nextDeadline")
+
+  // `waitUntilWakeOrDeadline` respects immediate deadline without waking before due, unless virtual clock advances.
+  let wokeEarly = waitUntilWakeOrDeadline(
+    scheduler.waiter(),
+    clock.mark,
+    Option<Mark>.Some { value: clock.mark },
+  )
+  run Testing.expect(!wokeEarly, "elapsed deadline returns false immediately")
+
+  clock.advanceNanos(50_000_000)
+  drop run scheduler.step(&mut clock, 16)
+  let msgOpt = inbox.takeNextLive()
+  run Testing.expect(msgOpt.isSome(), "spawned fiber delivers final message after clock advance")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: entry } = move msgOpt {
+    run Testing.expect(entry.finalSlot.isNone(), "unkeyed spawn has finalSlot None")
+    let okText = match move entry.message {
+      TestMsg.Text { value } => String.view(&value) == "spawned-ok"
+      _ => false
+    }
+    run Testing.expect(okText, "spawn delivers exact final message")
+  }
+  return ()
+}
+
+test effect fn l1SpawnDeliversFinalMessage() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test1Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: l1LatestReplacesAndDrainsPool
+// ---------------------------------------------------------------------------
+
+effect fn latestPoolWorkerTask(gate: Gate, tag: i32) -> TestMsg ! FiberErr ? &mut Pool {
+  let res = run compute<Gate, i32>(move gate, nonCancellingGateWorker)
+  return TestMsg.Done { id: tag, value: res }
+}
+
+effect fn test2Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError ? &mut Allocator {
+  let mut pool = run WorkPool.make(PoolQos.App, 2)
+  let mut ioPool = run WorkPool.make(PoolQos.Io, 1)
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeWithPools(pool.handle(), ioPool.handle(), &mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let gate1 = run makeGate()
+  let gate3 = run makeGate()
+  openGate(&gate3)
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cx1.latest("search", latestPoolWorkerTask(gate1.clone(), 1))
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(waitGateEntered(&gate1, 1), "worker 1 entered gate on app pool")
+  run Testing.expect(scheduler.isRunning(1, "search"), "slot is running")
+
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx2.latest("search", latestPoolWorkerTask(gate3.clone(), 2))
+  cx2.latest("search", latestPoolWorkerTask(gate3.clone(), 3))
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  run Testing.expect(scheduler.isDraining(1, "search"), "slot enters Draining while worker 1 still on pool")
+  run Testing.expect(scheduler.isRunning(1, "search"), "latest replacement keeps isRunning true while draining")
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(scheduler.isDraining(1, "search"), "still draining while gate1 closed")
+  run Testing.expect(inbox.takeNextLive().isNone(), "replaced worker 1 has not delivered")
+
+  openGate(&gate1)
+  let deliveredOpt = run stepUntilInboxMessage(&mut scheduler, &mut clock, &inbox, 400)
+  run Testing.expect(deliveredOpt.isSome(), "3rd latest run completes after draining finishes")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: entry } = move deliveredOpt {
+    let ok3 = match &entry.message {
+      TestMsg.Done { id, .. } => id == 3
+      _ => false
+    }
+    run Testing.expect(ok3, "only 3rd latest run delivered (2nd waiting run dropped)")
+    scheduler.completeFinalDelivery(1, "search")
+  }
+  run Testing.expect(!scheduler.isDraining(1, "search"), "draining cleared")
+  run Testing.expect(!scheduler.isRunning(1, "search"), "slot idle after completeFinalDelivery")
+
+  pool.stop()
+  ioPool.stop()
+  return ()
+}
+
+test effect fn l1LatestReplacesAndDrainsPool() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test2Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: l1QueueSerializesInOrder
+// ---------------------------------------------------------------------------
+
+effect fn queueStepWorker(trace: Shared<u64>, id: u64, doYield: bool) -> TestMsg ! FiberErr ? &mut Scheduler {
+  Shared<u64>.withMut<()>(
+    &trace,
+    |val: &mut u64| -> () {
+      val.* = val.* * 100 + (id * 10 + 1)
+      return ()
+    },
+  )
+  if doYield {
+    run Fiber.yieldNow()
+  }
+  Shared<u64>.withMut<()>(
+    &trace,
+    |val: &mut u64| -> () {
+      val.* = val.* * 100 + (id * 10 + 2)
+      return ()
+    },
+  )
+  return TestMsg.Done { id: 3, value: 0 }
+}
+
+effect fn test3Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let trace = run Shared<u64>.make(0)
+  let mut cx = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx.queue("save", queueStepWorker(Shared<u64>.clone(&trace), 1, true))
+  cx.queue("save", queueStepWorker(Shared<u64>.clone(&trace), 2, true))
+  cx.queue("save", queueStepWorker(Shared<u64>.clone(&trace), 3, false))
+  drop run cx.finishUpdate(&mut scheduler)
+
+  let mut spins: usize = 0
+  while spins < 32 {
+    let isDone = run stepUntilSlotDone(&mut scheduler, &mut clock, 1, "save", 1)
+    while let Option<DeliveredMessage<TestMsg>>.Some { value: d } = inbox.takeNextLive() {
+      if let Option<String>.Some { value: s } = move d.finalSlot {
+        scheduler.completeFinalDelivery(1, String.view(&s))
+      }
+    }
+    if isDone {
+      break
+    }
+    spins = spins + 1
+  }
+  while let Option<DeliveredMessage<TestMsg>>.Some { value: d } = inbox.takeNextLive() {
+    if let Option<String>.Some { value: s } = move d.finalSlot {
+      scheduler.completeFinalDelivery(1, String.view(&s))
+    }
+  }
+
+  let exactOrder = Shared<u64>.with<u64>(&trace, |v: &u64| -> u64 { return v.* }) == 111221223132
+  run Testing.expect(exactOrder, "queued runs execute strictly sequentially in FIFO order without interleaving")
+  return ()
+}
+
+test effect fn l1QueueSerializesInOrder() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test3Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: l1CancelDropsQueuedAndSetsNotRunning
+// ---------------------------------------------------------------------------
+
+effect fn cancellableSlotTask(gate: Gate, tag: i32) -> TestMsg ! FiberErr ? &mut Pool {
+  let res = run compute<Gate, i32>(move gate, cancellableGateWorker)
+  return TestMsg.Done { id: tag, value: res }
+}
+
+effect fn test4Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError ? &mut Allocator {
+  let mut pool = run WorkPool.make(PoolQos.App, 1)
+  let mut ioPool = run WorkPool.make(PoolQos.Io, 1)
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeWithPools(pool.handle(), ioPool.handle(), &mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let gate1 = run makeGate()
+  let gate2 = run makeGate()
+  openGate(&gate2)
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  let sender1 = cx1.sender("sync")
+  cx1.queue("sync", cancellableSlotTask(gate1.clone(), 1))
+  cx1.queue("sync", cancellableSlotTask(gate2.clone(), 2))
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(waitGateEntered(&gate1, 1), "run 1 active in pool")
+  sender1.send(TestMsg.Progress { value: 77 })
+
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx2.cancel("sync")
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  run Testing.expect(!scheduler.isRunning(1, "sync"), "cancel immediately makes isRunning false")
+  run Testing.expect(scheduler.isDraining(1, "sync"), "slot drains interrupted worker")
+  run Testing.expect(inbox.takeNextLive().isNone(), "pre-queued sender message dropped on cancel")
+
+  // Drive LocalDriver once so cancelled fiber unwinds PoolParkGuard and requests Cancel.
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(waitGateFinished(&gate1, 1), "cancelled worker exits solely from cancel.isRequested()")
+  openGate(&gate1)
+  run Testing.expect(readGateCancelledObserved(&gate1), "worker observed cancel.isRequested() == true")
+
+  run Testing.expect(run stepUntilSlotDone(&mut scheduler, &mut clock, 1, "sync", 400), "slot finishes draining to Idle")
+  run Testing.expect(readGateEntered(&gate2) == 0, "queued run 2 was dropped and never started")
+  run Testing.expect(inbox.takeNextLive().isNone(), "no messages delivered from cancelled or queued runs")
+
+  pool.stop()
+  ioPool.stop()
+  return ()
+}
+
+test effect fn l1CancelDropsQueuedAndSetsNotRunning() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test4Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: l1UnmountCancelsAllInstanceWork
+// ---------------------------------------------------------------------------
+
+effect fn longSleepMsg(id: i32) -> TestMsg ! FiberErr ? &mut MonotonicClock {
+  run MonotonicClock.waitFor(1_000_000_000)
+  return TestMsg.Done { id: id, value: 0 }
+}
+
+effect fn longSleepUnit() -> () ! FiberErr ? &mut MonotonicClock {
+  run MonotonicClock.waitFor(1_000_000_000)
+  return ()
+}
+
+effect fn test5Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let mut cx = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  let compPort = cx.inbox()
+  cx.spawn(longSleepMsg(1))
+  cx.perform(longSleepUnit())
+  cx.latest("load", longSleepMsg(2))
+  drop run cx.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(scheduler.liveTasks() == 3, "three fibers running before unmount")
+  run Testing.expect(inbox.isLive(), "inbox is live before unmount")
+
+  scheduler.unmountInstance(1)
+  drop run scheduler.step(&mut clock, 16)
+
+  run Testing.expect(!inbox.isLive(), "inbox closed on unmount")
+  run Testing.expect(scheduler.liveTasks() == 0, "all instance fibers cancelled on unmount")
+  run Testing.expect(!scheduler.isRunning(1, "load"), "slot no longer running after unmount")
+
+  compPort.send(TestMsg.Progress { value: 999 })
+  drop run scheduler.drainExternalEvents()
+  run Testing.expect(inbox.takeNextLive().isNone(), "port closed on unmount discards late sends")
+  return ()
+}
+
+test effect fn l1UnmountCancelsAllInstanceWork() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test5Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: l1SenderAndPortGatedByRunId
+// ---------------------------------------------------------------------------
+
+effect fn portGateFiberTask(payload: PortGatePayload, tag: i32) -> TestMsg ! FiberErr ? &mut Pool {
+  let res = run compute<PortGatePayload, i32>(move payload, portAndGateWorker)
+  return TestMsg.Done { id: tag, value: res }
+}
+
+effect fn test6Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError ? &mut Allocator {
+  let mut pool = run WorkPool.make(PoolQos.App, 2)
+  let mut ioPool = run WorkPool.make(PoolQos.Io, 1)
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeWithPools(pool.handle(), ioPool.handle(), &mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let gate1 = run makeGate()
+  let gate2 = run makeGate()
+  openGate(&gate2)
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  let s1 = cx1.sender("job")
+  let p1 = cx1.port("job")
+  cx1.latest(
+    "job",
+    portGateFiberTask(
+      PortGatePayload {
+        gate: gate1.clone(),
+        port: move p1,
+        tag: 10,
+        postGateTag: 888,
+        retVal: 1,
+      },
+      1,
+    ),
+  )
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(waitGateEntered(&gate1, 1), "worker 1 started and sent progress via port")
+
+  s1.send(TestMsg.Progress { value: 11 })
+  let mut saw10 = false
+  let mut saw11 = false
+  let mut spins: usize = 0
+  while (!saw10 || !saw11) && spins < 400 {
+    drop run scheduler.step(&mut clock, 16)
+    while let Option<DeliveredMessage<TestMsg>>.Some { value: d } = inbox.takeNextLive() {
+      match &d.message {
+        TestMsg.Progress { value } => {
+          if value == 10 { saw10 = true }
+          if value == 11 { saw11 = true }
+        }
+        _ => {}
+      }
+    }
+    if !saw10 || !saw11 {
+      drop scheduler.waiter().waitTimeout(5_000_000)
+    }
+    spins = spins + 1
+  }
+  run Testing.expect(saw10 && saw11, "sender and port progress delivered before final Done")
+
+  // Replace run 1 with run 2 while gate1 is still closed, then test late s1 & p1 sends.
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  let p2 = cx2.port("job")
+  cx2.latest(
+    "job",
+    portGateFiberTask(
+      PortGatePayload {
+        gate: gate2.clone(),
+        port: move p2,
+        tag: 20,
+        postGateTag: -1,
+        retVal: 2,
+      },
+      2,
+    ),
+  )
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  s1.send(TestMsg.Progress { value: 999 })
+  openGate(&gate1)
+
+  let mut saw20 = false
+  let mut sawDone2 = false
+  let mut sawStale = false
+  let mut spins2: usize = 0
+  while (!saw20 || !sawDone2) && spins2 < 400 {
+    drop run scheduler.step(&mut clock, 32)
+    while let Option<DeliveredMessage<TestMsg>>.Some { value: d } = inbox.takeNextLive() {
+      let msgVal = move d.message
+      if let Option<String>.Some { value: sName } = move d.finalSlot {
+        scheduler.completeFinalDelivery(1, String.view(&sName))
+      }
+      match &msgVal {
+        TestMsg.Progress { value } => {
+          if value == 20 { saw20 = true }
+          if value == 888 || value == 999 { sawStale = true }
+        }
+        TestMsg.Done { id, .. } => {
+          if id == 2 {
+            sawDone2 = true
+          } else {
+            sawStale = true
+          }
+        }
+        _ => {}
+      }
+    }
+    if !saw20 || !sawDone2 {
+      drop scheduler.waiter().waitTimeout(5_000_000)
+    }
+    spins2 = spins2 + 1
+  }
+  run Testing.expect(saw20 && sawDone2, "run 2 delivers port progress and final Done")
+  run Testing.expect(!sawStale, "late sender and port messages from replaced run 1 are dropped")
+
+  pool.stop()
+  ioPool.stop()
+  return ()
+}
+
+test effect fn l1SenderAndPortGatedByRunId() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test6Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: l1InboxPersistsAcrossRunsUntilUnmount
+// ---------------------------------------------------------------------------
+
+effect fn test7Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  let permanentPort = cx1.inbox()
+  cx1.latest("s", longSleepMsg(1))
+  drop run cx1.finishUpdate(&mut scheduler)
+  drop run scheduler.step(&mut clock, 16)
+
+  permanentPort.send(TestMsg.Progress { value: 1 })
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cx2.cancel("s")
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  drop run scheduler.drainExternalEvents()
+  let m1 = inbox.takeNextLive()
+  run Testing.expect(m1.isSome(), "inbox() survives slot cancellation")
+
+  permanentPort.send(TestMsg.Progress { value: 2 })
+  drop run scheduler.drainExternalEvents()
+  let m2 = inbox.takeNextLive()
+  run Testing.expect(m2.isSome(), "inbox() continues delivering across turns")
+
+  scheduler.unmountInstance(1)
+  permanentPort.send(TestMsg.Progress { value: 3 })
+  drop run scheduler.drainExternalEvents()
+  run Testing.expect(inbox.takeNextLive().isNone(), "inbox() drops messages after unmount")
+  return ()
+}
+
+test effect fn l1InboxPersistsAcrossRunsUntilUnmount() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test7Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: l1PoolEarlyReplyBeforeParkNoHang
+// ---------------------------------------------------------------------------
+
+effect fn earlyReplyYieldTask(gate: Gate) -> TestMsg ! FiberErr ? &mut Scheduler | &mut Pool {
+  let v = run computeYieldingBeforeParkForTest<Gate, i32>(move gate, nonCancellingGateWorker)
+  return TestMsg.Done { id: 8, value: v }
+}
+
+effect fn test8Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError ? &mut Allocator {
+  let mut pool = run WorkPool.make(PoolQos.App, 2)
+  let mut ioPool = run WorkPool.make(PoolQos.Io, 1)
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeWithPools(pool.handle(), ioPool.handle(), &mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let gate = run makeGate()
+  let mut cx = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx.spawn(earlyReplyYieldTask(gate.clone()))
+  drop run cx.finishUpdate(&mut scheduler)
+
+  // Step 1: submit worker job, then yield before Execution.park while gate stays closed.
+  drop run scheduler.step(&mut clock, 1)
+  run Testing.expect(waitGateEntered(&gate, 1), "worker entered gate while fiber yielded before park")
+  openGate(&gate)
+
+  // Wait until PoolEvent.JobDone arrives and drainEvents marks JobEntry.Completed BEFORE Execution.park runs.
+  let mut spins: usize = 0
+  let mut sawDoneEvent = false
+  while !sawDoneEvent && spins < 400 {
+    let n = run scheduler.drainExternalEvents()
+    if n > 0 {
+      sawDoneEvent = true
+      break
+    }
+    drop scheduler.waiter().waitTimeout(5_000_000)
+    spins = spins + 1
+  }
+  run Testing.expect(sawDoneEvent, "worker completed before fiber reached Execution.park")
+
+  // Now resume the yielded fiber into Execution.park; registerJobWake sees Completed and wakes immediately.
+  drop run scheduler.step(&mut clock, 16)
+  let msgOpt = inbox.takeNextLive()
+  run Testing.expect(msgOpt.isSome(), "early reply before park completes without hang")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: d } = move msgOpt {
+    let ok = match &d.message {
+      TestMsg.Done { value, .. } => value == 101
+      _ => false
+    }
+    run Testing.expect(ok, "early reply returned exact computed value")
+  }
+
+  pool.stop()
+  ioPool.stop()
+  return ()
+}
+
+test effect fn l1PoolEarlyReplyBeforeParkNoHang() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test8Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: l1ShellDialogParkAnswerAndDismissOnCancel
+// ---------------------------------------------------------------------------
+
+effect fn openFileTask() -> TestMsg ! FiberErr ? &mut Allocator | &mut Shell {
+  let chosen = run Shell.openFile("Pick file", "txt")
+  return TestMsg.OptText { value: move chosen }
+}
+
+effect fn pasteTask() -> TestMsg ! FiberErr ? &mut Allocator | &mut Shell {
+  let pasted = run Shell.paste()
+  return TestMsg.Text { value: move pasted }
+}
+
+effect fn test9Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  // 1) openFile parks and resumes when answered.
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cx1.latest("dlg", openFileTask())
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  let req1Opt = run stepUntilPendingShell(&mut scheduler, &mut clock, 16)
+  run Testing.expect(req1Opt.isSome(), "first openFile queued pending dialog request")
+  let req1Id = match &req1Opt {
+    Option<PendingShellRequest>.Some { value: r } => r.request
+    Option<PendingShellRequest>.None => 0
+  }
+  let mut paths1 = List<String>.make()
+  run paths1.append(run String.copy("/tmp/notes.txt"))
+  scheduler.shellCoordinator().answerDialog(req1Id, move paths1)
+
+  let msg1Opt = run stepUntilInboxMessage(&mut scheduler, &mut clock, &inbox, 16)
+  run Testing.expect(msg1Opt.isSome(), "answered dialog delivers chosen path")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: d1 } = move msg1Opt {
+    scheduler.completeFinalDelivery(1, "dlg")
+    let ok1 = match move d1.message {
+      TestMsg.OptText { value } => match move value {
+        Option<String>.Some { value: s } => String.view(&s) == "/tmp/notes.txt"
+        Option<String>.None => false
+      }
+      _ => false
+    }
+    run Testing.expect(ok1, "dialog answer path matches")
+  }
+
+  // 2) Second openFile cancelled -> dismissedDialogs records id and late reply is dropped.
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cx2.latest("dlg2", openFileTask())
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  let req2Opt = run stepUntilPendingShell(&mut scheduler, &mut clock, 16)
+  run Testing.expect(req2Opt.isSome(), "second openFile queued pending dialog request")
+  let req2Id = match &req2Opt {
+    Option<PendingShellRequest>.Some { value: r } => r.request
+    Option<PendingShellRequest>.None => 0
+  }
+
+  let mut cxCancel = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cxCancel.cancel("dlg2")
+  drop run cxCancel.finishUpdate(&mut scheduler)
+  drop run scheduler.step(&mut clock, 16)
+
+  let dismissed = scheduler.shellCoordinator().dismissedDialogs()
+  let mut sawDismiss = false
+  let mut di: usize = 0
+  while di < dismissed.length() {
+    if dismissed.asSlice()[di] == req2Id {
+      sawDismiss = true
+    }
+    di = di + 1
+  }
+  run Testing.expect(sawDismiss, "cancelled parked dialog emitted dismiss request")
+
+  let mut latePaths = List<String>.make()
+  run latePaths.append(run String.copy("/tmp/late.txt"))
+  scheduler.shellCoordinator().answerDialog(req2Id, move latePaths)
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(inbox.takeNextLive().isNone(), "late answerDialog for cancelled request is dropped")
+
+  // 3) Parked paste answered via answerClipboard.
+  scheduler.shellCoordinator().setParkClipboard(true)
+  let mut cx3 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx3.latest("clip", pasteTask())
+  drop run cx3.finishUpdate(&mut scheduler)
+
+  let clipReqOpt = run stepUntilPendingShell(&mut scheduler, &mut clock, 16)
+  run Testing.expect(clipReqOpt.isSome(), "parked paste queued pending request")
+  let clipReqId = match &clipReqOpt {
+    Option<PendingShellRequest>.Some { value: r } => r.request
+    Option<PendingShellRequest>.None => 0
+  }
+  scheduler.shellCoordinator().answerClipboard(
+    clipReqId,
+    Option<String>.Some { value: run String.copy("clip-ok") },
+  )
+  let clipMsgOpt = run stepUntilInboxMessage(&mut scheduler, &mut clock, &inbox, 16)
+  run Testing.expect(clipMsgOpt.isSome(), "answered clipboard request resumed fiber")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: dc } = move clipMsgOpt {
+    scheduler.completeFinalDelivery(1, "clip")
+    let okClip = match move dc.message {
+      TestMsg.Text { value } => String.view(&value) == "clip-ok"
+      _ => false
+    }
+    run Testing.expect(okClip, "clipboard value matches answerClipboard")
+  }
+  return ()
+}
+
+test effect fn l1ShellDialogParkAnswerAndDismissOnCancel() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test9Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: l1DanglingSenderPortWarnedAndSlotDeliveringFinal
+// ---------------------------------------------------------------------------
+
+effect fn quickSlotTask() -> TestMsg ! FiberErr {
+  return TestMsg.Done { id: 10, value: 55 }
+}
+
+effect fn test10Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  let orphanSender = cx1.sender("neverLaunched")
+  let orphanPort = cx1.port("neverLaunched")
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  run Testing.expect(scheduler.danglingWarnings().length == 1, "unpaired sender+port records one warning")
+  orphanSender.send(TestMsg.Progress { value: 123 })
+  orphanPort.send(TestMsg.Progress { value: 456 })
+  drop run scheduler.drainExternalEvents()
+  run Testing.expect(inbox.takeNextLive().isNone(), "dangling sender and port messages are dropped")
+
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx2.latest("fetch", quickSlotTask())
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  drop scheduler.takeSlotDirty()
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(scheduler.isRunning(1, "fetch"), "completed slot stays isRunning in DeliveringFinal until update handles final msg")
+  drop scheduler.takeSlotDirty()
+
+  let finalOpt = inbox.takeNextLive()
+  run Testing.expect(finalOpt.isSome(), "final slot message buffered in inbox")
+  scheduler.completeFinalDelivery(1, "fetch")
+  run Testing.expect(!scheduler.isRunning(1, "fetch"), "completeFinalDelivery moves DeliveringFinal to Idle")
+  run Testing.expect(scheduler.takeSlotDirty(), "completeFinalDelivery marks slotDirty")
+  return ()
+}
+
+test effect fn l1DanglingSenderPortWarnedAndSlotDeliveringFinal() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test10Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: l1IoBlockingDetachedOnCancel
+// ---------------------------------------------------------------------------
+
+effect fn blockingIoSlotTask(io: Io, gate: Gate, tag: i32) -> TestMsg ! FiberErr {
+  let res = run io.blocking<Gate, i32>(move gate, nonCancellingGateWorker)
+  return TestMsg.Done { id: tag, value: res }
+}
+
+effect fn test11Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError ? &mut Allocator {
+  let mut appPool = run WorkPool.make(PoolQos.App, 1)
+  let mut ioPool = run WorkPool.make(PoolQos.Io, 2)
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeWithPools(appPool.handle(), ioPool.handle(), &mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let gate1 = run makeGate()
+  let gate2 = run makeGate()
+  openGate(&gate2)
+
+  let io1 = Shared<Services>.with<Io>(scheduler.services(), |s: &Services| -> Io { return s.io() })
+  let io2 = io1.clone()
+
+  let mut cx1 = Cx<TestMsg, i32>.make(1, inbox.clone(), queue.clone(), &scheduler)
+  cx1.latest("sync", blockingIoSlotTask(move io1, gate1.clone(), 1))
+  drop run cx1.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 16)
+  run Testing.expect(waitGateEntered(&gate1, 1), "Io worker 1 started blocking")
+  run Testing.expect(scheduler.ioCoordinator().activeWorkers() == 1, "activeWorkers == 1 while blocked")
+
+  let mut cx2 = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  cx2.latest("sync", blockingIoSlotTask(move io2, gate2.clone(), 2))
+  drop run cx2.finishUpdate(&mut scheduler)
+
+  run Testing.expect(!scheduler.isDraining(1, "sync"), "Io cancel detaches immediately without Draining")
+  run Testing.expect(scheduler.ioCoordinator().activeWorkers() == 1, "old Io worker still blocked in OS/gate")
+
+  let msg2Opt = run stepUntilInboxMessage(&mut scheduler, &mut clock, &inbox, 400)
+  run Testing.expect(msg2Opt.isSome(), "replacement run completes immediately while old Io worker is still blocked")
+  if let Option<DeliveredMessage<TestMsg>>.Some { value: d2 } = move msg2Opt {
+    scheduler.completeFinalDelivery(1, "sync")
+    let ok2 = match &d2.message {
+      TestMsg.Done { id, .. } => id == 2
+      _ => false
+    }
+    run Testing.expect(ok2, "delivered message is from replacement run 2")
+  }
+
+  openGate(&gate1)
+  run Testing.expect(waitGateFinished(&gate1, 1), "old Io worker exits cleanly after gate release")
+  run Testing.expect(readGateCancelledObserved(&gate1), "detached Io worker observed cancel.isRequested() == true")
+
+  let mut spins: usize = 0
+  while scheduler.ioCoordinator().activeWorkers() > 0 && spins < 400 {
+    drop run scheduler.drainExternalEvents()
+    if scheduler.ioCoordinator().activeWorkers() > 0 {
+      drop scheduler.waiter().waitTimeout(2_000_000)
+    }
+    spins = spins + 1
+  }
+  run Testing.expect(scheduler.ioCoordinator().activeWorkers() == 0, "activeWorkers drops to 0")
+
+  appPool.stop()
+  ioPool.stop()
+  return ()
+}
+
+test effect fn l1IoBlockingDetachedOnCancel() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError | SpawnError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test11Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: l1ServicesGetAndErasedEnv
+// ---------------------------------------------------------------------------
+
+struct AppDbHandle {
+  prefix: i32,
+  count: Shared<i32>,
+}
+
+impl Handle for AppDbHandle {
+  fn clone(self: &Self) -> AppDbHandle {
+    return AppDbHandle {
+      prefix: self.prefix,
+      count: Shared<i32>.clone(&self.count),
+    }
+  }
+}
+
+service AppDb {
+  effect fn readOffset() -> i32 ? &AppDb
+}
+
+effect fn appDbReadOffset(self: &AppDbHandle) -> i32 {
+  return self.prefix + Shared<i32>.with<i32>(&self.count, |c: &i32| -> i32 { return c.* })
+}
+
+impl AppDb for AppDbHandle {
+  readOffset: appDbReadOffset
+}
+
+effect fn optionBFiberWork() -> TestMsg ! FiberErr ? &AppDb {
+  let v = run AppDb.readOffset()
+  return TestMsg.Done { id: 120, value: v }
+}
+
+service KvStore {
+  effect fn readValue() -> i32 ? &KvStore
+}
+
+struct AlphaStore {
+  val: i32,
+}
+
+effect fn alphaReadValue(self: &AlphaStore) -> i32 {
+  return self.val
+}
+
+impl KvStore for AlphaStore {
+  readValue: alphaReadValue
+}
+
+struct BetaStore {
+  baseVal: i32,
+}
+
+effect fn betaReadValue(self: &BetaStore) -> i32 {
+  return self.baseVal * 2
+}
+
+impl KvStore for BetaStore {
+  readValue: betaReadValue
+}
+
+struct AlphaEnv {
+  store: AlphaStore,
+}
+
+impl ServiceEnv<&KvStore> for AlphaEnv {
+  effect fn runWithEnv(
+    self: &Self,
+    work: once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | &KvStore
+    >,
+  ) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    return run move work |> Effect.provide<KvStore>(&self.store)
+  }
+}
+
+struct BetaEnv {
+  store: BetaStore,
+}
+
+impl ServiceEnv<&KvStore> for BetaEnv {
+  effect fn runWithEnv(
+    self: &Self,
+    work: once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | &KvStore
+    >,
+  ) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    return run move work |> Effect.provide<KvStore>(&self.store)
+  }
+}
+
+effect fn sharedKvReader(tag: i32) -> TestMsg ! FiberErr ? &KvStore {
+  let v = run KvStore.readValue()
+  return TestMsg.Done { id: tag, value: v }
+}
+
+effect fn test12Body() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+  let mut clock = VirtualClock.make()
+  let mut scheduler = run FiberScheduler.makeInline(&mut clock)
+  let inbox = Inbox<TestMsg>.make()
+  let queue = PortQueue<TestMsg>.make(scheduler.wakeHandle())
+  run scheduler.registerInbox<TestMsg>(1, inbox.clone(), queue.clone())
+
+  let dbHandle = AppDbHandle {
+    prefix: 100,
+    count: run Shared<i32>.make(23),
+  }
+  scheduler.provideService<AppDbHandle>(move dbHandle)
+
+  let envAlpha: ErasedEnv<&KvStore> = run makeErasedEnv<AlphaEnv, &KvStore>(
+    AlphaEnv { store: AlphaStore { val: 7 } },
+  )
+  let envBeta: ErasedEnv<&KvStore> = run makeErasedEnv<BetaEnv, &KvStore>(
+    BetaEnv { store: BetaStore { baseVal: 15 } },
+  )
+
+  let mut cx = Cx<TestMsg, i32>.make(1, inbox.clone(), move queue, &scheduler)
+  let fetched = cx.get<AppDbHandle>()
+  let bound = Effect.bindRequirementOwned<AppDb>(optionBFiberWork(), move fetched)
+  cx.spawn(move bound)
+  cx.spawnWithEnv(&envAlpha, sharedKvReader(121))
+  cx.spawnWithEnv(&envBeta, sharedKvReader(122))
+  drop run cx.finishUpdate(&mut scheduler)
+
+  drop run scheduler.step(&mut clock, 32)
+
+  let mut got123 = false
+  let mut got7 = false
+  let mut got30 = false
+  while let Option<DeliveredMessage<TestMsg>>.Some { value: d } = inbox.takeNextLive() {
+    match &d.message {
+      TestMsg.Done { id, value } => {
+        if id == 120 && value == 123 { got123 = true }
+        if id == 121 && value == 7 { got7 = true }
+        if id == 122 && value == 30 { got30 = true }
+      }
+      _ => {}
+    }
+  }
+  run Testing.expect(got123, "cx.get<Handle> + bindRequirementOwned works cleanly in spawn")
+  run Testing.expect(got7 && got30, "ErasedEnv dispatches two unrelated non-union providers identically")
+  return ()
+}
+
+test effect fn l1ServicesGetAndErasedEnv() -> () ! AssertionError<'static> | OutOfMemoryError | TaskIdExhaustedError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run test12Body() |> Effect.provideMut<Allocator>(&mut allocator)
+}

@@ -1,0 +1,764 @@
+//! Component update context (`Cx<M, O>`) and optional `ServiceEnv` / `ErasedEnv` helper.
+//!
+//! `Cx<M, O>` gives components zero-lifetime handles to spawn, replace (`latest`), serialize
+//! (`queue`), perform fire-and-forget work, cancel named slots, emit parent outputs, route
+//! upward ancestor messages (`sendTo`), navigate (`navigate`), create run-scoped `Sender`/`Port`
+//! channels, and fetch launched singleton `Handle`s (`cx.get<T>()`).
+//!
+//! Optional alternative: components that inject unrelated service test doubles without a
+//! production wrapper union can hold an [`ErasedEnv`] and launch with `cx.spawnWithEnv`,
+//! `cx.latestWithEnv`, or `cx.queueWithEnv`.
+import component { Component, ContractTag, OwnedEmit }
+import fibers {
+  DeliveredMessage,
+  ErasedRun,
+  FiberErr,
+  FiberScheduler,
+  Inbox,
+  Port,
+  PortQueue,
+  Sender,
+  Services,
+  drainPortQueueWithSharedOps,
+  makeErasedRun,
+}
+import handle { Handle }
+import op_record { OpRecord, closeOp, invalidateOp, isOpInvalidated, makeOpRecord }
+import pool { Pool }
+import raw_slot { RawSlot, borrowRawSlot, borrowRawStatic, makeRawSlot, runAlloc }
+import shell { Shell }
+import silk.collections.list { List }
+import silk.concurrency.scheduler { Scheduler, TaskIdExhaustedError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.reflect { Reflect, TypeId }
+import silk.core.static_text { StaticText }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.usize
+import silk.system.monotonic_clock { MonotonicClock }
+import silk.text.string { String }
+
+// ---------------------------------------------------------------------------
+// Optional ServiceEnv / ErasedEnv Helper (Decision 7 Alternative)
+// ---------------------------------------------------------------------------
+
+/// Service-row adapter binding custom app service set `S` inside spawned Loom fibers.
+pub interface ServiceEnv<?S> {
+  effect fn runWithEnv(
+    self: &Self,
+    work: once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S
+    >,
+  ) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool
+}
+
+/// Erased heap-backed provider for app service row `S` (no union type needed for test doubles).
+pub struct ErasedEnv<?S> {
+  slot: Shared<RawSlot>,
+  envRef: &'static any ServiceEnv<S>,
+}
+
+impl<?S> ErasedEnv<S> {
+  /// Clones a handle to this erased service environment.
+  pub fn clone(self: &Self) -> ErasedEnv<S> {
+    return ErasedEnv<S> {
+      slot: Shared<RawSlot>.clone(&self.slot),
+      envRef: self.envRef,
+    }
+  }
+
+  /// Executes `work` with app service set `S` provided.
+  pub effect fn runWithEnv(
+    self: &Self,
+    work: once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S
+    >,
+  ) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    return run self.envRef.runWithEnv(move work)
+  }
+}
+
+/// Erases any concrete `P: ServiceEnv<S>` provider into a cloneable `ErasedEnv<S>`.
+pub effect fn makeErasedEnv<P: 'static + ServiceEnv<S>, ?S>(
+  provider: P,
+) -> ErasedEnv<S> ! OutOfMemoryError ? &mut Allocator {
+  let raw = run makeRawSlot<P>(move provider)
+  let shared = run Shared<RawSlot>.make(move raw)
+  let envRef: &'static any ServiceEnv<S> = Shared<RawSlot>.with<&'static P>(
+    &shared,
+    |slot: &RawSlot| -> &'static P { return borrowRawStatic<P>(slot) },
+  )
+  return ErasedEnv<S> {
+    slot: move shared,
+    envRef: envRef,
+  }
+}
+
+/// Empty [`ServiceEnv`] supplying no extra app services (`ServiceEnv<never>`).
+pub struct EmptyServiceEnv {}
+
+impl ServiceEnv<never> for EmptyServiceEnv {
+  effect fn runWithEnv(
+    self: &Self,
+    work: once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | never
+    >,
+  ) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    return run move work
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Effect Adapters & Staged Slot Actions
+// ---------------------------------------------------------------------------
+
+effect fn widenWork<?Target, ?Source>(
+  work: once Effect<'static; () ! FiberErr ? Source>,
+) -> () ! FiberErr ? Target
+where Source in Target {
+  return run move work
+}
+
+effect fn deliverUnkeyedWork<M: 'static, ?R>(
+  work: once Effect<'static; M ! FiberErr ? R>,
+  inbox: Inbox<M>,
+  op: Shared<OpRecord>,
+) -> () ! FiberErr ? R {
+  let val = run move work
+  if !isOpInvalidated(&op) {
+    inbox.pushEntry(DeliveredMessage<M> {
+      message: move val,
+      op: Option<Shared<OpRecord>>.Some { value: Shared<OpRecord>.clone(&op) },
+      finalSlot: Option<String>.None,
+    })
+  } else {
+    drop val
+  }
+  closeOp(&op)
+  return ()
+}
+
+effect fn deliverSlotWork<M: 'static, ?R>(
+  work: once Effect<'static; M ! FiberErr ? R>,
+  inbox: Inbox<M>,
+  portQueue: PortQueue<M>,
+  runOpsShared: Shared<List<Shared<OpRecord>>>,
+  op: Shared<OpRecord>,
+  slotName: String,
+) -> () ! FiberErr ? R {
+  let val = run move work
+  drop drainPortQueueWithSharedOps(&portQueue, &inbox, &runOpsShared)
+  if !isOpInvalidated(&op) {
+    inbox.pushEntry(DeliveredMessage<M> {
+      message: move val,
+      op: Option<Shared<OpRecord>>.Some { value: Shared<OpRecord>.clone(&op) },
+      finalSlot: Option<String>.Some { value: move slotName },
+    })
+  } else {
+    drop val
+    drop slotName
+  }
+  closeOp(&op)
+  return ()
+}
+
+effect fn runErasedEnvTask<?S>(
+  env: ErasedEnv<S>,
+  work: once Effect<'static;
+    ()
+    ! FiberErr
+    ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S
+  >,
+) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+  return run env.runWithEnv(move work)
+}
+
+struct StagedSlot {
+  name: String,
+  op: Shared<OpRecord>,
+}
+
+union CxAction {
+  Spawn { op: Shared<OpRecord>, runnable: ErasedRun },
+  Latest { slot: String, op: Shared<OpRecord>, runnable: ErasedRun },
+  Queue { slot: String, op: Shared<OpRecord>, runnable: ErasedRun },
+  CancelSlot { slot: String },
+}
+
+// ---------------------------------------------------------------------------
+// AncestorChain for `cx.sendTo<C>`
+// ---------------------------------------------------------------------------
+
+struct AncestorNode {
+  parent: Option<Shared<AncestorNode>>,
+  contractId: TypeId,
+  slot: RawSlot,
+}
+
+fn cloneOptAncestor(opt: &Option<Shared<AncestorNode>>) -> Option<Shared<AncestorNode>> {
+  return match &opt.* {
+    Option<Shared<AncestorNode>>.Some { value } => Option<Shared<AncestorNode>>.Some {
+      value: Shared<AncestorNode>.clone(&value),
+    }
+    Option<Shared<AncestorNode>>.None => Option<Shared<AncestorNode>>.None
+  }
+}
+
+struct AncestorLookupStep<TM> {
+  inbox: Option<Inbox<TM>>,
+  parent: Option<Shared<AncestorNode>>,
+}
+
+/// Lifetime-free shared chain of ancestor component synchronous inboxes for `cx.sendTo<C>`.
+pub struct AncestorChain {
+  head: Option<Shared<AncestorNode>>,
+}
+
+impl AncestorChain {
+  pub fn empty() -> AncestorChain {
+    return AncestorChain { head: Option<Shared<AncestorNode>>.None }
+  }
+
+  pub fn clone(self: &Self) -> AncestorChain {
+    return AncestorChain { head: cloneOptAncestor(&self.head) }
+  }
+
+  /// Prepends `(C, P, M, O)`'s synchronous inbox to this chain for descendant components.
+  pub fn extend<C: 'static, P: 'static, M: 'static, O: 'static>(
+    self: &Self,
+    syncInbox: &Inbox<M>,
+  ) -> AncestorChain {
+    let slot = runAlloc(makeRawSlot<Inbox<M>>(syncInbox.clone()))
+    let node = runAlloc(Shared<AncestorNode>.make(AncestorNode {
+      parent: cloneOptAncestor(&self.head),
+      contractId: Reflect.typeId<ContractTag<C, P, M, O>>(),
+      slot: move slot,
+    }))
+    return AncestorChain { head: Option<Shared<AncestorNode>>.Some { value: move node } }
+  }
+
+  /// Finds the nearest mounted ancestor matching `(C, P, TM, TO)` and clones its synchronous inbox.
+  pub fn findInbox<C, P, TM, TO>(self: &Self) -> Option<Inbox<TM>> {
+    let targetId = Reflect.typeId<ContractTag<C, P, TM, TO>>()
+    let mut cur = cloneOptAncestor(&self.head)
+    while true {
+      match move cur {
+        Option<Shared<AncestorNode>>.None => {
+          return Option<Inbox<TM>>.None
+        }
+        Option<Shared<AncestorNode>>.Some { value: node } => {
+          let step = Shared<AncestorNode>.with<AncestorLookupStep<TM>>(
+            &node,
+            |entry: &AncestorNode| -> AncestorLookupStep<TM> {
+              if &entry.contractId == &targetId {
+                return AncestorLookupStep<TM> {
+                  inbox: Option<Inbox<TM>>.Some { value: borrowRawSlot<Inbox<TM>>(&entry.slot).clone() },
+                  parent: Option<Shared<AncestorNode>>.None,
+                }
+              }
+              return AncestorLookupStep<TM> {
+                inbox: Option<Inbox<TM>>.None,
+                parent: cloneOptAncestor(&entry.parent),
+              }
+            },
+          )
+          match move step.inbox {
+            Option<Inbox<TM>>.Some { value: found } => {
+              return Option<Inbox<TM>>.Some { value: move found }
+            }
+            Option<Inbox<TM>>.None => {
+              cur = move step.parent
+            }
+          }
+        }
+      }
+    }
+    return Option<Inbox<TM>>.None
+  }
+}
+
+/// Update context passed to `Component.init`, `Component.update`, and `Component.propsChanged`.
+///
+/// Operations queued during a turn execute in exact call order when [`Cx.finishUpdate`] runs,
+/// immediately after invalidating any dangling pre-created `sender(slot)` / `port(slot)` handles.
+pub struct Cx<M: 'static, O: 'static> {
+  ownerId: u64,
+  inboxRef: Inbox<M>,
+  portQueueRef: PortQueue<M>,
+  runOpsRef: Shared<List<Shared<OpRecord>>>,
+  servicesRef: Shared<Services>,
+  nextRunId: Shared<u64>,
+  staged: Shared<List<StagedSlot>>,
+  actions: List<CxAction>,
+  emitted: List<O>,
+  emitSlot: Option<Shared<Option<OwnedEmit<O>>>>,
+  ancestors: AncestorChain,
+  destination: Option<String>,
+  warnings: List<String>,
+}
+
+impl<M, O> Cx<M, O> {
+  /// Constructs a standalone `Cx` bound to component `ownerId` inside `scheduler`.
+  pub fn make(
+    ownerId: u64,
+    inbox: Inbox<M>,
+    portQueue: PortQueue<M>,
+    scheduler: &FiberScheduler,
+  ) -> Cx<M, O> {
+    let staged = runAlloc(Shared<List<StagedSlot>>.make(List<StagedSlot>.make()))
+    return Cx<M, O> {
+      ownerId: ownerId,
+      inboxRef: move inbox,
+      portQueueRef: move portQueue,
+      runOpsRef: scheduler.sharedRunOps(),
+      servicesRef: Shared<Services>.clone(scheduler.services()),
+      nextRunId: Shared<u64>.clone(scheduler.nextRunIdCell()),
+      staged: move staged,
+      actions: List<CxAction>.make(),
+      emitted: List<O>.make(),
+      emitSlot: Option<Shared<Option<OwnedEmit<O>>>>.None,
+      ancestors: AncestorChain.empty(),
+      destination: Option<String>.None,
+      warnings: List<String>.make(),
+    }
+  }
+
+  /// Constructs a tree-mounted `Cx` carrying ancestor routing and the parent output sink slot.
+  pub fn makeForInstance(
+    ownerId: u64,
+    fiberInbox: Inbox<M>,
+    portQueue: PortQueue<M>,
+    scheduler: &FiberScheduler,
+    ancestors: AncestorChain,
+    emitSlot: Shared<Option<OwnedEmit<O>>>,
+  ) -> Cx<M, O> {
+    let staged = runAlloc(Shared<List<StagedSlot>>.make(List<StagedSlot>.make()))
+    return Cx<M, O> {
+      ownerId: ownerId,
+      inboxRef: move fiberInbox,
+      portQueueRef: move portQueue,
+      runOpsRef: scheduler.sharedRunOps(),
+      servicesRef: Shared<Services>.clone(scheduler.services()),
+      nextRunId: Shared<u64>.clone(scheduler.nextRunIdCell()),
+      staged: move staged,
+      actions: List<CxAction>.make(),
+      emitted: List<O>.make(),
+      emitSlot: Option<Shared<Option<OwnedEmit<O>>>>.Some { value: move emitSlot },
+      ancestors: move ancestors,
+      destination: Option<String>.None,
+      warnings: List<String>.make(),
+    }
+  }
+
+  fn nextOpRecord(self: &Self) -> Shared<OpRecord> {
+    let runId = Shared<u64>.withMut<u64>(
+      &self.nextRunId,
+      |cell: &mut u64| -> u64 {
+        let cur = cell.*
+        cell.* = cur + 1
+        return cur
+      },
+    )
+    return runAlloc(makeOpRecord(runId, self.ownerId))
+  }
+
+  fn stageOrReuse(self: &Self, slot: string) -> Shared<OpRecord> {
+    let mut list = Shared<List<StagedSlot>>.withMut<List<StagedSlot>>(
+      &self.staged,
+      |s: &mut List<StagedSlot>| -> List<StagedSlot> {
+        return Intrinsic.replace(s.*, List<StagedSlot>.make())
+      },
+    )
+    let slice = list.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if String.view(&slice[i].name) == slot {
+        let reused = Shared<OpRecord>.clone(&slice[i].op)
+        Shared<List<StagedSlot>>.withMut<()>(
+          &self.staged,
+          |s: &mut List<StagedSlot>| -> () {
+            s.* = move list
+            return ()
+          },
+        )
+        return move reused
+      }
+      i = i + 1
+    }
+    let op = self.nextOpRecord()
+    let nameCopy = runAlloc(String.copy(slot))
+    runAlloc(List<StagedSlot>.append(&mut list, StagedSlot {
+      name: move nameCopy,
+      op: Shared<OpRecord>.clone(&op),
+    }))
+    Shared<List<StagedSlot>>.withMut<()>(
+      &self.staged,
+      |s: &mut List<StagedSlot>| -> () {
+        s.* = move list
+        return ()
+      },
+    )
+    return move op
+  }
+
+  fn takeOrCreateSlotOp(self: &Self, slot: string) -> Shared<OpRecord> {
+    let taken = Shared<List<StagedSlot>>.withMut<Option<Shared<OpRecord>>>(
+      &self.staged,
+      |list: &mut List<StagedSlot>| -> Option<Shared<OpRecord>> {
+        let mut i: usize = 0
+        while i < List<StagedSlot>.length(&list.*) {
+          if String.view(&List<StagedSlot>.asSlice(&list.*)[i].name) == slot {
+            let entry = List<StagedSlot>.remove(&mut list.*, i)
+            return Option<Shared<OpRecord>>.Some { value: move entry.op }
+          }
+          i = i + 1
+        }
+        return Option<Shared<OpRecord>>.None
+      },
+    )
+    return match move taken {
+      Option<Shared<OpRecord>>.Some { value } => move value
+      Option<Shared<OpRecord>>.None => self.nextOpRecord()
+    }
+  }
+
+  /// Spawns `work` on an unkeyed fiber of this component; its result becomes a component message.
+  pub fn spawn<?R>(
+    self: &mut Self,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    let op = self.nextOpRecord()
+    let delivered = deliverUnkeyedWork<M, R>(move work, self.inboxRef.clone(), Shared<OpRecord>.clone(&op))
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool,
+      R,
+    >(move delivered)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move widened)
+    runAlloc(self.actions.append(CxAction.Spawn { op: move op, runnable: move runnable }))
+    return ()
+  }
+
+  /// Spawns `work` in `slot` with `latest` semantics, interrupting any prior active run in `slot`.
+  pub fn latest<?R>(
+    self: &mut Self,
+    slot: string,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    let op = self.takeOrCreateSlotOp(slot)
+    let slotA = runAlloc(String.copy(slot))
+    let slotB = runAlloc(String.copy(slot))
+    let delivered = deliverSlotWork<M, R>(
+      move work,
+      self.inboxRef.clone(),
+      self.portQueueRef.clone(),
+      Shared<List<Shared<OpRecord>>>.clone(&self.runOpsRef),
+      Shared<OpRecord>.clone(&op),
+      move slotA,
+    )
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool,
+      R,
+    >(move delivered)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move widened)
+    runAlloc(self.actions.append(CxAction.Latest {
+      slot: move slotB,
+      op: move op,
+      runnable: move runnable,
+    }))
+    return ()
+  }
+
+  /// Spawns or queues `work` in `slot` in strict FIFO order without interrupting earlier runs.
+  pub fn queue<?R>(
+    self: &mut Self,
+    slot: string,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    let op = self.takeOrCreateSlotOp(slot)
+    let slotA = runAlloc(String.copy(slot))
+    let slotB = runAlloc(String.copy(slot))
+    let delivered = deliverSlotWork<M, R>(
+      move work,
+      self.inboxRef.clone(),
+      self.portQueueRef.clone(),
+      Shared<List<Shared<OpRecord>>>.clone(&self.runOpsRef),
+      Shared<OpRecord>.clone(&op),
+      move slotA,
+    )
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool,
+      R,
+    >(move delivered)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move widened)
+    runAlloc(self.actions.append(CxAction.Queue {
+      slot: move slotB,
+      op: move op,
+      runnable: move runnable,
+    }))
+    return ()
+  }
+
+  /// Spawns `work` for its side effects on an unkeyed fiber without producing a message.
+  pub fn perform<?R>(
+    self: &mut Self,
+    work: once Effect<'static; () ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool {
+    let op = self.nextOpRecord()
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool,
+      R,
+    >(move work)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move widened)
+    runAlloc(self.actions.append(CxAction.Spawn { op: move op, runnable: move runnable }))
+    return ()
+  }
+
+  /// [`Cx.spawn`] with an erased custom app service environment `ErasedEnv<S>`.
+  pub fn spawnWithEnv<?S, ?R>(
+    self: &mut Self,
+    env: &ErasedEnv<S>,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S {
+    let op = self.nextOpRecord()
+    let delivered = deliverUnkeyedWork<M, R>(move work, self.inboxRef.clone(), Shared<OpRecord>.clone(&op))
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S,
+      R,
+    >(move delivered)
+    let wrapped = runErasedEnvTask<S>(env.clone(), move widened)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move wrapped)
+    runAlloc(self.actions.append(CxAction.Spawn { op: move op, runnable: move runnable }))
+    return ()
+  }
+
+  /// [`Cx.latest`] with an erased custom app service environment `ErasedEnv<S>`.
+  pub fn latestWithEnv<?S, ?R>(
+    self: &mut Self,
+    slot: string,
+    env: &ErasedEnv<S>,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S {
+    let op = self.takeOrCreateSlotOp(slot)
+    let slotA = runAlloc(String.copy(slot))
+    let slotB = runAlloc(String.copy(slot))
+    let delivered = deliverSlotWork<M, R>(
+      move work,
+      self.inboxRef.clone(),
+      self.portQueueRef.clone(),
+      Shared<List<Shared<OpRecord>>>.clone(&self.runOpsRef),
+      Shared<OpRecord>.clone(&op),
+      move slotA,
+    )
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S,
+      R,
+    >(move delivered)
+    let wrapped = runErasedEnvTask<S>(env.clone(), move widened)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move wrapped)
+    runAlloc(self.actions.append(CxAction.Latest {
+      slot: move slotB,
+      op: move op,
+      runnable: move runnable,
+    }))
+    return ()
+  }
+
+  /// [`Cx.queue`] with an erased custom app service environment `ErasedEnv<S>`.
+  pub fn queueWithEnv<?S, ?R>(
+    self: &mut Self,
+    slot: string,
+    env: &ErasedEnv<S>,
+    work: once Effect<'static; M ! FiberErr ? R>,
+  ) -> ()
+  where R in &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S {
+    let op = self.takeOrCreateSlotOp(slot)
+    let slotA = runAlloc(String.copy(slot))
+    let slotB = runAlloc(String.copy(slot))
+    let delivered = deliverSlotWork<M, R>(
+      move work,
+      self.inboxRef.clone(),
+      self.portQueueRef.clone(),
+      Shared<List<Shared<OpRecord>>>.clone(&self.runOpsRef),
+      Shared<OpRecord>.clone(&op),
+      move slotA,
+    )
+    let widened = widenWork<
+      &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool | S,
+      R,
+    >(move delivered)
+    let wrapped = runErasedEnvTask<S>(env.clone(), move widened)
+    let runnable = makeErasedRun(self.ownerId, Shared<OpRecord>.clone(&op), move wrapped)
+    runAlloc(self.actions.append(CxAction.Queue {
+      slot: move slotB,
+      op: move op,
+      runnable: move runnable,
+    }))
+    return ()
+  }
+
+  /// Interrupts the active run in `slot` and clears any waiting or queued runs behind it.
+  pub fn cancel(self: &mut Self, slot: string) -> () {
+    let owned = runAlloc(String.copy(slot))
+    runAlloc(self.actions.append(CxAction.CancelSlot { slot: move owned }))
+    return ()
+  }
+
+  /// Emits an output event toward the parent component.
+  ///
+  /// When mounted in an instance tree, pushes through the installed `OwnedEmit<O>` sink directly
+  /// into the parent's synchronous queue so outputs settle before the next input event.
+  /// Standalone `Cx.make` callers receive emitted items back from `finishUpdate`.
+  pub fn emit(self: &mut Self, out: O) -> () {
+    if let Option<Shared<Option<OwnedEmit<O>>>>.Some { value: slotRef } = &self.emitSlot {
+      let sinkOpt = Shared<Option<OwnedEmit<O>>>.withMut<Option<OwnedEmit<O>>>(
+        &slotRef,
+        |opt: &mut Option<OwnedEmit<O>>| -> Option<OwnedEmit<O>> {
+          return Intrinsic.replace(opt.*, Option<OwnedEmit<O>>.None)
+        },
+      )
+      match move sinkOpt {
+        Option<OwnedEmit<O>>.Some { value: sink } => {
+          sink.send(move out)
+          Shared<Option<OwnedEmit<O>>>.withMut<()>(
+            &slotRef,
+            |opt: &mut Option<OwnedEmit<O>>| -> () {
+              if let Option<OwnedEmit<O>>.None = &opt.* {
+                opt.* = Option<OwnedEmit<O>>.Some { value: move sink }
+              }
+              return ()
+            },
+          )
+        }
+        Option<OwnedEmit<O>>.None => {
+          drop out
+        }
+      }
+      return ()
+    }
+    runAlloc(self.emitted.append(move out))
+    return ()
+  }
+
+  /// Sends `message` to the nearest mounted ancestor implementing `Component<P, TM, TO>`.
+  ///
+  /// Returns `true` when delivered, or `false` (dropping `message` and recording a diagnostic
+  /// warning) when no matching ancestor exists.
+  pub fn sendTo<C: Component<P, TM, TO>, P, TM: 'static, TO>(
+    self: &mut Self,
+    message: TM,
+  ) -> bool {
+    return match self.ancestors.findInbox<C, P, TM, TO>() {
+      Option<Inbox<TM>>.Some { value: targetInbox } => {
+        targetInbox.pushPlain(move message)
+        true
+      }
+      Option<Inbox<TM>>.None => {
+        drop message
+        let static warnText = StaticText.concat(
+          "loom: cx.sendTo<",
+          StaticText.concat(Reflect.typeName<C>(), "> found no matching ancestor"),
+        )
+        runAlloc(List<String>.append(&mut self.warnings, runAlloc(String.copy(warnText))))
+        false
+      }
+    }
+  }
+
+  /// Navigates the application location to `path` on commit.
+  pub fn navigate(self: &mut Self, path: string) -> () {
+    self.destination = Option<String>.Some { value: runAlloc(String.copy(path)) }
+    return ()
+  }
+
+  /// Takes any navigation path set during this turn.
+  pub fn takeDestination(self: &mut Self) -> Option<String> {
+    return Intrinsic.replace(self.destination, Option<String>.None)
+  }
+
+  /// Returns an App-thread [`Sender`] paired with the run next started in `slot` by this `update`.
+  pub fn sender(self: &Self, slot: string) -> Sender<M> {
+    let op = self.stageOrReuse(slot)
+    return Sender<M>.make(move op, self.inboxRef.clone())
+  }
+
+  /// Returns a cross-thread [`Port`] paired with the run next started in `slot` by this `update`.
+  pub fn port(self: &Self, slot: string) -> Port<M> {
+    let op = self.stageOrReuse(slot)
+    let runId = Shared<OpRecord>.with<u64>(&op, |r: &OpRecord| -> u64 { return r.runId })
+    return Port<M>.make(runId, self.portQueueRef.clone())
+  }
+
+  /// Returns a cross-thread [`Port`] valid for the lifetime of this component instance.
+  pub fn inbox(self: &Self) -> Port<M> {
+    return Port<M>.make(0, self.portQueueRef.clone())
+  }
+
+  /// Returns a cloned capability of registered singleton type `T` (`Services.provide`).
+  pub fn get<T: Handle + 'static>(self: &Self) -> T {
+    let tid = rawGetById<T>(&self.servicesRef)
+    return move tid
+  }
+
+  /// Commits all queued slot actions to `scheduler`, invalidates & warns on dangling staged
+  /// handles, forwards diagnostic warnings, and returns standalone emitted outputs from this turn.
+  pub effect fn finishUpdate(
+    self: &mut Self,
+    scheduler: &mut FiberScheduler,
+  ) -> List<O> ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    while List<String>.length(&self.warnings) > 0 {
+      let w = List<String>.remove(&mut self.warnings, 0)
+      scheduler.recordWarning(String.view(&w))
+    }
+    let mut leftover = Shared<List<StagedSlot>>.withMut<List<StagedSlot>>(
+      &self.staged,
+      |s: &mut List<StagedSlot>| -> List<StagedSlot> {
+        return Intrinsic.replace(s.*, List<StagedSlot>.make())
+      },
+    )
+    while List<StagedSlot>.length(&leftover) > 0 {
+      let item = List<StagedSlot>.remove(&mut leftover, 0)
+      invalidateOp(&item.op)
+      let mut msg = run String.copy("loom: dangling sender/port handle for slot `")
+      run msg.append(String.view(&item.name))
+      run msg.append("` was not paired with latest/queue in this update")
+      scheduler.recordDanglingWarning(String.view(&msg))
+    }
+
+    while List<CxAction>.length(&self.actions) > 0 {
+      let action = List<CxAction>.remove(&mut self.actions, 0)
+      match move action {
+        CxAction.Spawn { op, runnable } => {
+          run scheduler.spawnUnkeyed(self.ownerId, move op, move runnable)
+        }
+        CxAction.Latest { slot, op, runnable } => {
+          run scheduler.latestInSlot(self.ownerId, String.view(&slot), move op, move runnable)
+        }
+        CxAction.Queue { slot, op, runnable } => {
+          run scheduler.queueInSlot(self.ownerId, String.view(&slot), move op, move runnable)
+        }
+        CxAction.CancelSlot { slot } => {
+          scheduler.cancelSlot(self.ownerId, String.view(&slot))
+        }
+      }
+    }
+
+    return Intrinsic.replace(self.emitted, List<O>.make())
+  }
+}
+
+fn rawGetById<T: Handle + 'static>(servicesRef: &Shared<Services>) -> T {
+  return Shared<Services>.with<T>(servicesRef, |s: &Services| -> T { return s.get<T>() })
+}

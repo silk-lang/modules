@@ -1,0 +1,859 @@
+//! L0(e): bounded-input turn scheduler (`A -> settle`, `B -> settle`, `C`), closing over
+//! `emit`, fiber results, and `propsChanged` before subsequent queued input events, and
+//! preventing sustained input starvation of fibers.
+
+import instances {
+  Component,
+  Cx,
+  ErasedInstance,
+  Inbox,
+  OwnedEmit,
+  ViewBuilder,
+  mountRootWithSink,
+  settleTree,
+}
+import silk.collections.list { List }
+import silk.concurrency.fiber { Cancelled, Fiber, Outcome, Success }
+import silk.concurrency.local_scheduler { LocalDriver, LocalScheduler }
+import silk.concurrency.scheduler { Scheduler, TaskIdExhaustedError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.usize
+import silk.system.monotonic_clock { MonotonicClock, ReadyWatch }
+import silk.testing.testing { AssertionError, Testing }
+import silk.time.mark { Mark }
+
+struct EventVirtualClock {
+  pub mark: Mark,
+}
+
+impl MonotonicClock for EventVirtualClock {
+  effect fn now(self: &mut Self) -> Mark {
+    return self.mark
+  }
+
+  effect fn getResolution(self: &mut Self) -> u64 {
+    return 1
+  }
+
+  effect fn waitUntil(self: &mut Self, when: Mark) -> () {
+    self.mark = move when
+    return ()
+  }
+
+  effect fn waitFor(self: &mut Self, howLong: u64) -> () {
+    self.mark = MonotonicClock.deadlineAfter(&self.mark, howLong)
+    return ()
+  }
+
+  effect fn waitReady(self: &mut Self, watch: &mut [ReadyWatch], until: Option<Mark>) -> usize {
+    drop watch
+    match move until {
+      Option<Mark>.Some { value } => { self.mark = move value }
+      Option<Mark>.None => Intrinsic.trap("EventVirtualClock: no handle ready")
+    }
+    return 0
+  }
+}
+
+/// Queued host input event dispatched by Phase A of `TurnLoop`.
+pub enum HostEvent {
+  KeyEnter,
+  InputTick,
+}
+
+/// Runs one `A (bounded, settle per event) -> B (settle per message) -> C (step fibers)` pass.
+pub struct OrderLoop<RM: 'static, MM: 'static> {
+  pub inputQueue: List<HostEvent>,
+  pub dueModalMsgs: List<MM>,
+  pub dueRootMsgs: List<RM>,
+  pub rootInbox: Inbox<RM>,
+  pub modalInbox: Option<Inbox<MM>>,
+  pub pendingModalFibers: List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>,
+  pub pendingRootFibers: List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>,
+  pub inputBudgetPerPass: usize,
+  pub fiberStepBudget: usize,
+}
+
+impl<RM, MM> OrderLoop<RM, MM> {
+  pub fn make(
+    rootInbox: Inbox<RM>,
+    inputBudgetPerPass: usize,
+    fiberStepBudget: usize,
+  ) -> OrderLoop<RM, MM> {
+    return OrderLoop<RM, MM> {
+      inputQueue: List<HostEvent>.make(),
+      dueModalMsgs: List<MM>.make(),
+      dueRootMsgs: List<RM>.make(),
+      rootInbox: move rootInbox,
+      modalInbox: Option<Inbox<MM>>.None,
+      pendingModalFibers: List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.make(),
+      pendingRootFibers: List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.make(),
+      inputBudgetPerPass: inputBudgetPerPass,
+      fiberStepBudget: fiberStepBudget,
+    }
+  }
+
+  fn hasModalMounted(root: &ErasedInstance) -> bool {
+    return root.childCount() > 0 && root.childKeyEquals(0, "modal")
+  }
+
+  pub fn hasWork(self: &Self, driver: &LocalDriver) -> bool {
+    return List<HostEvent>.length(&self.inputQueue) > 0
+      || List<MM>.length(&self.dueModalMsgs) > 0
+      || List<RM>.length(&self.dueRootMsgs) > 0
+      || List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.length(&self.pendingModalFibers) > 0
+      || List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.length(&self.pendingRootFibers) > 0
+      || driver.hasReady()
+  }
+
+  fn harvestCompletedFibers(self: &mut Self) -> () {
+    let mut heap = Allocator.systemAllocatorProvider()
+    let mut nextModal = List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.make()
+    while List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.length(&self.pendingModalFibers) > 0 {
+      let f = List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.remove(&mut self.pendingModalFibers, 0)
+      match move f.tryAwait() {
+        Result<Outcome<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>, Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.Success {
+          value: outcome,
+        } => {
+          let Outcome<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled> { value } = move outcome
+          if let Success<MM> { value: msg } = move value {
+            drop run Effect.result(
+              List<MM>.append(&mut self.dueModalMsgs, move msg) |> Effect.provideMut<Allocator>(&mut heap),
+            )
+          }
+        }
+        Result<Outcome<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>, Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.Failure {
+          error: pending,
+        } => {
+          drop run Effect.result(
+            List<Fiber<MM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.append(&mut nextModal, move pending)
+              |> Effect.provideMut<Allocator>(&mut heap),
+          )
+        }
+      }
+    }
+    self.pendingModalFibers = move nextModal
+
+    let mut nextRoot = List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.make()
+    while List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.length(&self.pendingRootFibers) > 0 {
+      let f = List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.remove(&mut self.pendingRootFibers, 0)
+      match move f.tryAwait() {
+        Result<Outcome<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>, Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.Success {
+          value: outcome,
+        } => {
+          let Outcome<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled> { value } = move outcome
+          if let Success<RM> { value: msg } = move value {
+            drop run Effect.result(
+              List<RM>.append(&mut self.dueRootMsgs, move msg) |> Effect.provideMut<Allocator>(&mut heap),
+            )
+          }
+        }
+        Result<Outcome<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>, Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.Failure {
+          error: pending,
+        } => {
+          drop run Effect.result(
+            List<Fiber<RM, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.append(&mut nextRoot, move pending)
+              |> Effect.provideMut<Allocator>(&mut heap),
+          )
+        }
+      }
+    }
+    self.pendingRootFibers = move nextRoot
+    return ()
+  }
+
+  /// Executes one bounded pass:
+  /// A. Up to `inputBudgetPerPass` events, settling after EACH event before popping the next.
+  /// B. All currently due fiber messages, settling after EACH message.
+  /// C. Step `LocalDriver` for `fiberStepBudget` activations and harvest finished fibers.
+  pub effect fn runPass<ER: fn() -> RM, EM: fn() -> MM, TR: fn() -> RM>(
+    self: &mut Self,
+    root: &mut ErasedInstance,
+    driver: &mut LocalDriver,
+    enterRoot: ER,
+    enterModal: EM,
+    tickRoot: TR,
+  ) -> () ! OutOfMemoryError ? &mut Allocator | &mut MonotonicClock {
+    // Phase A: bounded input events, one at a time + immediate settle.
+    let mut handledInputs: usize = 0
+    while handledInputs < self.inputBudgetPerPass && List<HostEvent>.length(&self.inputQueue) > 0 {
+      let ev = List<HostEvent>.remove(&mut self.inputQueue, 0)
+      match move ev {
+        HostEvent.KeyEnter => {
+          if OrderLoop<RM, MM>.hasModalMounted(&root.*) {
+            if let Option<Inbox<MM>>.Some { value: mi } = &self.modalInbox {
+              mi.post(enterModal())
+            }
+          } else {
+            self.rootInbox.post(enterRoot())
+          }
+        }
+        HostEvent.InputTick => {
+          self.rootInbox.post(tickRoot())
+        }
+      }
+      drop run settleTree(&mut root.*)
+      handledInputs = handledInputs + 1
+    }
+
+    // Phase B: deliver currently due fiber results, settling after each.
+    let mut dueModalCount = List<MM>.length(&self.dueModalMsgs)
+    while dueModalCount > 0 {
+      let msg = List<MM>.remove(&mut self.dueModalMsgs, 0)
+      if OrderLoop<RM, MM>.hasModalMounted(&root.*) {
+        if let Option<Inbox<MM>>.Some { value: mi } = &self.modalInbox {
+          mi.post(move msg)
+          drop run settleTree(&mut root.*)
+        }
+      }
+      dueModalCount = dueModalCount - 1
+    }
+
+    let mut dueRootCount = List<RM>.length(&self.dueRootMsgs)
+    while dueRootCount > 0 {
+      let msg = List<RM>.remove(&mut self.dueRootMsgs, 0)
+      self.rootInbox.post(move msg)
+      drop run settleTree(&mut root.*)
+      dueRootCount = dueRootCount - 1
+    }
+
+    // Phase C: advance ready fibers by `fiberStepBudget`.
+    drop run driver.step(self.fiberStepBudget)
+    self.harvestCompletedFibers()
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared L0(e) Modal & Root Components
+// ---------------------------------------------------------------------------
+
+struct ModalProps {
+  pub forceCloseOnProp: bool,
+}
+
+union ModalMsg {
+  Enter,
+  FiberDoneClose,
+}
+
+union ModalOut {
+  Mounted { inbox: Inbox<ModalMsg> },
+  RecordedEnter,
+  RequestClose,
+}
+
+struct ModalComp {
+  emittedCloseOnProp: bool,
+}
+
+impl Component<ModalProps, ModalMsg, ModalOut> for ModalComp {
+  effect fn init(props: &ModalProps, cx: &mut Cx<ModalMsg, ModalOut>) -> ModalComp
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.emit(ModalOut.Mounted { inbox: cx.inbox.clone() })
+    return ModalComp { emittedCloseOnProp: false }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &ModalProps,
+    message: ModalMsg,
+    cx: &mut Cx<ModalMsg, ModalOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      ModalMsg.Enter => {
+        cx.emit(ModalOut.RecordedEnter)
+        if !props.forceCloseOnProp {
+          cx.emit(ModalOut.RequestClose)
+        }
+      }
+      ModalMsg.FiberDoneClose => {
+        cx.emit(ModalOut.RequestClose)
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(
+    self: &mut Self,
+    props: &ModalProps,
+    cx: &mut Cx<ModalMsg, ModalOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if props.forceCloseOnProp && !self.emittedCloseOnProp {
+      self.emittedCloseOnProp = true
+      cx.emit(ModalOut.RequestClose)
+    }
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &ModalProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+/// Variant using `closeOnEnter = false` so Test 3 (`propsChanged`) explicitly triggers close ONLY via `propsChanged`!
+struct PropCloseProps {
+  pub shouldClose: bool,
+}
+
+union PropModalOut {
+  Mounted { inbox: Inbox<ModalMsg> },
+  RecordedEnterAndAskPropFlip,
+  RequestCloseFromProp,
+}
+
+struct PropCloseModal {
+  closedOnce: bool,
+}
+
+impl Component<PropCloseProps, ModalMsg, PropModalOut> for PropCloseModal {
+  effect fn init(props: &PropCloseProps, cx: &mut Cx<ModalMsg, PropModalOut>) -> PropCloseModal
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.emit(PropModalOut.Mounted { inbox: cx.inbox.clone() })
+    return PropCloseModal { closedOnce: false }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &PropCloseProps,
+    message: ModalMsg,
+    cx: &mut Cx<ModalMsg, PropModalOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      ModalMsg.Enter => { cx.emit(PropModalOut.RecordedEnterAndAskPropFlip) }
+      ModalMsg.FiberDoneClose => { cx.emit(PropModalOut.RequestCloseFromProp) }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(
+    self: &mut Self,
+    props: &PropCloseProps,
+    cx: &mut Cx<ModalMsg, PropModalOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if props.shouldClose && !self.closedOnce {
+      self.closedOnce = true
+      cx.emit(PropModalOut.RequestCloseFromProp)
+    }
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &PropCloseProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+// Root component parameterized nicely per test or one flexible AppRoot component!
+struct RootStats {
+  pub modalEnters: usize,
+  pub rootEnters: usize,
+  pub ticksHandled: usize,
+  pub fiberDeliveredAtTick: usize,
+  pub gotFiberResult: bool,
+}
+
+union AppRootMsg {
+  EnterRoot,
+  InputTick,
+  FiberArrived { value: i64 },
+  FromModal { ev: ModalOut },
+}
+
+union AppRootEvent {
+  Initialized { stats: Shared<RootStats> },
+  ModalMounted { inbox: Inbox<ModalMsg> },
+}
+
+struct AppRoot {
+  modalOpen: bool,
+  stats: Shared<RootStats>,
+}
+
+impl Component<(), AppRootMsg, AppRootEvent> for AppRoot {
+  effect fn init(props: &(), cx: &mut Cx<AppRootMsg, AppRootEvent>) -> AppRoot
+  ! OutOfMemoryError ? &mut Allocator {
+    let stats = run Shared<RootStats>.make(RootStats {
+      modalEnters: 0,
+      rootEnters: 0,
+      ticksHandled: 0,
+      fiberDeliveredAtTick: 9999,
+      gotFiberResult: false,
+    })
+    cx.emit(AppRootEvent.Initialized { stats: Shared<RootStats>.clone(&stats) })
+    return AppRoot { modalOpen: true, stats: move stats }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: AppRootMsg,
+    cx: &mut Cx<AppRootMsg, AppRootEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      AppRootMsg.EnterRoot => {
+        Shared<RootStats>.withMut<()>(
+          &self.stats,
+          |s: &mut RootStats| -> () {
+            s.rootEnters = s.rootEnters + 1
+            return ()
+          },
+        )
+      }
+      AppRootMsg.InputTick => {
+        Shared<RootStats>.withMut<()>(
+          &self.stats,
+          |s: &mut RootStats| -> () {
+            s.ticksHandled = s.ticksHandled + 1
+            return ()
+          },
+        )
+      }
+      AppRootMsg.FiberArrived { value } => {
+        Shared<RootStats>.withMut<()>(
+          &self.stats,
+          |s: &mut RootStats| -> () {
+            if value == 999 {
+              s.gotFiberResult = true
+              s.fiberDeliveredAtTick = s.ticksHandled
+            }
+            return ()
+          },
+        )
+      }
+      AppRootMsg.FromModal { ev } => {
+        match move ev {
+          ModalOut.Mounted { inbox } => {
+            cx.emit(AppRootEvent.ModalMounted { inbox: move inbox })
+          }
+          ModalOut.RecordedEnter => {
+            Shared<RootStats>.withMut<()>(
+              &self.stats,
+              |s: &mut RootStats| -> () {
+                s.modalEnters = s.modalEnters + 1
+                return ()
+              },
+            )
+          }
+          ModalOut.RequestClose => {
+            self.modalOpen = false
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<AppRootMsg, AppRootEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    if self.modalOpen {
+      let sink = run view.emit(|ev: ModalOut| -> AppRootMsg {
+        return AppRootMsg.FromModal { ev: move ev }
+      })
+      run view.childWith<ModalComp, ModalProps, ModalMsg, ModalOut>(
+        "modal",
+        ModalProps { forceCloseOnProp: false },
+        move sink,
+      )
+    }
+    return ()
+  }
+}
+
+// Hook functions (non-capturing `fn<'static>`)
+fn mkEnterRoot() -> AppRootMsg { return AppRootMsg.EnterRoot }
+fn mkEnterModal() -> ModalMsg { return ModalMsg.Enter }
+fn mkTickRoot() -> AppRootMsg { return AppRootMsg.InputTick }
+
+fn extractAppRootInit(events: &Inbox<AppRootEvent>) -> RootInitExtracted {
+  let mut statsOpt = Option<Shared<RootStats>>.None
+  let mut modalOpt = Option<Inbox<ModalMsg>>.None
+  let mut list = events.drain()
+  while List<AppRootEvent>.length(&list) > 0 {
+    match List<AppRootEvent>.remove(&mut list, 0) {
+      AppRootEvent.Initialized { stats } => { statsOpt = Option<Shared<RootStats>>.Some { value: move stats } }
+      AppRootEvent.ModalMounted { inbox } => { modalOpt = Option<Inbox<ModalMsg>>.Some { value: move inbox } }
+    }
+  }
+  return RootInitExtracted {
+    stats: match move statsOpt {
+      Option<Shared<RootStats>>.Some { value } => move value
+      Option<Shared<RootStats>>.None => Intrinsic.trap("missing stats")
+    },
+    modalInbox: match move modalOpt {
+      Option<Inbox<ModalMsg>>.Some { value } => move value
+      Option<Inbox<ModalMsg>>.None => Intrinsic.trap("missing modal inbox")
+    },
+  }
+}
+
+struct RootInitExtracted {
+  pub stats: Shared<RootStats>,
+  pub modalInbox: Inbox<ModalMsg>,
+}
+
+fn readStats(stats: &Shared<RootStats>) -> RootStats {
+  return Shared<RootStats>.with<RootStats>(
+    stats,
+    |s: &RootStats| -> RootStats {
+      return RootStats {
+        modalEnters: s.modalEnters,
+        rootEnters: s.rootEnters,
+        ticksHandled: s.ticksHandled,
+        fiberDeliveredAtTick: s.fiberDeliveredAtTick,
+        gotFiberResult: s.gotFiberResult,
+      }
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// L0(e) Tests
+// ---------------------------------------------------------------------------
+
+// --- Test 1: Queued Enter #1 emit closes modal before Enter #2 dispatches ---
+
+effect fn runL0eQueuedEnterEmit() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> ? &mut Allocator {
+  let mut clock = EventVirtualClock { mark: Mark.make(1, 0) }
+  let mut driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock)
+  let events = run Inbox<AppRootEvent>.make()
+  let sink = run OwnedEmit<AppRootEvent>.make(events.clone(), |e: AppRootEvent| -> AppRootEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<AppRoot, (), AppRootMsg, AppRootEvent>(
+    "root",
+    (),
+    move sink,
+  )
+  let initInfo = extractAppRootInit(&events)
+
+  let mut loopState = OrderLoop<AppRootMsg, ModalMsg>.make(
+    mounted.inbox.clone(),
+    4,
+    16,
+  )
+  loopState.modalInbox = Option<Inbox<ModalMsg>>.Some { value: move initInfo.modalInbox }
+
+  run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.KeyEnter)
+  run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.KeyEnter)
+
+  run loopState.runPass(&mut mounted.instance, &mut driver, mkEnterRoot, mkEnterModal, mkTickRoot)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+
+  let snap = readStats(&initInfo.stats)
+  run Testing.expect(snap.modalEnters == 1, "first Enter reached modal")
+  run Testing.expect(snap.rootEnters == 1, "second Enter bypassed closed modal and reached root")
+  run Testing.expect(mounted.instance.childCount() == 0, "modal is unmounted")
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0eQueuedEnterEmitClosesModalBeforeSecondEnter() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0eQueuedEnterEmit() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 2: Fiber result closes modal before a queued Enter is dispatched ---
+
+effect fn closingFiberWork() -> ModalMsg
+! OutOfMemoryError | TaskIdExhaustedError | Cancelled
+? &mut Scheduler | &mut MonotonicClock {
+  run Fiber.yieldNow()
+  return ModalMsg.FiberDoneClose
+}
+
+effect fn runL0eFiberResultClosesModalBeforeQueuedEnter() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> ? &mut Allocator {
+  let mut clock = EventVirtualClock { mark: Mark.make(2, 0) }
+  let mut driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock)
+  let events = run Inbox<AppRootEvent>.make()
+  let sink = run OwnedEmit<AppRootEvent>.make(events.clone(), |e: AppRootEvent| -> AppRootEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<AppRoot, (), AppRootMsg, AppRootEvent>(
+    "root",
+    (),
+    move sink,
+  )
+  let initInfo = extractAppRootInit(&events)
+
+  let mut loopState = OrderLoop<AppRootMsg, ModalMsg>.make(
+    mounted.inbox.clone(),
+    4,
+    16,
+  )
+  loopState.modalInbox = Option<Inbox<ModalMsg>>.Some { value: move initInfo.modalInbox }
+
+  // Spawn modal fiber whose result requests close.
+  let handle = run driver.spawn<ModalMsg, OutOfMemoryError | TaskIdExhaustedError | Cancelled>(
+    closingFiberWork(),
+  )
+  run List<Fiber<ModalMsg, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.append(
+    &mut loopState.pendingModalFibers,
+    handle.intoFiber(),
+  )
+
+  // Queue 8 InputTicks + KeyEnter so Pass 1 handles ticks (budget=4), Phase C finishes fiber,
+  // Pass 2 handles remaining 4 ticks, then Phase B settles FiberDoneClose BEFORE Pass 3 handles KeyEnter.
+  let mut k: usize = 0
+  while k < 8 {
+    run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.InputTick)
+    k = k + 1
+  }
+  run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.KeyEnter)
+
+  while loopState.hasWork(&driver) {
+    run loopState.runPass(&mut mounted.instance, &mut driver, mkEnterRoot, mkEnterModal, mkTickRoot)
+      |> Effect.provideMut<MonotonicClock>(&mut clock)
+  }
+
+  let snap = readStats(&initInfo.stats)
+  run Testing.expect(snap.ticksHandled == 8, "all 8 input ticks handled")
+  run Testing.expect(snap.modalEnters == 0, "modal closed by fiber result before queued KeyEnter dispatched")
+  run Testing.expect(snap.rootEnters == 1, "queued KeyEnter arrived after modal closed and hit root")
+  run Testing.expect(mounted.instance.childCount() == 0, "modal is unmounted")
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0eFiberResultClosesModalBeforeQueuedEnter() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0eFiberResultClosesModalBeforeQueuedEnter() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 3: propsChanged closes modal during flush before second Enter ---
+
+union PropRootMsg {
+  EnterRoot,
+  InputTick,
+  FromModal { ev: PropModalOut },
+}
+
+union PropRootEvent {
+  Initialized { stats: Shared<RootStats> },
+  ModalMounted { inbox: Inbox<ModalMsg> },
+}
+
+struct PropRoot {
+  modalOpen: bool,
+  triggerCloseProp: bool,
+  stats: Shared<RootStats>,
+}
+
+impl Component<(), PropRootMsg, PropRootEvent> for PropRoot {
+  effect fn init(props: &(), cx: &mut Cx<PropRootMsg, PropRootEvent>) -> PropRoot
+  ! OutOfMemoryError ? &mut Allocator {
+    let stats = run Shared<RootStats>.make(RootStats {
+      modalEnters: 0,
+      rootEnters: 0,
+      ticksHandled: 0,
+      fiberDeliveredAtTick: 9999,
+      gotFiberResult: false,
+    })
+    cx.emit(PropRootEvent.Initialized { stats: Shared<RootStats>.clone(&stats) })
+    return PropRoot { modalOpen: true, triggerCloseProp: false, stats: move stats }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: PropRootMsg,
+    cx: &mut Cx<PropRootMsg, PropRootEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      PropRootMsg.EnterRoot => {
+        Shared<RootStats>.withMut<()>(
+          &self.stats,
+          |s: &mut RootStats| -> () {
+            s.rootEnters = s.rootEnters + 1
+            return ()
+          },
+        )
+      }
+      PropRootMsg.InputTick => {}
+      PropRootMsg.FromModal { ev } => {
+        match move ev {
+          PropModalOut.Mounted { inbox } => {
+            cx.emit(PropRootEvent.ModalMounted { inbox: move inbox })
+          }
+          PropModalOut.RecordedEnterAndAskPropFlip => {
+            Shared<RootStats>.withMut<()>(
+              &self.stats,
+              |s: &mut RootStats| -> () {
+                s.modalEnters = s.modalEnters + 1
+                return ()
+              },
+            )
+            self.triggerCloseProp = true
+          }
+          PropModalOut.RequestCloseFromProp => {
+            self.modalOpen = false
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<PropRootMsg, PropRootEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    if self.modalOpen {
+      let sink = run view.emit(|ev: PropModalOut| -> PropRootMsg {
+        return PropRootMsg.FromModal { ev: move ev }
+      })
+      run view.childWith<PropCloseModal, PropCloseProps, ModalMsg, PropModalOut>(
+        "modal",
+        PropCloseProps { shouldClose: self.triggerCloseProp },
+        move sink,
+      )
+    }
+    return ()
+  }
+}
+
+fn mkPropEnterRoot() -> PropRootMsg { return PropRootMsg.EnterRoot }
+fn mkPropTickRoot() -> PropRootMsg { return PropRootMsg.InputTick }
+
+effect fn runL0ePropsChangedClosesModal() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> ? &mut Allocator {
+  let mut clock = EventVirtualClock { mark: Mark.make(3, 0) }
+  let mut driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock)
+  let events = run Inbox<PropRootEvent>.make()
+  let sink = run OwnedEmit<PropRootEvent>.make(events.clone(), |e: PropRootEvent| -> PropRootEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<PropRoot, (), PropRootMsg, PropRootEvent>(
+    "root",
+    (),
+    move sink,
+  )
+
+  let mut statsOpt = Option<Shared<RootStats>>.None
+  let mut modalOpt = Option<Inbox<ModalMsg>>.None
+  let mut initEvs = events.drain()
+  while List<PropRootEvent>.length(&initEvs) > 0 {
+    match List<PropRootEvent>.remove(&mut initEvs, 0) {
+      PropRootEvent.Initialized { stats } => { statsOpt = Option<Shared<RootStats>>.Some { value: move stats } }
+      PropRootEvent.ModalMounted { inbox } => { modalOpt = Option<Inbox<ModalMsg>>.Some { value: move inbox } }
+    }
+  }
+  let stats = match move statsOpt {
+    Option<Shared<RootStats>>.Some { value } => move value
+    Option<Shared<RootStats>>.None => Intrinsic.trap("missing stats")
+  }
+  let modalInbox = match move modalOpt {
+    Option<Inbox<ModalMsg>>.Some { value } => move value
+    Option<Inbox<ModalMsg>>.None => Intrinsic.trap("missing modal inbox")
+  }
+
+  let mut loopState = OrderLoop<PropRootMsg, ModalMsg>.make(
+    mounted.inbox.clone(),
+    4,
+    16,
+  )
+  loopState.modalInbox = Option<Inbox<ModalMsg>>.Some { value: move modalInbox }
+
+  run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.KeyEnter)
+  run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.KeyEnter)
+
+  run loopState.runPass(&mut mounted.instance, &mut driver, mkPropEnterRoot, mkEnterModal, mkPropTickRoot)
+    |> Effect.provideMut<MonotonicClock>(&mut clock)
+
+  let snap = readStats(&stats)
+  run Testing.expect(snap.modalEnters == 1, "first Enter reached PropCloseModal")
+  run Testing.expect(snap.rootEnters == 1, "propsChanged emission settled and closed modal before second Enter")
+  run Testing.expect(mounted.instance.childCount() == 0, "modal unmounted after propsChanged close")
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0ePropsChangedClosesModalBeforeSecondEnter() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0ePropsChangedClosesModal() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 4: sustained 50-event input burst does not starve fiber result ---
+
+effect fn yieldingRootFiber() -> AppRootMsg
+! OutOfMemoryError | TaskIdExhaustedError | Cancelled
+? &mut Scheduler | &mut MonotonicClock {
+  run Fiber.yieldNow()
+  return AppRootMsg.FiberArrived { value: 999 }
+}
+
+effect fn runL0eSustainedInputDoesNotStarveFiber() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> ? &mut Allocator {
+  let mut clock = EventVirtualClock { mark: Mark.make(4, 0) }
+  let mut driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock)
+  let events = run Inbox<AppRootEvent>.make()
+  let sink = run OwnedEmit<AppRootEvent>.make(events.clone(), |e: AppRootEvent| -> AppRootEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<AppRoot, (), AppRootMsg, AppRootEvent>(
+    "root",
+    (),
+    move sink,
+  )
+  let initInfo = extractAppRootInit(&events)
+
+  let mut loopState = OrderLoop<AppRootMsg, ModalMsg>.make(
+    mounted.inbox.clone(),
+    4,
+    16,
+  )
+  loopState.modalInbox = Option<Inbox<ModalMsg>>.Some { value: move initInfo.modalInbox }
+
+  let mut i: usize = 0
+  while i < 50 {
+    run List<HostEvent>.append(&mut loopState.inputQueue, HostEvent.InputTick)
+    i = i + 1
+  }
+
+  let handle = run driver.spawn<AppRootMsg, OutOfMemoryError | TaskIdExhaustedError | Cancelled>(
+    yieldingRootFiber(),
+  )
+  run List<Fiber<AppRootMsg, OutOfMemoryError | TaskIdExhaustedError | Cancelled>>.append(
+    &mut loopState.pendingRootFibers,
+    handle.intoFiber(),
+  )
+
+  while loopState.hasWork(&driver) {
+    run loopState.runPass(&mut mounted.instance, &mut driver, mkEnterRoot, mkEnterModal, mkTickRoot)
+      |> Effect.provideMut<MonotonicClock>(&mut clock)
+  }
+
+  let snap = readStats(&initInfo.stats)
+  run Testing.expect(snap.gotFiberResult, "fiber result 999 arrived")
+  run Testing.expect(snap.ticksHandled == 50, "all 50 sustained input events completed")
+  run Testing.expect(
+    snap.fiberDeliveredAtTick < 50,
+    "fiber result delivered under sustained input well before all 50 ticks finished",
+  )
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0eSustainedInputDoesNotStarveFiberResult() -> ()
+! OutOfMemoryError | TaskIdExhaustedError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0eSustainedInputDoesNotStarveFiber() |> Effect.provideMut<Allocator>(&mut allocator)
+}

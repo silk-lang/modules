@@ -1,0 +1,586 @@
+//! Pooled CPU compute service (`Pool`) and free helper (`compute`) integrated with
+//! Loom's turn-driven `LocalDriver` and `OpRecord` draining.
+//!
+//! `Pool` exposes a concrete non-generic `session()` operation returning a [`PoolSession`] so
+//! [`compute`] stays generic over any `for<'a> once fn(I, &'a Cancel) -> T` callback, parks
+//! cleanly via `Execution.park`, propagates cooperative [`Cancel`] tokens on drop, and updates
+//! `OpRecord.activePoolJobs` so `latest` drains active pool workers before launching replacements.
+import cancel { Cancel }
+import op_record { OpRecord, decrementActivePoolJobs, incrementActivePoolJobs, isOpInvalidated }
+import silk.collections.list { List }
+import silk.concurrency.execution { Execution, Wake }
+import silk.concurrency.fiber { Fiber }
+import silk.concurrency.scheduler { Scheduler }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread { Transferable }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Drop }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.usize
+import ui_transport.cancel { CancellationToken }
+import ui_transport.channel { UnboundedChannel, UnboundedPair, UnboundedReceiver, UnboundedSender }
+import ui_transport.pool { WorkPoolHandle }
+import ui_transport.wake { WakeHandle }
+
+/// CPU compute service provided inside Loom fibers (`WorkPool(PoolQos.App)` in apps, inline or
+/// pooled in tests).
+pub service Pool {
+  effect fn session() -> PoolSession ? &mut Pool
+}
+
+/// Session capability acquired from [`Pool.session`] to submit one or more compute jobs.
+pub struct PoolSession {
+  mode: PoolMode,
+  op: Option<Shared<OpRecord>>,
+}
+
+impl PoolSession {
+  /// Clones this session keeping its attached `OpRecord`.
+  pub fn clone(self: &Self) -> PoolSession {
+    return PoolSession {
+      mode: self.mode.clone(),
+      op: cloneOpOpt(&self.op),
+    }
+  }
+}
+
+fn runInlineWorker<
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  input: I,
+  work: F,
+  cancel: &Cancel,
+) -> T {
+  return (move work)(move input, cancel)
+}
+
+/// Runs `work(input, cancel)` on the active [`Pool`] provider and parks the calling fiber until
+/// completion, propagating cooperative cancellation on interrupt.
+pub effect fn compute<
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  input: I,
+  work: F,
+) -> T ! OutOfMemoryError ? &mut Pool {
+  let session = run Pool.session()
+  return match &session.mode {
+    PoolMode.Inline => {
+      let cancel = run Cancel.make()
+      runInlineWorker<I, T, F>(move input, move work, &cancel)
+    }
+    PoolMode.Threaded { pool, wake, sender, jobs, nextJobId } => {
+      let prepared = run prepareThreaded<I, T, F>(
+        &pool,
+        &wake,
+        &sender,
+        &jobs,
+        &nextJobId,
+        &session.op,
+        move input,
+        move work,
+      )
+      let PreparedPoolJob<T> { jobId, cancel, jobs: jobTable, resultCell } = move prepared
+      let mut guard = PoolParkGuard {
+        armed: true,
+        jobId: jobId,
+        cancel: move cancel,
+        jobs: Shared<List<JobEntry>>.clone(&jobTable),
+      }
+      run Execution.park(registerJobWake(jobId, Shared<List<JobEntry>>.clone(&jobTable)))
+      guard.armed = false
+      finishThreaded<T>(jobId, &jobTable, &resultCell)
+    }
+  }
+}
+
+/// Test helper identical to [`compute`] except it yields once after pool submission and before
+/// calling `Execution.park`, deterministically exercising early worker completion races.
+pub effect fn computeYieldingBeforeParkForTest<
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  input: I,
+  work: F,
+) -> T ! OutOfMemoryError ? &mut Pool | &mut Scheduler {
+  let session = run Pool.session()
+  return match &session.mode {
+    PoolMode.Inline => {
+      let cancel = run Cancel.make()
+      runInlineWorker<I, T, F>(move input, move work, &cancel)
+    }
+    PoolMode.Threaded { pool, wake, sender, jobs, nextJobId } => {
+      let prepared = run prepareThreaded<I, T, F>(
+        &pool,
+        &wake,
+        &sender,
+        &jobs,
+        &nextJobId,
+        &session.op,
+        move input,
+        move work,
+      )
+      let PreparedPoolJob<T> { jobId, cancel, jobs: jobTable, resultCell } = move prepared
+      let mut guard = PoolParkGuard {
+        armed: true,
+        jobId: jobId,
+        cancel: move cancel,
+        jobs: Shared<List<JobEntry>>.clone(&jobTable),
+      }
+      run Fiber.yieldNow()
+      run Execution.park(registerJobWake(jobId, Shared<List<JobEntry>>.clone(&jobTable)))
+      guard.armed = false
+      finishThreaded<T>(jobId, &jobTable, &resultCell)
+    }
+  }
+}
+
+/// Cross-thread completion signal emitted by pool workers onto the app thread's wakeup channel.
+pub union PoolEvent {
+  JobDone { pub jobId: u64 },
+}
+
+union JobPhase {
+  Pending,
+  Parked { wake: Wake },
+  Completed,
+  JobCancelled,
+}
+
+struct JobEntry {
+  jobId: u64,
+  op: Option<Shared<OpRecord>>,
+  phase: JobPhase,
+}
+
+struct PoolParkGuard {
+  armed: bool,
+  jobId: u64,
+  cancel: CancellationToken,
+  jobs: Shared<List<JobEntry>>,
+}
+
+impl Drop for PoolParkGuard {
+  fn drop(self: &mut Self) -> () {
+    if self.armed {
+      self.armed = false
+      self.cancel.request()
+      Shared<List<JobEntry>>.withMut<()>(
+        &self.jobs,
+        |entries: &mut List<JobEntry>| -> () {
+          let mut i: usize = 0
+          let count = List<JobEntry>.length(&entries.*)
+          while i < count {
+            let slice = List<JobEntry>.asMutSlice(&mut entries.*)
+            if slice[i].jobId == self.jobId {
+              let _old = Intrinsic.replace(slice[i].phase, JobPhase.JobCancelled)
+              return ()
+            }
+            i = i + 1
+          }
+          return ()
+        },
+      )
+    }
+    return ()
+  }
+}
+
+fn registerJobWake(wake: Wake, jobId: u64, jobs: Shared<List<JobEntry>>) -> () {
+  let immediateWake = Shared<List<JobEntry>>.withMut<Option<Wake>>(
+    &jobs,
+    |entries: &mut List<JobEntry>| -> Option<Wake> {
+      let mut i: usize = 0
+      let count = List<JobEntry>.length(&entries.*)
+      while i < count {
+        let slice = List<JobEntry>.asMutSlice(&mut entries.*)
+        if slice[i].jobId == jobId {
+          let prev = Intrinsic.replace(slice[i].phase, JobPhase.Pending)
+          match move prev {
+            JobPhase.Completed => {
+              slice[i].phase = JobPhase.Completed
+              return Option<Wake>.Some { value: move wake }
+            }
+            JobPhase.JobCancelled => {
+              slice[i].phase = JobPhase.JobCancelled
+              return Option<Wake>.Some { value: move wake }
+            }
+            JobPhase.Pending => {
+              slice[i].phase = JobPhase.Parked { wake: move wake }
+              return Option<Wake>.None
+            }
+            JobPhase.Parked { wake: oldWake } => {
+              drop oldWake
+              slice[i].phase = JobPhase.Parked { wake: move wake }
+              return Option<Wake>.None
+            }
+          }
+        }
+        i = i + 1
+      }
+      return Option<Wake>.Some { value: move wake }
+    },
+  )
+  if let Option<Wake>.Some { value: w } = move immediateWake {
+    Execution.wake(move w)
+  }
+  return ()
+}
+
+struct PoolWorkerEnvelope<I: 'static + Transferable, T: 'static + Transferable, F: 'static> {
+  jobId: u64,
+  sender: UnboundedSender<PoolEvent>,
+  resultCell: Arc<Mutex<Option<T>>>,
+  payload: I,
+  work: F,
+}
+
+fn poolWorkerTrampoline<
+  'a,
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'b> once fn(I, &'b Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  env: PoolWorkerEnvelope<I, T, F>,
+  cancel: &'a CancellationToken,
+) -> () {
+  let PoolWorkerEnvelope<I, T, F> { jobId, sender, resultCell, payload, work } = move env
+  let wrappedCancel = Cancel.fromToken(cancel.clone())
+  let value = (move work)(move payload, &wrappedCancel)
+  let mut guard = resultCell.get().lock()
+  let slot = guard.getMut()
+  drop Intrinsic.replace(slot.*, Option<T>.Some { value: move value })
+  drop guard
+  drop run Effect.result(sender.send(PoolEvent.JobDone { jobId: jobId }))
+  return ()
+}
+
+fn cloneOpOpt(op: &Option<Shared<OpRecord>>) -> Option<Shared<OpRecord>> {
+  return match &op.* {
+    Option<Shared<OpRecord>>.Some { value } => Option<Shared<OpRecord>>.Some {
+      value: Shared<OpRecord>.clone(&value),
+    }
+    Option<Shared<OpRecord>>.None => Option<Shared<OpRecord>>.None
+  }
+}
+
+union PoolMode {
+  Inline,
+  Threaded {
+    pool: WorkPoolHandle,
+    wake: WakeHandle,
+    sender: UnboundedSender<PoolEvent>,
+    jobs: Shared<List<JobEntry>>,
+    nextJobId: Shared<u64>,
+  },
+}
+
+impl PoolMode {
+  fn clone(self: &Self) -> PoolMode {
+    return match &self.* {
+      PoolMode.Inline => PoolMode.Inline
+      PoolMode.Threaded { pool, wake, sender, jobs, nextJobId } => PoolMode.Threaded {
+        pool: pool.clone(),
+        wake: wake.clone(),
+        sender: sender.clone(),
+        jobs: Shared<List<JobEntry>>.clone(&jobs),
+        nextJobId: Shared<u64>.clone(&nextJobId),
+      }
+    }
+  }
+}
+
+struct PreparedPoolJob<T: 'static + Transferable> {
+  jobId: u64,
+  cancel: CancellationToken,
+  jobs: Shared<List<JobEntry>>,
+  resultCell: Arc<Mutex<Option<T>>>,
+}
+
+effect fn prepareThreaded<
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  pool: &WorkPoolHandle,
+  wake: &WakeHandle,
+  sender: &UnboundedSender<PoolEvent>,
+  jobs: &Shared<List<JobEntry>>,
+  nextJobId: &Shared<u64>,
+  op: &Option<Shared<OpRecord>>,
+  input: I,
+  work: F,
+) -> PreparedPoolJob<T> ! OutOfMemoryError {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let jobId = Shared<u64>.withMut<u64>(
+    nextJobId,
+    |id: &mut u64| -> u64 {
+      let cur = id.*
+      id.* = cur + 1
+      return cur
+    },
+  )
+  if let Option<Shared<OpRecord>>.Some { value: opRec } = &op.* {
+    incrementActivePoolJobs(&opRec)
+  }
+  let cancel = run CancellationToken.make()
+  let emptyCell = run Mutex<Option<T>>.make(Option<T>.None)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let resultCell = run Arc<Mutex<Option<T>>>.make(move emptyCell)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  let entry = JobEntry {
+    jobId: jobId,
+    op: cloneOpOpt(op),
+    phase: JobPhase.Pending,
+  }
+  let mut takenJobs = Shared<List<JobEntry>>.withMut<List<JobEntry>>(
+    jobs,
+    |entries: &mut List<JobEntry>| -> List<JobEntry> {
+      return Intrinsic.replace(entries.*, List<JobEntry>.make())
+    },
+  )
+  run List<JobEntry>.append(&mut takenJobs, move entry)
+    |> Effect.provideMut<Allocator>(&mut allocator)
+  Shared<List<JobEntry>>.withMut<()>(
+    jobs,
+    |entries: &mut List<JobEntry>| -> () {
+      entries.* = move takenJobs
+      return ()
+    },
+  )
+  let env = PoolWorkerEnvelope<I, T, F> {
+    jobId: jobId,
+    sender: sender.clone(),
+    resultCell: resultCell.clone(),
+    payload: move input,
+    work: move work,
+  }
+  drop run pool.submitWith(
+    0,
+    move env,
+    poolWorkerTrampoline,
+    cancel.clone(),
+    wake.clone(),
+  )
+  return PreparedPoolJob<T> {
+    jobId: jobId,
+    cancel: move cancel,
+    jobs: Shared<List<JobEntry>>.clone(jobs),
+    resultCell: move resultCell,
+  }
+}
+
+fn finishThreaded<T: 'static + Transferable>(
+  jobId: u64,
+  jobs: &Shared<List<JobEntry>>,
+  resultCell: &Arc<Mutex<Option<T>>>,
+) -> T {
+  let mut completedOk = false
+  Shared<List<JobEntry>>.withMut<()>(
+    jobs,
+    |entries: &mut List<JobEntry>| -> () {
+      let mut idx: usize = 0
+      while idx < List<JobEntry>.length(&entries.*) {
+        let slice = List<JobEntry>.asSlice(&entries.*)
+        if slice[idx].jobId == jobId {
+          let removed = List<JobEntry>.remove(&mut entries.*, idx)
+          if let JobPhase.Completed = move removed.phase {
+            completedOk = true
+          }
+          return ()
+        }
+        idx = idx + 1
+      }
+      return ()
+    },
+  )
+  if !completedOk {
+    return Intrinsic.trap("compute resumed without Completed JobEntry")
+  }
+  let mut cellGuard = resultCell.get().lock()
+  let taken = Intrinsic.replace(cellGuard.getMut().*, Option<T>.None)
+  drop cellGuard
+  return match move taken {
+    Option<T>.Some { value } => move value
+    Option<T>.None => Intrinsic.trap("compute: worker completed without storing value")
+  }
+}
+
+/// App-thread coordinator owning the pool completion queue and job phase table.
+pub struct PoolCoordinator {
+  mode: PoolMode,
+  receiver: Option<UnboundedReceiver<PoolEvent>>,
+}
+
+impl PoolCoordinator {
+  /// Creates a synchronous inline coordinator requiring no worker threads.
+  pub fn inline() -> PoolCoordinator {
+    return PoolCoordinator {
+      mode: PoolMode.Inline,
+      receiver: Option<UnboundedReceiver<PoolEvent>>.None,
+    }
+  }
+
+  /// Creates a pool-backed coordinator posting completion wakes to `wake`.
+  pub effect fn pooled(
+    pool: WorkPoolHandle,
+    wake: WakeHandle,
+  ) -> PoolCoordinator ! OutOfMemoryError ? &mut Allocator {
+    let pair = run UnboundedChannel.make<PoolEvent>(wake.clone())
+    let UnboundedPair<PoolEvent> { sender, receiver } = move pair
+    let jobs = run Shared<List<JobEntry>>.make(List<JobEntry>.make())
+    let nextJobId = run Shared<u64>.make(1)
+    return PoolCoordinator {
+      mode: PoolMode.Threaded {
+        pool: move pool,
+        wake: move wake,
+        sender: move sender,
+        jobs: move jobs,
+        nextJobId: move nextJobId,
+      },
+      receiver: Option<UnboundedReceiver<PoolEvent>>.Some { value: move receiver },
+    }
+  }
+
+  /// Returns `true` when this coordinator dispatches to a real `WorkPool`.
+  pub fn isPooled(self: &Self) -> bool {
+    return match &self.mode {
+      PoolMode.Inline => false
+      PoolMode.Threaded { .. } => true
+    }
+  }
+
+  /// Creates a per-fiber `Pool` service provider bound optionally to `op`.
+  pub fn clientForRun(self: &Self, op: Option<Shared<OpRecord>>) -> PoolClient {
+    return PoolClient {
+      mode: self.mode.clone(),
+      op: move op,
+    }
+  }
+
+  /// Creates a `Pool` service provider unbound to any scheduler slot.
+  pub fn client(self: &Self) -> PoolClient {
+    return PoolClient {
+      mode: self.mode.clone(),
+      op: Option<Shared<OpRecord>>.None,
+    }
+  }
+
+  /// Drains finished worker events, updates `OpRecord.activePoolJobs`, and wakes parked fibers.
+  pub effect fn drainEvents(self: &mut Self) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let jobsOpt = match &self.mode {
+      PoolMode.Inline => Option<Shared<List<JobEntry>>>.None
+      PoolMode.Threaded { jobs, .. } => Option<Shared<List<JobEntry>>>.Some {
+        value: Shared<List<JobEntry>>.clone(&jobs),
+      }
+    }
+    let mut rx = match move Intrinsic.replace(
+      self.receiver,
+      Option<UnboundedReceiver<PoolEvent>>.None,
+    ) {
+      Option<UnboundedReceiver<PoolEvent>>.Some { value } => move value
+      Option<UnboundedReceiver<PoolEvent>>.None => {
+        drop jobsOpt
+        return 0
+      }
+    }
+    let jobs = match move jobsOpt {
+      Option<Shared<List<JobEntry>>>.Some { value } => move value
+      Option<Shared<List<JobEntry>>>.None => {
+        self.receiver = Option<UnboundedReceiver<PoolEvent>>.Some { value: move rx }
+        return 0
+      }
+    }
+    let mut events = List<PoolEvent>.make()
+    let count = run rx.drain(&mut events, 0)
+    self.receiver = Option<UnboundedReceiver<PoolEvent>>.Some { value: move rx }
+    while List<PoolEvent>.length(&events) > 0 {
+      let ev = List<PoolEvent>.remove(&mut events, 0)
+      match move ev {
+        PoolEvent.JobDone { jobId } => {
+          let mut wakeToSignal = Option<Wake>.None
+          let mut opOpt = Option<Shared<OpRecord>>.None
+          Shared<List<JobEntry>>.withMut<()>(
+            &jobs,
+            |entries: &mut List<JobEntry>| -> () {
+              let mut i: usize = 0
+              while i < List<JobEntry>.length(&entries.*) {
+                let slice = List<JobEntry>.asMutSlice(&mut entries.*)
+                if slice[i].jobId == jobId {
+                  opOpt = cloneOpOpt(&slice[i].op)
+                  let oldPhase = Intrinsic.replace(slice[i].phase, JobPhase.Pending)
+                  match move oldPhase {
+                    JobPhase.Parked { wake } => {
+                      slice[i].phase = JobPhase.Completed
+                      wakeToSignal = Option<Wake>.Some { value: move wake }
+                    }
+                    JobPhase.Pending => {
+                      slice[i].phase = JobPhase.Completed
+                    }
+                    JobPhase.JobCancelled => {
+                      drop List<JobEntry>.remove(&mut entries.*, i)
+                    }
+                    JobPhase.Completed => {
+                      slice[i].phase = JobPhase.Completed
+                    }
+                  }
+                  return ()
+                }
+                i = i + 1
+              }
+              return ()
+            },
+          )
+          let cancelled = match move opOpt {
+            Option<Shared<OpRecord>>.Some { value: op } => {
+              drop decrementActivePoolJobs(&op)
+              isOpInvalidated(&op)
+            }
+            Option<Shared<OpRecord>>.None => false
+          }
+          if !cancelled {
+            if let Option<Wake>.Some { value: w } = move wakeToSignal {
+              Execution.wake(move w)
+            }
+          } else {
+            drop wakeToSignal
+          }
+        }
+      }
+    }
+    return count
+  }
+}
+
+/// Per-fiber `Pool` provider created by [`PoolCoordinator`].
+pub struct PoolClient {
+  mode: PoolMode,
+  op: Option<Shared<OpRecord>>,
+}
+
+impl PoolClient {
+  /// Clones this client keeping its attached `OpRecord`.
+  pub fn clone(self: &Self) -> PoolClient {
+    return PoolClient {
+      mode: self.mode.clone(),
+      op: cloneOpOpt(&self.op),
+    }
+  }
+}
+
+effect fn poolClientSession(self: &mut PoolClient) -> PoolSession {
+  return PoolSession {
+    mode: self.mode.clone(),
+    op: cloneOpOpt(&self.op),
+  }
+}
+
+impl Pool for PoolClient {
+  session: poolClientSession
+}

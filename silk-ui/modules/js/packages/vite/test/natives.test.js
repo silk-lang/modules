@@ -82,6 +82,6 @@ test("declarations type each function and its async form", () => {
 });
 
 test("package fields come from the [package] table only", () => {
-  const fields = packageFields('[package]\nname = "a"\nkind = "library"\nsource = "silk"\nexports = ["math", "text"]\n\n[profiles.tasks]\nmain = "tasks.silk"\nexports = ["no"]\n');
-  assert.deepEqual(fields, { kind: "library", source: "silk", exports: ["math", "text"] });
+  const fields = packageFields('[package]\nname = "a"\nsource = "silk"\nexports = ["math", "text"]\n\n[dependencies]\nexports = ["no"]\n');
+  assert.deepEqual(fields, { source: "silk", exports: ["math", "text"] });
 });

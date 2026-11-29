@@ -114,20 +114,15 @@ const count = countPrimes(1000);                 // runs now, on the app's threa
 const later = await countPrimes.async(2_000_000); // runs on a thread of its own
 ```
 
-The manifest says which modules JavaScript can import. The package becomes a library, and the tasks get a profile of their own:
+The manifest says which modules JavaScript can import, while `silk/tasks.silk` defines the app tasks alongside the dependencies:
 
 ```toml title="silk.toml"
 [package]
 # name, version, silk-version as before
 source = "silk"
-kind = "library"
-main = "math.silk"
 exports = ["math"]
 
-[profiles.tasks]
-main = "tasks.silk"
-
-[profiles.tasks.dependencies]
+[dependencies]
 silkui = { … }
 ```
 

@@ -1,0 +1,2015 @@
+//! Stateful render-graph executor compiling shaders/pipelines (sync or non-blocking wasm32)
+//! and pooling transients.
+import ui_renderer.atlas_textures { GpuAtlas }
+import generated_shaders as shaders
+import gfx_gpu.device { GfxDevice, GfxError }
+import gpu_scene.renderer { SceneRenderer as GpuSceneRenderer }
+import gpu_scene.scene { Scene as VectorScene }
+import gfx_gpu.pipeline_cache {
+  compileShaderModule,
+  createRenderPipeline,
+  finishRenderPipeline,
+  startRenderPipeline,
+}
+import gfx_gpu.staging { createBufferWithBytes, f32ToF16, writeTexture2d }
+import gfx_math.projection { spriteOrtho }
+import graph { PassKind, RenderGraph }
+import ui_renderer.renderer { UiRenderer }
+import resources { ResourceStore, TextureHandle }
+import ui_scene.scene { Scene }
+import silk.collections.list { List }
+import silk.color.rgba { Rgba }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+import vector.pixmap { Rgba8 }
+import view { ALPHA_BLEND, PbrDraw, RenderView, TargetId }
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BlendComponent,
+  BlendState,
+  BufferBindingLayout,
+  Color,
+  ColorTargetState,
+  DepthStencilState,
+  Extent3D,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  TextureDescriptor,
+  TextureViewDescriptor,
+  VertexAttribute,
+  VertexBufferLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  CommandEncoder,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  Texture,
+  TextureView,
+}
+import webgpu.runtime { GpuError, RenderPipelineRequest }
+import webgpu_sys.generated_webgpu as sys
+
+/// Borrowed UI pass context for executing `PassKind.UiEncode` inside a `RenderGraph`.
+pub struct UiEncodeContext<'u> {
+  pub renderer: &'u mut UiRenderer,
+  pub scene: &'u Scene,
+  pub atlas: &'u GpuAtlas,
+}
+
+/// Borrowed `gpu_scene` vector pass context for executing `PassKind.GpuSceneEncode` inside a `RenderGraph`.
+pub struct GpuSceneEncodeContext<'v> {
+  pub renderer: &'v mut GpuSceneRenderer,
+  pub scene: &'v VectorScene,
+}
+
+fn floatToU8(v: f32) -> u8 {
+  let zero: f32 = 0.0
+  let one: f32 = 1.0
+  let scale: f32 = 255.0
+  let half: f32 = 0.5
+  let clamped = if v < zero {
+    zero
+  } else {
+    if v > one { one } else { v }
+  }
+  return u32.toU8(f32.toU32(clamped * scale + half))
+}
+
+struct PooledTexture {
+  width: u32,
+  height: u32,
+  format: u32,
+  isDepth: bool,
+  isShadow: bool,
+  inUse: bool,
+  texture: Texture,
+  view: TextureView,
+}
+
+struct TargetSlot {
+  isExternal: bool,
+  isSurface: bool,
+  externalHandle: TextureHandle,
+  poolIndex: usize,
+  width: u32,
+  height: u32,
+  format: u32,
+}
+
+impl Copy for TargetSlot {}
+
+struct BufferPool {
+  buffers: List<Buffer>,
+  cursor: usize,
+}
+
+impl BufferPool {
+  fn make() -> BufferPool {
+    return BufferPool { buffers: List<Buffer>.make(), cursor: 0 }
+  }
+
+  fn reset(self: &mut Self) -> () {
+    self.cursor = 0
+  }
+
+  effect fn nextIndex(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    label: &[u8],
+    byteSize: usize,
+  ) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let idx = self.cursor
+    self.cursor = self.cursor + 1
+    while self.buffers.length() <= idx {
+      let mut zeros = List<u8>.make()
+      run zeros.appendRepeated(0, byteSize)
+      let buf = run createBufferWithBytes(gfx, label, sys.WGPUBufferUsage_Uniform, zeros.asSlice())
+      run self.buffers.append(move buf)
+    }
+    return idx
+  }
+}
+
+struct FallbackAssets {
+  linearSampler: Sampler,
+  envSampler: Sampler,
+  shadowSampler: Sampler,
+  whiteTex: Texture,
+  whiteView: TextureView,
+  flatNormalTex: Texture,
+  flatNormalView: TextureView,
+  blackTex: Texture,
+  blackView: TextureView,
+  shadowTex: Texture,
+  shadowView: TextureView,
+  envTex: Texture,
+  envView: TextureView,
+}
+
+struct RendererLayouts {
+  meshLayout: BindGroupLayout,
+  linearizeLayout: BindGroupLayout,
+  tonemapLayout: BindGroupLayout,
+  spriteLayout: BindGroupLayout,
+  shadowLayout: BindGroupLayout,
+  pbrFrameLayout: BindGroupLayout,
+  pbrMatLayout: BindGroupLayout,
+  pbrDrawLayout: BindGroupLayout,
+  bloomCompLayout: BindGroupLayout,
+}
+
+union MaybePipeline {
+  Ready { pub pipeline: RenderPipeline },
+  Pending { pub request: RenderPipelineRequest },
+}
+
+impl MaybePipeline {
+  fn unwrapReady(self: Self) -> RenderPipeline {
+    return match move self {
+      MaybePipeline.Ready { pipeline } => move pipeline
+      MaybePipeline.Pending { .. } => {
+        Intrinsic.trap("expected synchronous RenderPipeline")
+      }
+    }
+  }
+
+  fn unwrapPending(self: Self) -> RenderPipelineRequest {
+    return match move self {
+      MaybePipeline.Pending { request } => move request
+      MaybePipeline.Ready { .. } => {
+        Intrinsic.trap("expected async RenderPipelineRequest")
+      }
+    }
+  }
+}
+
+/// Per-frame GPU upload and draw-call telemetry recorded by [`GfxRenderer.executeGraphWithSurface`].
+pub struct FrameStats {
+  pub uploadBytes: u64,
+  pub passCount: u32,
+  pub meshDraws: u32,
+  pub spriteDraws: u32,
+}
+
+impl Copy for FrameStats {}
+
+impl FrameStats {
+  pub fn zero() -> FrameStats {
+    return FrameStats {
+      uploadBytes: 0,
+      passCount: 0,
+      meshDraws: 0,
+      spriteDraws: 0,
+    }
+  }
+}
+
+/// Core GPU renderer executing validated [`RenderGraph`] passes.
+pub struct GfxRenderer {
+  pub surfaceFormat: u32,
+  pub lastFrameStats: FrameStats,
+  layouts: RendererLayouts,
+  assets: FallbackAssets,
+  meshPipeline: RenderPipeline,
+  linearizePipeline: RenderPipeline,
+  tonemapPipeline: RenderPipeline,
+  tonemapSurfacePipeline: RenderPipeline,
+  spritePipeline: RenderPipeline,
+  spriteSurfacePipeline: RenderPipeline,
+  shadowPipeline: RenderPipeline,
+  pbrOpaquePipeline: RenderPipeline,
+  pbrBlendPipeline: RenderPipeline,
+  bloomPrefilterPipeline: RenderPipeline,
+  bloomBlurPipeline: RenderPipeline,
+  bloomCompositePipeline: RenderPipeline,
+  fxaaPipeline: RenderPipeline,
+  fxaaSurfacePipeline: RenderPipeline,
+  meshUniformPool: BufferPool,
+  shadowUniformPool: BufferPool,
+  pbrFrameUniformPool: BufferPool,
+  pbrMatUniformPool: BufferPool,
+  pbrDrawUniformPool: BufferPool,
+  bloomUniformPool: BufferPool,
+  tonemapUniformPool: BufferPool,
+  fxaaUniformPool: BufferPool,
+  spriteUniformBuffer: Buffer,
+  spriteInstanceBuffer: Buffer,
+  transientPool: List<PooledTexture>,
+}
+
+/// Non-blocking initializer compiling all `GfxRenderer` pipelines via `createRenderPipelineStart`/`poll`/`finish`.
+pub struct GfxRendererInit {
+  surfaceFormat: u32,
+  layouts: RendererLayouts,
+  assets: FallbackAssets,
+  meshReq: RenderPipelineRequest,
+  linearizeReq: RenderPipelineRequest,
+  tonemapReq: RenderPipelineRequest,
+  tonemapSurfaceReq: RenderPipelineRequest,
+  spriteReq: RenderPipelineRequest,
+  spriteSurfaceReq: RenderPipelineRequest,
+  shadowReq: RenderPipelineRequest,
+  pbrOpaqueReq: RenderPipelineRequest,
+  pbrBlendReq: RenderPipelineRequest,
+  bloomPrefilterReq: RenderPipelineRequest,
+  bloomBlurReq: RenderPipelineRequest,
+  bloomCompositeReq: RenderPipelineRequest,
+  fxaaReq: RenderPipelineRequest,
+  fxaaSurfaceReq: RenderPipelineRequest,
+  spriteUniformBuffer: Buffer,
+  spriteInstanceBuffer: Buffer,
+}
+
+fn premulBlend() -> BlendState {
+  let mut c = BlendComponent.default()
+  c.setOperation(sys.WGPUBlendOperation_Add)
+  c.setSrcFactor(sys.WGPUBlendFactor_One)
+  c.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+  let mut b = BlendState.default()
+  b.setColor(c)
+  b.setAlpha(c)
+  return b
+}
+
+fn colorTarget(format: u32, blend: &BlendState) -> ColorTargetState<'_> {
+  let mut t = ColorTargetState.default().withBlend(blend)
+  t.setFormat(format)
+  t.setWriteMask(sys.WGPUColorWriteMask_All)
+  return t
+}
+
+fn opaqueTarget(format: u32) -> ColorTargetState<'static> {
+  let mut t = ColorTargetState.default()
+  t.setFormat(format)
+  t.setWriteMask(sys.WGPUColorWriteMask_All)
+  return t
+}
+
+fn clearColorOf(c: [f32; 4]) -> Color {
+  let mut out = Color.default()
+  out.setR(f32.toF64(c[0]))
+  out.setG(f32.toF64(c[1]))
+  out.setB(f32.toF64(c[2]))
+  out.setA(f32.toF64(c[3]))
+  return out
+}
+
+fn extent2d(width: u32, height: u32) -> Extent3D {
+  let mut e = Extent3D.default()
+  e.setWidth(width)
+  e.setHeight(height)
+  e.setDepthOrArrayLayers(1)
+  return e
+}
+
+fn defaultPrimitive() -> PrimitiveState {
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  prim.setFrontFace(sys.WGPUFrontFace_CCW)
+  prim.setCullMode(sys.WGPUCullMode_None)
+  return prim
+}
+
+fn defaultMultisample() -> MultisampleState {
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+  return ms
+}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn writeF32Array(
+  gfx: &GfxDevice,
+  buf: &Buffer,
+  values: &[f32],
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes = List<u8>.make()
+  run bytes.reserve(values.length * 4)
+  let mut i: usize = 0
+  while i < values.length {
+    let bits = f32.toBits(values[i])
+    run bytes.append(u32.toU8(bits & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 8) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 16) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 24) & 0xFF))
+    i = i + 1
+  }
+  gfx.queue.writeBuffer(buf, 0, bytes.asSlice())
+}
+
+fn bufLayoutEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUBufferBindingType, minBytes: u64) -> BindGroupLayoutEntry<'static> {
+  let mut bl = BufferBindingLayout.default()
+  bl.setType(ty)
+  bl.setMinBindingSize(minBytes)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setBuffer(bl)
+  return e
+}
+
+fn texLayoutEntry(binding: u32, vis: sys.WGPUShaderStage, sampleTy: sys.WGPUTextureSampleType) -> BindGroupLayoutEntry<'static> {
+  let mut tl = TextureBindingLayout.default()
+  tl.setSampleType(sampleTy)
+  tl.setViewDimension(sys.WGPUTextureViewDimension_2D)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setTexture(tl)
+  return e
+}
+
+fn sampLayoutEntry(binding: u32, vis: sys.WGPUShaderStage) -> BindGroupLayoutEntry<'static> {
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(sys.WGPUSamplerBindingType_Filtering)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setSampler(sl)
+  return e
+}
+
+fn cmpSampLayoutEntry(binding: u32, vis: sys.WGPUShaderStage) -> BindGroupLayoutEntry<'static> {
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(sys.WGPUSamplerBindingType_Comparison)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setSampler(sl)
+  return e
+}
+
+effect fn createStagePipeline(
+  gfx: &GfxDevice,
+  desc: &RenderPipelineDescriptor<'_>,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  if nonBlocking {
+    return MaybePipeline.Pending { request: run startRenderPipeline(gfx, desc) }
+  }
+  return MaybePipeline.Ready { pipeline: run createRenderPipeline(gfx, desc) }
+}
+
+effect fn createSolidFallbackTex(
+  gfx: &GfxDevice,
+  label: &[u8],
+  format: u32,
+  width: u32,
+  height: u32,
+  bytesPerPixel: u32,
+  pixels: &[u8],
+) -> Texture ! GfxError {
+  let mut desc = TextureDescriptor.default().withLabel(label)
+  desc.setSize(extent2d(width, height))
+  desc.setFormat(format)
+  desc.setDimension(sys.WGPUTextureDimension_2D)
+  desc.setMipLevelCount(1)
+  desc.setSampleCount(1)
+  desc.setUsage(
+    if format == sys.WGPUTextureFormat_Depth32Float {
+      sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_TextureBinding
+    } else {
+      sys.WGPUTextureUsage_TextureBinding | sys.WGPUTextureUsage_CopyDst
+    },
+  )
+  let tex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &desc)))
+  if pixels.length > 0 && format != sys.WGPUTextureFormat_Depth32Float {
+    writeTexture2d(gfx, &tex, width, height, bytesPerPixel, pixels)
+  }
+  return move tex
+}
+
+effect fn createFallbackAssets(gfx: &GfxDevice) -> FallbackAssets ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let mut linDesc = SamplerDescriptor.default().withLabel(b"gfx-linear-sampler")
+  linDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+  linDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+  linDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+  linDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+  linDesc.setMipmapFilter(sys.WGPUMipmapFilterMode_Linear)
+  let linearSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &linDesc)))
+
+  let mut envDesc = SamplerDescriptor.default().withLabel(b"gfx-env-sampler")
+  envDesc.setAddressModeU(sys.WGPUAddressMode_Repeat)
+  envDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+  envDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+  envDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+  envDesc.setMipmapFilter(sys.WGPUMipmapFilterMode_Linear)
+  let envSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &envDesc)))
+
+  let mut cmpDesc = SamplerDescriptor.default().withLabel(b"gfx-shadow-sampler")
+  cmpDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+  cmpDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+  cmpDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+  cmpDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+  cmpDesc.setCompare(sys.WGPUCompareFunction_LessEqual)
+  let shadowSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &cmpDesc)))
+
+  let whitePx: [u8; 4] = [255, 255, 255, 255]
+  let normPx: [u8; 4] = [128, 128, 255, 255]
+  let blackPx: [u8; 4] = [0, 0, 0, 255]
+  let emptyPx: [u8; 0] = []
+  let whiteTex = run createSolidFallbackTex(gfx, b"gfx-def-white", sys.WGPUTextureFormat_RGBA8Unorm, 1, 1, 4, &whitePx)
+  let flatNormalTex = run createSolidFallbackTex(gfx, b"gfx-def-norm", sys.WGPUTextureFormat_RGBA8Unorm, 1, 1, 4, &normPx)
+  let blackTex = run createSolidFallbackTex(gfx, b"gfx-def-black", sys.WGPUTextureFormat_RGBA8Unorm, 1, 1, 4, &blackPx)
+  let shadowTex = run createSolidFallbackTex(gfx, b"gfx-def-shadow", sys.WGPUTextureFormat_Depth32Float, 1, 1, 4, &emptyPx)
+
+  let mut envData = List<u8>.make()
+  let mut ei: usize = 0
+  let hr = f32ToF16(0.25)
+  let hg = f32ToF16(0.25)
+  let hb = f32ToF16(0.30)
+  let ha = f32ToF16(1.0)
+  while ei < 8 {
+    let channels = [hr, hg, hb, ha]
+    let mut ci: usize = 0
+    while ci < 4 {
+      let h = channels[ci]
+      run envData.append(u16.toU8(h & 0xFF))
+      run envData.append(u16.toU8(u16.shiftRight(h, 8) & 0xFF))
+      ci = ci + 1
+    }
+    ei = ei + 1
+  }
+  let envTex = run createSolidFallbackTex(gfx, b"gfx-def-env", sys.WGPUTextureFormat_RGBA16Float, 4, 2, 8, envData.asSlice())
+
+  let whiteView = run unwrapGpu<TextureView>(move run Effect.result(whiteTex.createView(&TextureViewDescriptor.default())))
+  let flatNormalView = run unwrapGpu<TextureView>(move run Effect.result(flatNormalTex.createView(&TextureViewDescriptor.default())))
+  let blackView = run unwrapGpu<TextureView>(move run Effect.result(blackTex.createView(&TextureViewDescriptor.default())))
+  let shadowView = run unwrapGpu<TextureView>(move run Effect.result(shadowTex.createView(&TextureViewDescriptor.default())))
+  let envView = run unwrapGpu<TextureView>(move run Effect.result(envTex.createView(&TextureViewDescriptor.default())))
+
+  return FallbackAssets {
+    linearSampler: move linearSampler,
+    envSampler: move envSampler,
+    shadowSampler: move shadowSampler,
+    whiteTex: move whiteTex,
+    whiteView: move whiteView,
+    flatNormalTex: move flatNormalTex,
+    flatNormalView: move flatNormalView,
+    blackTex: move blackTex,
+    blackView: move blackView,
+    shadowTex: move shadowTex,
+    shadowView: move shadowView,
+    envTex: move envTex,
+    envView: move envView,
+  }
+}
+
+effect fn createRendererLayouts(gfx: &GfxDevice) -> RendererLayouts ! GfxError {
+  let meshEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 144),
+    texLayoutEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(2, sys.WGPUShaderStage_Fragment),
+  ]
+  let meshLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"mesh-bgl").withEntries(&meshEntries))),
+  )
+
+  let linEntries = [texLayoutEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float)]
+  let linearizeLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&linEntries))),
+  )
+
+  let tmEntries = [
+    texLayoutEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(1, sys.WGPUShaderStage_Fragment),
+    bufLayoutEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 16),
+  ]
+  let tonemapLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&tmEntries))),
+  )
+
+  let spEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 64),
+    bufLayoutEntry(1, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_ReadOnlyStorage, 48),
+    texLayoutEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(3, sys.WGPUShaderStage_Fragment),
+  ]
+  let spriteLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&spEntries))),
+  )
+
+  let shEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 128),
+  ]
+  let shadowLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&shEntries))),
+  )
+
+  let pfEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 688),
+    texLayoutEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Depth),
+    cmpSampLayoutEntry(2, sys.WGPUShaderStage_Fragment),
+    texLayoutEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(4, sys.WGPUShaderStage_Fragment),
+  ]
+  let pbrFrameLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&pfEntries))),
+  )
+
+  let pmEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 64),
+    texLayoutEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texLayoutEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texLayoutEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texLayoutEntry(4, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texLayoutEntry(5, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(6, sys.WGPUShaderStage_Fragment),
+  ]
+  let pbrMatLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&pmEntries))),
+  )
+
+  let pdEntries = [
+    bufLayoutEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 128),
+  ]
+  let pbrDrawLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&pdEntries))),
+  )
+
+  let bcEntries = [
+    texLayoutEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texLayoutEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    sampLayoutEntry(2, sys.WGPUShaderStage_Fragment),
+    bufLayoutEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 16),
+  ]
+  let bloomCompLayout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withEntries(&bcEntries))),
+  )
+
+  return RendererLayouts {
+    meshLayout: move meshLayout,
+    linearizeLayout: move linearizeLayout,
+    tonemapLayout: move tonemapLayout,
+    spriteLayout: move spriteLayout,
+    shadowLayout: move shadowLayout,
+    pbrFrameLayout: move pbrFrameLayout,
+    pbrMatLayout: move pbrMatLayout,
+    pbrDrawLayout: move pbrDrawLayout,
+    bloomCompLayout: move bloomCompLayout,
+  }
+}
+
+effect fn buildMeshStage(
+  gfx: &GfxDevice,
+  meshLayout: &BindGroupLayout,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let meshMod = run compileShaderModule(gfx, b"mesh_unlit", shaders.meshUnlit())
+  let meshPipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[meshLayout.reference()]))),
+  )
+  let mut aPos = VertexAttribute.default()
+  aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aPos.setOffset(0)
+  aPos.setShaderLocation(0)
+  let mut aUv = VertexAttribute.default()
+  aUv.setFormat(sys.WGPUVertexFormat_Float32x2)
+  aUv.setOffset(12)
+  aUv.setShaderLocation(1)
+  let attrs = [aPos, aUv]
+  let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+  vbl.setArrayStride(20)
+  let vbls = [vbl]
+  let meshVs = VertexState.default().withModule(&meshMod).withEntryPoint(b"vs").withBuffers(&vbls)
+  let blend = premulBlend()
+  let meshTargets = [colorTarget(sys.WGPUTextureFormat_RGBA16Float, &blend)]
+  let meshFs = FragmentState.default().withModule(&meshMod).withEntryPoint(b"fs").withTargets(&meshTargets)
+  let mut depth = DepthStencilState.default()
+  depth.setFormat(sys.WGPUTextureFormat_Depth24Plus)
+  depth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+  depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+  let mut meshDesc = RenderPipelineDescriptor.default()
+    .withLabel(b"mesh_unlit_pipe")
+    .withLayout(&meshPipeLayout)
+    .withVertex(meshVs)
+    .withDepthStencil(&depth)
+    .withFragment(&meshFs)
+  meshDesc.setPrimitive(defaultPrimitive())
+  meshDesc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &meshDesc, nonBlocking)
+}
+
+effect fn runSingleTexFullscreen(
+  gfx: &GfxDevice,
+  tonemapLayout: &BindGroupLayout,
+  linearSampler: &Sampler,
+  encoder: &mut CommandEncoder,
+  pipe: &RenderPipeline,
+  srcView: &TextureView,
+  dstView: &TextureView,
+  uBuf: &Buffer,
+  floats: &[f32],
+) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+  run writeF32Array(gfx, uBuf, floats)
+  let mut e0 = BindGroupEntry.default().withTextureView(srcView)
+  e0.setBinding(0)
+  let mut e1 = BindGroupEntry.default().withSampler(linearSampler)
+  e1.setBinding(1)
+  let mut e2 = BindGroupEntry.default().withBuffer(uBuf)
+  e2.setBinding(2)
+  e2.setSize(16)
+  let entries = [e0, e1, e2]
+  let bg = run unwrapGpu<BindGroup>(
+    move run Effect.result(
+      gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(tonemapLayout).withEntries(&entries)),
+    ),
+  )
+  let mut ca = RenderPassColorAttachment.default().withView(dstView)
+  ca.setLoadOp(sys.WGPULoadOp_Clear)
+  ca.setStoreOp(sys.WGPUStoreOp_Store)
+  ca.setClearValue(clearColorOf([0.0, 0.0, 0.0, 0.0]))
+  let colors = [ca]
+  let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+    move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+  )
+  pass.setPipeline(pipe)
+  pass.setBindGroup(0, &bg, &[])
+  pass.draw(3, 1, 0, 0)
+  pass.end()
+}
+
+effect fn buildLinearizeStage(
+  gfx: &GfxDevice,
+  linearizeLayout: &BindGroupLayout,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let linMod = run compileShaderModule(gfx, b"ui_linearize", shaders.uiLinearize())
+  let linPipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[linearizeLayout.reference()]))),
+  )
+  let linVs = VertexState.default().withModule(&linMod).withEntryPoint(b"vs")
+  let linTargets = [opaqueTarget(sys.WGPUTextureFormat_RGBA16Float)]
+  let linFs = FragmentState.default().withModule(&linMod).withEntryPoint(b"fs").withTargets(&linTargets)
+  let mut linDesc = RenderPipelineDescriptor.default()
+    .withLabel(b"ui_linearize_pipe")
+    .withLayout(&linPipeLayout)
+    .withVertex(linVs)
+    .withFragment(&linFs)
+  linDesc.setPrimitive(defaultPrimitive())
+  linDesc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &linDesc, nonBlocking)
+}
+
+effect fn buildFullscreenStage(
+  gfx: &GfxDevice,
+  layout: &BindGroupLayout,
+  label: &[u8],
+  wgsl: &[u8],
+  targetFormat: u32,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let mod = run compileShaderModule(gfx, label, wgsl)
+  let pipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[layout.reference()]))),
+  )
+  let vs = VertexState.default().withModule(&mod).withEntryPoint(b"vs")
+  let targets = [opaqueTarget(targetFormat)]
+  let fs = FragmentState.default().withModule(&mod).withEntryPoint(b"fs").withTargets(&targets)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(label)
+    .withLayout(&pipeLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+  desc.setPrimitive(defaultPrimitive())
+  desc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &desc, nonBlocking)
+}
+
+effect fn buildTonemapStage(
+  gfx: &GfxDevice,
+  tonemapLayout: &BindGroupLayout,
+  targetFormat: u32,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  return move run buildFullscreenStage(gfx, tonemapLayout, b"tonemap_srgb_pipe", shaders.tonemapSrgb(), targetFormat, nonBlocking)
+}
+
+effect fn buildSpriteStage(
+  gfx: &GfxDevice,
+  spriteLayout: &BindGroupLayout,
+  targetFormat: u32,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let spMod = run compileShaderModule(gfx, b"sprite_2d", shaders.sprite2d())
+  let spPipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[spriteLayout.reference()]))),
+  )
+  let spVs = VertexState.default().withModule(&spMod).withEntryPoint(b"vs")
+  let blend = premulBlend()
+  let spTargets = [colorTarget(targetFormat, &blend)]
+  let spFs = FragmentState.default().withModule(&spMod).withEntryPoint(b"fs").withTargets(&spTargets)
+  let mut spDesc = RenderPipelineDescriptor.default()
+    .withLabel(b"sprite_2d_pipe")
+    .withLayout(&spPipeLayout)
+    .withVertex(spVs)
+    .withFragment(&spFs)
+  spDesc.setPrimitive(defaultPrimitive())
+  spDesc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &spDesc, nonBlocking)
+}
+
+effect fn buildShadowStage(
+  gfx: &GfxDevice,
+  shadowLayout: &BindGroupLayout,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let shMod = run compileShaderModule(gfx, b"shadow_depth", shaders.shadowDepth())
+  let shPipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[shadowLayout.reference()]))),
+  )
+  let mut aPos = VertexAttribute.default()
+  aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aPos.setOffset(0)
+  aPos.setShaderLocation(0)
+  let attrs = [aPos]
+  let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+  vbl.setArrayStride(48)
+  let vbls = [vbl]
+  let shVs = VertexState.default().withModule(&shMod).withEntryPoint(b"vs").withBuffers(&vbls)
+  let mut depth = DepthStencilState.default()
+  depth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+  depth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+  depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+  depth.setDepthBias(2)
+  depth.setDepthBiasSlopeScale(1.5)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(b"shadow_depth_pipe")
+    .withLayout(&shPipeLayout)
+    .withVertex(shVs)
+    .withDepthStencil(&depth)
+  desc.setPrimitive(defaultPrimitive())
+  desc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &desc, nonBlocking)
+}
+
+effect fn buildPbrStage(
+  gfx: &GfxDevice,
+  layouts: &RendererLayouts,
+  blendAlpha: bool,
+  nonBlocking: bool,
+) -> MaybePipeline ! GfxError {
+  let pbrMod = run compileShaderModule(gfx, b"pbr_metallic_roughness", shaders.pbrMetallicRoughness())
+  let pipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(
+      gpu.createPipelineLayout(
+        &gfx.device,
+        &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[
+          layouts.pbrFrameLayout.reference(),
+          layouts.pbrMatLayout.reference(),
+          layouts.pbrDrawLayout.reference(),
+        ]),
+      ),
+    ),
+  )
+  let mut aPos = VertexAttribute.default()
+  aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aPos.setOffset(0)
+  aPos.setShaderLocation(0)
+  let mut aNorm = VertexAttribute.default()
+  aNorm.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aNorm.setOffset(12)
+  aNorm.setShaderLocation(1)
+  let mut aUv = VertexAttribute.default()
+  aUv.setFormat(sys.WGPUVertexFormat_Float32x2)
+  aUv.setOffset(24)
+  aUv.setShaderLocation(2)
+  let mut aTan = VertexAttribute.default()
+  aTan.setFormat(sys.WGPUVertexFormat_Float32x4)
+  aTan.setOffset(32)
+  aTan.setShaderLocation(3)
+  let attrs = [aPos, aNorm, aUv, aTan]
+  let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+  vbl.setArrayStride(48)
+  let vbls = [vbl]
+  let pbrVs = VertexState.default().withModule(&pbrMod).withEntryPoint(b"vs").withBuffers(&vbls)
+
+  let blend = premulBlend()
+  let opqTargets = [opaqueTarget(sys.WGPUTextureFormat_RGBA16Float)]
+  let bldTargets = [colorTarget(sys.WGPUTextureFormat_RGBA16Float, &blend)]
+  let pbrFs = FragmentState.default()
+    .withModule(&pbrMod)
+    .withEntryPoint(b"fs")
+    .withTargets(if blendAlpha { &bldTargets } else { &opqTargets })
+
+  let mut depth = DepthStencilState.default()
+  depth.setFormat(sys.WGPUTextureFormat_Depth24Plus)
+  depth.setDepthWriteEnabled(if blendAlpha { sys.WGPUOptionalBool_False } else { sys.WGPUOptionalBool_True })
+  depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(if blendAlpha { b"pbr_blend_pipe" } else { b"pbr_opaque_pipe" })
+    .withLayout(&pipeLayout)
+    .withVertex(pbrVs)
+    .withDepthStencil(&depth)
+    .withFragment(&pbrFs)
+  desc.setPrimitive(defaultPrimitive())
+  desc.setMultisample(defaultMultisample())
+  return move run createStagePipeline(gfx, &desc, nonBlocking)
+}
+
+effect fn resolveTargetView<'r>(
+  pool: &'r [PooledTexture],
+  resources: &'r ResourceStore,
+  gfx: &GfxDevice,
+  slot: &TargetSlot,
+  surfaceView: Option<&'r TextureView>,
+) -> &'r TextureView ! GfxError {
+  if slot.isSurface {
+    return match surfaceView {
+      Option<&'r TextureView>.Some { value } => value
+      Option<&'r TextureView>.None => {
+        fail GfxError.InvalidHandle
+      }
+    }
+  }
+  if slot.isExternal {
+    let tex = run resources.getTexture(gfx, slot.externalHandle)
+    return &tex.view
+  }
+  return &pool[slot.poolIndex].view
+}
+
+effect fn resolveMeshTextureView<'r>(
+  pool: &'r [PooledTexture],
+  resources: &'r ResourceStore,
+  gfx: &GfxDevice,
+  slots: &[TargetSlot],
+  meshTex: TextureHandle,
+  graphTex: TargetId,
+  surfaceView: Option<&'r TextureView>,
+) -> &'r TextureView ! GfxError {
+  if graphTex.isValid() {
+    return run resolveTargetView(pool, resources, gfx, &slots[u32.toUsize(graphTex.index)], surfaceView)
+  }
+  let texRes = run resources.getTexture(gfx, meshTex)
+  return &texRes.view
+}
+
+effect fn resolvePbrTexView<'r>(
+  resources: &'r ResourceStore,
+  gfx: &GfxDevice,
+  handle: TextureHandle,
+  fallback: &'r TextureView,
+) -> &'r TextureView ! GfxError {
+  if handle.isValid() {
+    let t = run resources.getTexture(gfx, handle)
+    return &t.view
+  }
+  return fallback
+}
+
+impl GfxRendererInit {
+  /// Starts compiling all `GfxRenderer` shaders and async WebGPU pipelines concurrently.
+  pub effect fn start(
+    gfx: &GfxDevice,
+    surfaceFormat: u32,
+  ) -> GfxRendererInit ! GfxError | OutOfMemoryError ? &mut Allocator {
+    shaders.verifyShaderLayouts()
+    let assets = move run createFallbackAssets(gfx)
+    let layouts = move run createRendererLayouts(gfx)
+
+    let meshReq = (move run buildMeshStage(gfx, &layouts.meshLayout, true)).unwrapPending()
+    let linearizeReq = (move run buildLinearizeStage(gfx, &layouts.linearizeLayout, true)).unwrapPending()
+    let tonemapReq = (move run buildTonemapStage(gfx, &layouts.tonemapLayout, sys.WGPUTextureFormat_RGBA8Unorm, true)).unwrapPending()
+    let tonemapSurfaceReq = (move run buildTonemapStage(gfx, &layouts.tonemapLayout, surfaceFormat, true)).unwrapPending()
+    let spriteReq = (move run buildSpriteStage(gfx, &layouts.spriteLayout, sys.WGPUTextureFormat_RGBA8Unorm, true)).unwrapPending()
+    let spriteSurfaceReq = (move run buildSpriteStage(gfx, &layouts.spriteLayout, surfaceFormat, true)).unwrapPending()
+    let shadowReq = (move run buildShadowStage(gfx, &layouts.shadowLayout, true)).unwrapPending()
+    let pbrOpaqueReq = (move run buildPbrStage(gfx, &layouts, false, true)).unwrapPending()
+    let pbrBlendReq = (move run buildPbrStage(gfx, &layouts, true, true)).unwrapPending()
+    let bloomPrefilterReq = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"bloom_prefilter_pipe", shaders.bloomPrefilter(), sys.WGPUTextureFormat_RGBA16Float, true,
+    )).unwrapPending()
+    let bloomBlurReq = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"bloom_blur_pipe", shaders.bloomBlur(), sys.WGPUTextureFormat_RGBA16Float, true,
+    )).unwrapPending()
+    let bloomCompositeReq = (move run buildFullscreenStage(
+      gfx, &layouts.bloomCompLayout, b"bloom_composite_pipe", shaders.bloomComposite(), sys.WGPUTextureFormat_RGBA16Float, true,
+    )).unwrapPending()
+    let fxaaReq = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"fxaa_pipe", shaders.fxaa(), sys.WGPUTextureFormat_RGBA8Unorm, true,
+    )).unwrapPending()
+    let fxaaSurfaceReq = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"fxaa_surface_pipe", shaders.fxaa(), surfaceFormat, true,
+    )).unwrapPending()
+
+    let zeros64: [u8; 64] = [0; 64]
+    let spriteUniformBuffer = run createBufferWithBytes(gfx, b"sprite-u", sys.WGPUBufferUsage_Uniform, &zeros64)
+    let spriteInstanceBuffer = run createBufferWithBytes(gfx, b"sprite-inst", sys.WGPUBufferUsage_Storage, &zeros64)
+
+    return GfxRendererInit {
+      surfaceFormat: surfaceFormat,
+      layouts: move layouts,
+      assets: move assets,
+      meshReq: move meshReq,
+      linearizeReq: move linearizeReq,
+      tonemapReq: move tonemapReq,
+      tonemapSurfaceReq: move tonemapSurfaceReq,
+      spriteReq: move spriteReq,
+      spriteSurfaceReq: move spriteSurfaceReq,
+      shadowReq: move shadowReq,
+      pbrOpaqueReq: move pbrOpaqueReq,
+      pbrBlendReq: move pbrBlendReq,
+      bloomPrefilterReq: move bloomPrefilterReq,
+      bloomBlurReq: move bloomBlurReq,
+      bloomCompositeReq: move bloomCompositeReq,
+      fxaaReq: move fxaaReq,
+      fxaaSurfaceReq: move fxaaSurfaceReq,
+      spriteUniformBuffer: move spriteUniformBuffer,
+      spriteInstanceBuffer: move spriteInstanceBuffer,
+    }
+  }
+
+  /// Polls all pending pipeline compilations without short-circuiting so every future advances.
+  pub fn poll(self: &mut Self) -> bool {
+    let m = self.meshReq.poll()
+    let l = self.linearizeReq.poll()
+    let t = self.tonemapReq.poll()
+    let ts = self.tonemapSurfaceReq.poll()
+    let s = self.spriteReq.poll()
+    let ss = self.spriteSurfaceReq.poll()
+    let sh = self.shadowReq.poll()
+    let po = self.pbrOpaqueReq.poll()
+    let pb = self.pbrBlendReq.poll()
+    let bp = self.bloomPrefilterReq.poll()
+    let bb = self.bloomBlurReq.poll()
+    let bc = self.bloomCompositeReq.poll()
+    let fx = self.fxaaReq.poll()
+    let fxs = self.fxaaSurfaceReq.poll()
+    return m && l && t && ts && s && ss && sh && po && pb && bp && bb && bc && fx && fxs
+  }
+
+  pub effect fn finish(self: Self) -> GfxRenderer ! GfxError {
+    let owned = move self
+    let meshPipeline = run finishRenderPipeline(move owned.meshReq)
+    let linearizePipeline = run finishRenderPipeline(move owned.linearizeReq)
+    let tonemapPipeline = run finishRenderPipeline(move owned.tonemapReq)
+    let tonemapSurfacePipeline = run finishRenderPipeline(move owned.tonemapSurfaceReq)
+    let spritePipeline = run finishRenderPipeline(move owned.spriteReq)
+    let spriteSurfacePipeline = run finishRenderPipeline(move owned.spriteSurfaceReq)
+    let shadowPipeline = run finishRenderPipeline(move owned.shadowReq)
+    let pbrOpaquePipeline = run finishRenderPipeline(move owned.pbrOpaqueReq)
+    let pbrBlendPipeline = run finishRenderPipeline(move owned.pbrBlendReq)
+    let bloomPrefilterPipeline = run finishRenderPipeline(move owned.bloomPrefilterReq)
+    let bloomBlurPipeline = run finishRenderPipeline(move owned.bloomBlurReq)
+    let bloomCompositePipeline = run finishRenderPipeline(move owned.bloomCompositeReq)
+    let fxaaPipeline = run finishRenderPipeline(move owned.fxaaReq)
+    let fxaaSurfacePipeline = run finishRenderPipeline(move owned.fxaaSurfaceReq)
+    return GfxRenderer {
+      surfaceFormat: owned.surfaceFormat,
+      lastFrameStats: FrameStats.zero(),
+      layouts: move owned.layouts,
+      assets: move owned.assets,
+      meshPipeline: move meshPipeline,
+      linearizePipeline: move linearizePipeline,
+      tonemapPipeline: move tonemapPipeline,
+      tonemapSurfacePipeline: move tonemapSurfacePipeline,
+      spritePipeline: move spritePipeline,
+      spriteSurfacePipeline: move spriteSurfacePipeline,
+      shadowPipeline: move shadowPipeline,
+      pbrOpaquePipeline: move pbrOpaquePipeline,
+      pbrBlendPipeline: move pbrBlendPipeline,
+      bloomPrefilterPipeline: move bloomPrefilterPipeline,
+      bloomBlurPipeline: move bloomBlurPipeline,
+      bloomCompositePipeline: move bloomCompositePipeline,
+      fxaaPipeline: move fxaaPipeline,
+      fxaaSurfacePipeline: move fxaaSurfacePipeline,
+      meshUniformPool: BufferPool.make(),
+      shadowUniformPool: BufferPool.make(),
+      pbrFrameUniformPool: BufferPool.make(),
+      pbrMatUniformPool: BufferPool.make(),
+      pbrDrawUniformPool: BufferPool.make(),
+      bloomUniformPool: BufferPool.make(),
+      tonemapUniformPool: BufferPool.make(),
+      fxaaUniformPool: BufferPool.make(),
+      spriteUniformBuffer: move owned.spriteUniformBuffer,
+      spriteInstanceBuffer: move owned.spriteInstanceBuffer,
+      transientPool: List<PooledTexture>.make(),
+    }
+  }
+}
+
+impl GfxRenderer {
+  pub effect fn make(gfx: &GfxDevice) -> GfxRenderer ! GfxError | OutOfMemoryError ? &mut Allocator {
+    return move run GfxRenderer.makeWithFormat(gfx, sys.WGPUTextureFormat_RGBA8Unorm)
+  }
+
+  pub effect fn makeWithFormat(
+    gfx: &GfxDevice,
+    surfaceFormat: u32,
+  ) -> GfxRenderer ! GfxError | OutOfMemoryError ? &mut Allocator {
+    shaders.verifyShaderLayouts()
+    let assets = move run createFallbackAssets(gfx)
+    let layouts = move run createRendererLayouts(gfx)
+
+    let meshPipeline = (move run buildMeshStage(gfx, &layouts.meshLayout, false)).unwrapReady()
+    let linearizePipeline = (move run buildLinearizeStage(gfx, &layouts.linearizeLayout, false)).unwrapReady()
+    let tonemapPipeline = (move run buildTonemapStage(gfx, &layouts.tonemapLayout, sys.WGPUTextureFormat_RGBA8Unorm, false)).unwrapReady()
+    let tonemapSurfacePipeline = (move run buildTonemapStage(gfx, &layouts.tonemapLayout, surfaceFormat, false)).unwrapReady()
+    let spritePipeline = (move run buildSpriteStage(gfx, &layouts.spriteLayout, sys.WGPUTextureFormat_RGBA8Unorm, false)).unwrapReady()
+    let spriteSurfacePipeline = (move run buildSpriteStage(gfx, &layouts.spriteLayout, surfaceFormat, false)).unwrapReady()
+    let shadowPipeline = (move run buildShadowStage(gfx, &layouts.shadowLayout, false)).unwrapReady()
+    let pbrOpaquePipeline = (move run buildPbrStage(gfx, &layouts, false, false)).unwrapReady()
+    let pbrBlendPipeline = (move run buildPbrStage(gfx, &layouts, true, false)).unwrapReady()
+    let bloomPrefilterPipeline = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"bloom_prefilter_pipe", shaders.bloomPrefilter(), sys.WGPUTextureFormat_RGBA16Float, false,
+    )).unwrapReady()
+    let bloomBlurPipeline = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"bloom_blur_pipe", shaders.bloomBlur(), sys.WGPUTextureFormat_RGBA16Float, false,
+    )).unwrapReady()
+    let bloomCompositePipeline = (move run buildFullscreenStage(
+      gfx, &layouts.bloomCompLayout, b"bloom_composite_pipe", shaders.bloomComposite(), sys.WGPUTextureFormat_RGBA16Float, false,
+    )).unwrapReady()
+    let fxaaPipeline = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"fxaa_pipe", shaders.fxaa(), sys.WGPUTextureFormat_RGBA8Unorm, false,
+    )).unwrapReady()
+    let fxaaSurfacePipeline = (move run buildFullscreenStage(
+      gfx, &layouts.tonemapLayout, b"fxaa_surface_pipe", shaders.fxaa(), surfaceFormat, false,
+    )).unwrapReady()
+
+    let zeros64: [u8; 64] = [0; 64]
+    let spriteUniformBuffer = run createBufferWithBytes(gfx, b"sprite-u", sys.WGPUBufferUsage_Uniform, &zeros64)
+    let spriteInstanceBuffer = run createBufferWithBytes(gfx, b"sprite-inst", sys.WGPUBufferUsage_Storage, &zeros64)
+
+    return GfxRenderer {
+      surfaceFormat: surfaceFormat,
+      lastFrameStats: FrameStats.zero(),
+      layouts: move layouts,
+      assets: move assets,
+      meshPipeline: move meshPipeline,
+      linearizePipeline: move linearizePipeline,
+      tonemapPipeline: move tonemapPipeline,
+      tonemapSurfacePipeline: move tonemapSurfacePipeline,
+      spritePipeline: move spritePipeline,
+      spriteSurfacePipeline: move spriteSurfacePipeline,
+      shadowPipeline: move shadowPipeline,
+      pbrOpaquePipeline: move pbrOpaquePipeline,
+      pbrBlendPipeline: move pbrBlendPipeline,
+      bloomPrefilterPipeline: move bloomPrefilterPipeline,
+      bloomBlurPipeline: move bloomBlurPipeline,
+      bloomCompositePipeline: move bloomCompositePipeline,
+      fxaaPipeline: move fxaaPipeline,
+      fxaaSurfacePipeline: move fxaaSurfacePipeline,
+      meshUniformPool: BufferPool.make(),
+      shadowUniformPool: BufferPool.make(),
+      pbrFrameUniformPool: BufferPool.make(),
+      pbrMatUniformPool: BufferPool.make(),
+      pbrDrawUniformPool: BufferPool.make(),
+      bloomUniformPool: BufferPool.make(),
+      tonemapUniformPool: BufferPool.make(),
+      fxaaUniformPool: BufferPool.make(),
+      spriteUniformBuffer: move spriteUniformBuffer,
+      spriteInstanceBuffer: move spriteInstanceBuffer,
+      transientPool: List<PooledTexture>.make(),
+    }
+  }
+
+  effect fn acquirePoolSlot(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    width: u32,
+    height: u32,
+    format: u32,
+    isDepth: bool,
+    isShadow: bool,
+  ) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let slice = self.transientPool.asMutSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if !slice[i].inUse
+        && slice[i].width == width
+        && slice[i].height == height
+        && slice[i].format == format
+        && slice[i].isDepth == isDepth
+        && slice[i].isShadow == isShadow {
+        slice[i].inUse = true
+        return i
+      }
+      i = i + 1
+    }
+    let mut desc = TextureDescriptor.default().withLabel(b"gfx-transient")
+    desc.setSize(extent2d(width, height))
+    desc.setFormat(format)
+    desc.setDimension(sys.WGPUTextureDimension_2D)
+    desc.setMipLevelCount(1)
+    desc.setSampleCount(1)
+    desc.setUsage(
+      if isShadow {
+        sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_TextureBinding
+      } else if isDepth {
+        sys.WGPUTextureUsage_RenderAttachment
+      } else {
+        sys.WGPUTextureUsage_RenderAttachment
+          | sys.WGPUTextureUsage_TextureBinding
+          | sys.WGPUTextureUsage_CopySrc
+          | sys.WGPUTextureUsage_CopyDst
+      },
+    )
+    let tex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &desc)))
+    let view = run unwrapGpu<TextureView>(move run Effect.result(tex.createView(&TextureViewDescriptor.default())))
+    let idx = self.transientPool.length()
+    run self.transientPool.append(PooledTexture {
+      width: width,
+      height: height,
+      format: format,
+      isDepth: isDepth,
+      isShadow: isShadow,
+      inUse: true,
+      texture: move tex,
+      view: move view,
+    })
+    return idx
+  }
+
+  fn releasePool(self: &mut Self) -> () {
+    let slice = self.transientPool.asMutSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      slice[i].inUse = false
+      i = i + 1
+    }
+  }
+
+  /// Validates and encodes all passes in `graph` into a single `CommandBuffer`, submits once,
+  /// and runs `gfx.checkErrors()`.
+  pub effect fn executeGraph(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    graph: &RenderGraph,
+    views: &[RenderView],
+    mut uiContext: Option<UiEncodeContext<'_>>,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.executeGraphWithSurface(gfx, resources, graph, views, move uiContext, Option<&'static TextureView>.None)
+  }
+
+  effect fn encodeTonemapPass(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    encoder: &mut CommandEncoder,
+    slotsSlice: &[TargetSlot],
+    surfaceView: Option<&TextureView>,
+    hdrIn: TargetId,
+    srgbOut: TargetId,
+    strength: f32,
+    exposure: f32,
+    mode: f32,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let outSlot = &slotsSlice[u32.toUsize(srgbOut.index)]
+    let uIdx = run self.tonemapUniformPool.nextIndex(gfx, b"tonemap-u", 16)
+    let poolSlice = self.transientPool.asSlice()
+    let inView = run resolveTargetView(poolSlice, resources, gfx, &slotsSlice[u32.toUsize(hdrIn.index)], surfaceView)
+    let outView = run resolveTargetView(poolSlice, resources, gfx, outSlot, surfaceView)
+    let uFloats = [strength, exposure, mode, 0.0]
+    let uBuf = &self.tonemapUniformPool.buffers.asSlice()[uIdx]
+    run writeF32Array(gfx, uBuf, &uFloats)
+    self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(uFloats.length * 4)
+
+    let mut e0 = BindGroupEntry.default().withTextureView(inView)
+    e0.setBinding(0)
+    let mut e1 = BindGroupEntry.default().withSampler(&self.assets.linearSampler)
+    e1.setBinding(1)
+    let mut e2 = BindGroupEntry.default().withBuffer(uBuf)
+    e2.setBinding(2)
+    e2.setSize(16)
+    let entries = [e0, e1, e2]
+    let bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.tonemapLayout).withEntries(&entries)),
+      ),
+    )
+    let mut ca = RenderPassColorAttachment.default().withView(outView)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(clearColorOf([0.0, 0.0, 0.0, 0.0]))
+    let colors = [ca]
+    let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+    )
+    let pipe = if outSlot.format == self.surfaceFormat {
+      &self.tonemapSurfacePipeline
+    } else {
+      &self.tonemapPipeline
+    }
+    pass.setPipeline(pipe)
+    pass.setBindGroup(0, &bg, &[])
+    pass.draw(3, 1, 0, 0)
+    pass.end()
+  }
+
+  effect fn encodePbrDraw(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    pass: &mut gpu.RenderPassEncoder<'_>,
+    draw: PbrDraw,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let mesh = run resources.getMesh(gfx, draw.mesh)
+    let matIdx = run self.pbrMatUniformPool.nextIndex(gfx, b"pbr-mat-u", 64)
+    let drawIdx = run self.pbrDrawUniformPool.nextIndex(gfx, b"pbr-draw-u", 128)
+    let matBuf = &self.pbrMatUniformPool.buffers.asSlice()[matIdx]
+    let drawBuf = &self.pbrDrawUniformPool.buffers.asSlice()[drawIdx]
+
+    let matFloats: [f32; 16] = [
+      draw.baseColorFactor[0], draw.baseColorFactor[1], draw.baseColorFactor[2], draw.baseColorFactor[3],
+      draw.emissiveFactor[0], draw.emissiveFactor[1], draw.emissiveFactor[2], draw.alphaCutoff,
+      draw.metallicFactor, draw.roughnessFactor, draw.occlusionStrength, draw.normalScale,
+      if draw.unlit { 1.0 } else { 0.0 },
+      u32.toF32(draw.alphaMode),
+      if draw.normalTex.isValid() { 1.0 } else { 0.0 },
+      if draw.premulBaseColor { 1.0 } else { 0.0 },
+    ]
+    run writeF32Array(gfx, matBuf, &matFloats)
+
+    let mut drawFloats: [f32; 32] = [0.0; 32]
+    let mut k: usize = 0
+    while k < 16 {
+      drawFloats[k] = draw.model[k]
+      drawFloats[16 + k] = draw.normalMatrix[k]
+      k = k + 1
+    }
+    run writeF32Array(gfx, drawBuf, &drawFloats)
+    self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64((matFloats.length + drawFloats.length) * 4)
+    self.lastFrameStats.meshDraws = self.lastFrameStats.meshDraws + 1
+
+    let baseView = run resolvePbrTexView(resources, gfx, draw.baseColorTex, &self.assets.whiteView)
+    let mrView = run resolvePbrTexView(resources, gfx, draw.metallicRoughnessTex, &self.assets.whiteView)
+    let normView = run resolvePbrTexView(resources, gfx, draw.normalTex, &self.assets.flatNormalView)
+    let occView = run resolvePbrTexView(resources, gfx, draw.occlusionTex, &self.assets.whiteView)
+    let emisView = run resolvePbrTexView(resources, gfx, draw.emissiveTex, &self.assets.whiteView)
+
+    let mut m0 = BindGroupEntry.default().withBuffer(matBuf)
+    m0.setBinding(0)
+    m0.setSize(64)
+    let mut m1 = BindGroupEntry.default().withTextureView(baseView)
+    m1.setBinding(1)
+    let mut m2 = BindGroupEntry.default().withTextureView(mrView)
+    m2.setBinding(2)
+    let mut m3 = BindGroupEntry.default().withTextureView(normView)
+    m3.setBinding(3)
+    let mut m4 = BindGroupEntry.default().withTextureView(occView)
+    m4.setBinding(4)
+    let mut m5 = BindGroupEntry.default().withTextureView(emisView)
+    m5.setBinding(5)
+    let mut m6 = BindGroupEntry.default().withSampler(&self.assets.linearSampler)
+    m6.setBinding(6)
+    let mEntries = [m0, m1, m2, m3, m4, m5, m6]
+    let matBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.pbrMatLayout).withEntries(&mEntries)),
+      ),
+    )
+
+    let mut d0 = BindGroupEntry.default().withBuffer(drawBuf)
+    d0.setBinding(0)
+    d0.setSize(128)
+    let dEntries = [d0]
+    let drawBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.pbrDrawLayout).withEntries(&dEntries)),
+      ),
+    )
+
+    pass.setBindGroup(1, &matBg, &[])
+    pass.setBindGroup(2, &drawBg, &[])
+    pass.setVertexBuffer(0, &mesh.vertexBuffer, 0, mesh.vertexBuffer.getSize())
+    pass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, mesh.indexBuffer.getSize())
+    pass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+  }
+
+  /// Validates and encodes all passes in `graph` with an optional live swapchain `surfaceView`.
+  pub effect fn executeGraphWithSurface(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    graph: &RenderGraph,
+    views: &[RenderView],
+    mut uiContext: Option<UiEncodeContext<'_>>,
+    surfaceView: Option<&TextureView>,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.executeGraphWithPasses(
+      gfx,
+      resources,
+      graph,
+      views,
+      move uiContext,
+      Option<GpuSceneEncodeContext<'static>>.None,
+      surfaceView,
+    )
+  }
+
+  /// Validates and encodes all passes in `graph`, optionally encoding both `ui-renderer` UI and
+  /// `gpu_scene` vector passes into a single GPU submission.
+  pub effect fn executeGraphWithPasses(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    graph: &RenderGraph,
+    views: &[RenderView],
+    mut uiContext: Option<UiEncodeContext<'_>>,
+    mut gpuSceneContext: Option<GpuSceneEncodeContext<'_>>,
+    surfaceView: Option<&TextureView>,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    self.lastFrameStats = FrameStats.zero()
+    self.meshUniformPool.reset()
+    self.shadowUniformPool.reset()
+    self.pbrFrameUniformPool.reset()
+    self.pbrMatUniformPool.reset()
+    self.pbrDrawUniformPool.reset()
+    self.bloomUniformPool.reset()
+    self.tonemapUniformPool.reset()
+    self.fxaaUniformPool.reset()
+
+    let mut order = List<usize>.make()
+    run graph.validate(views, &mut order)
+
+    // Eagerly resolve/check all graph external targets and reserve transient slots.
+    let tSlice = graph.targets.asSlice()
+    let mut targetSlots = List<TargetSlot>.make()
+    let mut ti: usize = 0
+    while ti < tSlice.length {
+      let td = tSlice[ti]
+      if td.isSurface {
+        if surfaceView.isNone() {
+          self.releasePool()
+          fail GfxError.InvalidHandle
+        }
+        run targetSlots.append(TargetSlot {
+          isExternal: true,
+          isSurface: true,
+          externalHandle: TextureHandle.invalid(),
+          poolIndex: 0,
+          width: td.width,
+          height: td.height,
+          format: td.format,
+        })
+      } else if td.external {
+        drop run resources.getTexture(gfx, td.externalHandle)
+        run targetSlots.append(TargetSlot {
+          isExternal: true,
+          isSurface: false,
+          externalHandle: td.externalHandle,
+          poolIndex: 0,
+          width: td.width,
+          height: td.height,
+          format: td.format,
+        })
+      } else {
+        let isSh = td.format == sys.WGPUTextureFormat_Depth32Float
+        let pIdx = run self.acquirePoolSlot(gfx, td.width, td.height, td.format, isSh, isSh)
+        run targetSlots.append(TargetSlot {
+          isExternal: false,
+          isSurface: false,
+          externalHandle: TextureHandle.invalid(),
+          poolIndex: pIdx,
+          width: td.width,
+          height: td.height,
+          format: td.format,
+        })
+      }
+      ti = ti + 1
+    }
+
+    let mut encoder = run unwrapGpu<CommandEncoder>(
+      move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"gfx-graph-cmd")),
+    )
+
+    let pSlice = graph.passes.asSlice()
+    let oSlice = order.asSlice()
+    let slotsSlice = targetSlots.asSlice()
+    let mut oi: usize = 0
+    while oi < oSlice.length {
+      self.lastFrameStats.passCount = self.lastFrameStats.passCount + 1
+      let passIdx = oSlice[oi]
+      match pSlice[passIdx] {
+        PassKind.UiEncode { uiTarget, clearColor, .. } => {
+          let targetSlot = &slotsSlice[u32.toUsize(uiTarget.index)]
+          let targetView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, targetSlot, surfaceView)
+          let clear = Rgba<f32>.new(clearColor[0], clearColor[1], clearColor[2], clearColor[3])
+          match &mut uiContext {
+            Option<UiEncodeContext<'_>>.Some { value: ctx } => {
+              match move run Effect.result(
+                ctx.renderer.encode(
+                  &gfx.device,
+                  &gfx.queue,
+                  &mut encoder,
+                  ctx.scene,
+                  ctx.atlas,
+                  targetView,
+                  targetSlot.width,
+                  targetSlot.height,
+                  clear,
+                ),
+              ) {
+                Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+                Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+                  self.releasePool()
+                  match move error {
+                    GpuError e => {
+                      fail GfxError.WebGpu { inner: move e }
+                    }
+                    OutOfMemoryError _ => {
+                      fail GfxError.OutOfMemory
+                    }
+                  }
+                }
+              }
+            }
+            Option<UiEncodeContext<'_>>.None => {
+              self.releasePool()
+              fail GfxError.InvalidHandle
+            }
+          }
+        }
+        PassKind.GpuSceneEncode { target, clearColor, .. } => {
+          let targetSlot = &slotsSlice[u32.toUsize(target.index)]
+          let targetView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, targetSlot, surfaceView)
+          let bg = Rgba8.make(
+            floatToU8(clearColor[0]),
+            floatToU8(clearColor[1]),
+            floatToU8(clearColor[2]),
+            floatToU8(clearColor[3]),
+          )
+          match &mut gpuSceneContext {
+            Option<GpuSceneEncodeContext<'_>>.Some { value: ctx } => {
+              match move run Effect.result(
+                ctx.renderer.encode(
+                  &gfx.device,
+                  &gfx.queue,
+                  &mut encoder,
+                  ctx.scene,
+                  targetView,
+                  bg,
+                ),
+              ) {
+                Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+                Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+                  self.releasePool()
+                  match move error {
+                    GpuError e => {
+                      fail GfxError.WebGpu { inner: move e }
+                    }
+                    OutOfMemoryError _ => {
+                      fail GfxError.OutOfMemory
+                    }
+                  }
+                }
+              }
+            }
+            Option<GpuSceneEncodeContext<'_>>.None => {
+              self.releasePool()
+              fail GfxError.InvalidHandle
+            }
+          }
+        }
+        PassKind.LinearizePremulSrgbUi { uiSrgbIn, linearOut } => {
+          let inSlot = &slotsSlice[u32.toUsize(uiSrgbIn.index)]
+          let outSlot = &slotsSlice[u32.toUsize(linearOut.index)]
+          let inView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, inSlot, surfaceView)
+          let outView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, outSlot, surfaceView)
+          let mut e0 = BindGroupEntry.default().withTextureView(inView)
+          e0.setBinding(0)
+          let entries = [e0]
+          let bg = run unwrapGpu<BindGroup>(
+            move run Effect.result(
+              gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.linearizeLayout).withEntries(&entries)),
+            ),
+          )
+          let mut ca = RenderPassColorAttachment.default().withView(outView)
+          ca.setLoadOp(sys.WGPULoadOp_Clear)
+          ca.setStoreOp(sys.WGPUStoreOp_Store)
+          ca.setClearValue(clearColorOf([0.0, 0.0, 0.0, 0.0]))
+          let colors = [ca]
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+            move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+          )
+          pass.setPipeline(&self.linearizePipeline)
+          pass.setBindGroup(0, &bg, &[])
+          pass.draw(3, 1, 0, 0)
+          pass.end()
+        }
+        PassKind.Opaque3D { colorOut, viewIndex } => {
+          let outSlot = &slotsSlice[u32.toUsize(colorOut.index)]
+          let depthIdx = run self.acquirePoolSlot(gfx, outSlot.width, outSlot.height, sys.WGPUTextureFormat_Depth24Plus, true, false)
+          let poolSlice = self.transientPool.asSlice()
+          let outView = run resolveTargetView(poolSlice, resources, gfx, outSlot, surfaceView)
+          let depthView = &poolSlice[depthIdx].view
+
+          let vIdx = u32.toUsize(viewIndex)
+          if vIdx >= views.length {
+            self.releasePool()
+            fail GfxError.InvalidHandle
+          }
+          let v = &views[vIdx]
+          let mut ca = RenderPassColorAttachment.default().withView(outView)
+          ca.setLoadOp(sys.WGPULoadOp_Clear)
+          ca.setStoreOp(sys.WGPUStoreOp_Store)
+          ca.setClearValue(clearColorOf(v.clearColor))
+          let colors = [ca]
+          let mut da = RenderPassDepthStencilAttachment.default().withView(depthView)
+          da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+          da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+          da.setDepthClearValue(1.0)
+          let rpDesc = RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da)
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(move run Effect.result(encoder.beginRenderPass(&rpDesc)))
+          pass.setPipeline(&self.meshPipeline)
+
+          let draws = v.meshes.asSlice()
+          let mut di: usize = 0
+          while di < draws.length {
+            let draw = draws[di]
+            let mesh = run resources.getMesh(gfx, draw.mesh)
+            let texView = run resolveMeshTextureView(
+              poolSlice,
+              resources,
+              gfx,
+              slotsSlice,
+              draw.texture,
+              draw.graphTexture,
+              surfaceView,
+            )
+            let uIdx = run self.meshUniformPool.nextIndex(gfx, b"mesh-u", 144)
+            let uBuf = &self.meshUniformPool.buffers.asSlice()[uIdx]
+            let mut uFloats: [f32; 36] = [0.0; 36]
+            let mut k: usize = 0
+            while k < 16 {
+              uFloats[k] = v.viewProj[k]
+              uFloats[16 + k] = draw.model[k]
+              k = k + 1
+            }
+            k = 0
+            while k < 4 {
+              uFloats[32 + k] = draw.tint[k]
+              k = k + 1
+            }
+            run writeF32Array(gfx, uBuf, &uFloats)
+            self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(uFloats.length * 4)
+            self.lastFrameStats.meshDraws = self.lastFrameStats.meshDraws + 1
+
+            let mut e0 = BindGroupEntry.default().withBuffer(uBuf)
+            e0.setBinding(0)
+            e0.setSize(144)
+            let mut e1 = BindGroupEntry.default().withTextureView(texView)
+            e1.setBinding(1)
+            let mut e2 = BindGroupEntry.default().withSampler(&self.assets.linearSampler)
+            e2.setBinding(2)
+            let entries = [e0, e1, e2]
+            let bg = run unwrapGpu<BindGroup>(
+              move run Effect.result(
+                gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.meshLayout).withEntries(&entries)),
+              ),
+            )
+            pass.setBindGroup(0, &bg, &[])
+            pass.setVertexBuffer(0, &mesh.vertexBuffer, 0, mesh.vertexBuffer.getSize())
+            pass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, mesh.indexBuffer.getSize())
+            pass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+            di = di + 1
+          }
+          pass.end()
+        }
+        PassKind.ShadowDepth { shadowOut, lightViewProj, viewIndex } => {
+          let shSlot = &slotsSlice[u32.toUsize(shadowOut.index)]
+          let shView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, shSlot, surfaceView)
+          let vIdx = u32.toUsize(viewIndex)
+          if vIdx >= views.length {
+            self.releasePool()
+            fail GfxError.InvalidHandle
+          }
+          let v = &views[vIdx]
+          let colors: [RenderPassColorAttachment; 0] = []
+          let mut da = RenderPassDepthStencilAttachment.default().withView(shView)
+          da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+          da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+          da.setDepthClearValue(1.0)
+          let rpDesc = RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da)
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(move run Effect.result(encoder.beginRenderPass(&rpDesc)))
+          pass.setPipeline(&self.shadowPipeline)
+
+          let draws = v.pbrDraws.asSlice()
+          let mut di: usize = 0
+          while di < draws.length {
+            let draw = draws[di]
+            if draw.castShadow {
+              let mesh = run resources.getMesh(gfx, draw.mesh)
+              let shIdx = run self.shadowUniformPool.nextIndex(gfx, b"shadow-u", 128)
+              let shBuf = &self.shadowUniformPool.buffers.asSlice()[shIdx]
+              let mut shFloats: [f32; 32] = [0.0; 32]
+              let mut k: usize = 0
+              while k < 16 {
+                shFloats[k] = lightViewProj[k]
+                shFloats[16 + k] = draw.model[k]
+                k = k + 1
+              }
+              run writeF32Array(gfx, shBuf, &shFloats)
+              self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(shFloats.length * 4)
+              self.lastFrameStats.meshDraws = self.lastFrameStats.meshDraws + 1
+
+              let mut e0 = BindGroupEntry.default().withBuffer(shBuf)
+              e0.setBinding(0)
+              e0.setSize(128)
+              let entries = [e0]
+              let bg = run unwrapGpu<BindGroup>(
+                move run Effect.result(
+                  gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.shadowLayout).withEntries(&entries)),
+                ),
+              )
+              pass.setBindGroup(0, &bg, &[])
+              pass.setVertexBuffer(0, &mesh.vertexBuffer, 0, mesh.vertexBuffer.getSize())
+              pass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, mesh.indexBuffer.getSize())
+              pass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+            }
+            di = di + 1
+          }
+          pass.end()
+        }
+        PassKind.Pbr3D { colorOut, shadowMap, envMap, lightViewProj, viewIndex, clear } => {
+          let outSlot = &slotsSlice[u32.toUsize(colorOut.index)]
+          let depthIdx = run self.acquirePoolSlot(gfx, outSlot.width, outSlot.height, sys.WGPUTextureFormat_Depth24Plus, true, false)
+          let frameUIdx = run self.pbrFrameUniformPool.nextIndex(gfx, b"pbr-frame-u", 688)
+          let vIdx = u32.toUsize(viewIndex)
+          if vIdx >= views.length {
+            self.releasePool()
+            fail GfxError.InvalidHandle
+          }
+          let v = &views[vIdx]
+          let poolSlice = self.transientPool.asSlice()
+          let outView = run resolveTargetView(poolSlice, resources, gfx, outSlot, surfaceView)
+          let depthView = &poolSlice[depthIdx].view
+
+          let hasShadow = shadowMap.isValid()
+          let shadowView = if hasShadow {
+            run resolveTargetView(poolSlice, resources, gfx, &slotsSlice[u32.toUsize(shadowMap.index)], surfaceView)
+          } else {
+            &self.assets.shadowView
+          }
+          let shadowW = if hasShadow { slotsSlice[u32.toUsize(shadowMap.index)].width } else { 1 }
+          let shadowTexel = 1.0 / u32.toF32(if shadowW == 0 { 1 } else { shadowW })
+
+          let mut maxEnvMip: f32 = 0.0
+          if envMap.isValid() {
+            let envMeta = run resources.getTexture(gfx, envMap)
+            maxEnvMip = if envMeta.mipLevels > 1 { u32.toF32(envMeta.mipLevels - 1) } else { 0.0 }
+          }
+          let envView = run resolvePbrTexView(resources, gfx, envMap, &self.assets.envView)
+
+          let lightsSlice = v.lights.asSlice()
+          let lightCount = if lightsSlice.length > 8 { 8 } else { lightsSlice.length }
+          let mut fFloats: [f32; 172] = [0.0; 172]
+          let mut k: usize = 0
+          while k < 16 {
+            fFloats[k] = v.viewProj[k]
+            fFloats[16 + k] = lightViewProj[k]
+            k = k + 1
+          }
+          fFloats[32] = v.cameraPos[0]
+          fFloats[33] = v.cameraPos[1]
+          fFloats[34] = v.cameraPos[2]
+          fFloats[35] = usize.toF32(lightCount)
+          fFloats[36] = v.envIntensity
+          fFloats[37] = maxEnvMip
+          fFloats[38] = shadowTexel
+          fFloats[39] = v.shadowBias
+          fFloats[40] = v.ambientColor[0]
+          fFloats[41] = v.ambientColor[1]
+          fFloats[42] = v.ambientColor[2]
+          fFloats[43] = if hasShadow { 1.0 } else { 0.0 }
+
+          let mut li: usize = 0
+          while li < lightCount {
+            let l = lightsSlice[li]
+            let base = 44 + li * 16
+            let mut c: usize = 0
+            while c < 4 {
+              fFloats[base + c] = l.posAndType[c]
+              fFloats[base + 4 + c] = l.dirAndRange[c]
+              fFloats[base + 8 + c] = l.colorAndIntensity[c]
+              fFloats[base + 12 + c] = l.spotParams[c]
+              c = c + 1
+            }
+            li = li + 1
+          }
+
+          let fBuf = &self.pbrFrameUniformPool.buffers.asSlice()[frameUIdx]
+          run writeF32Array(gfx, fBuf, &fFloats)
+          self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(fFloats.length * 4)
+
+          let mut f0 = BindGroupEntry.default().withBuffer(fBuf)
+          f0.setBinding(0)
+          f0.setSize(688)
+          let mut f1 = BindGroupEntry.default().withTextureView(shadowView)
+          f1.setBinding(1)
+          let mut f2 = BindGroupEntry.default().withSampler(&self.assets.shadowSampler)
+          f2.setBinding(2)
+          let mut f3 = BindGroupEntry.default().withTextureView(envView)
+          f3.setBinding(3)
+          let mut f4 = BindGroupEntry.default().withSampler(&self.assets.envSampler)
+          f4.setBinding(4)
+          let fEntries = [f0, f1, f2, f3, f4]
+          let frameBg = run unwrapGpu<BindGroup>(
+            move run Effect.result(
+              gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.pbrFrameLayout).withEntries(&fEntries)),
+            ),
+          )
+
+          let mut ca = RenderPassColorAttachment.default().withView(outView)
+          ca.setLoadOp(if clear { sys.WGPULoadOp_Clear } else { sys.WGPULoadOp_Load })
+          ca.setStoreOp(sys.WGPUStoreOp_Store)
+          ca.setClearValue(clearColorOf(v.clearColor))
+          let colors = [ca]
+          let mut da = RenderPassDepthStencilAttachment.default().withView(depthView)
+          da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+          da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+          da.setDepthClearValue(1.0)
+          let rpDesc = RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da)
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(move run Effect.result(encoder.beginRenderPass(&rpDesc)))
+
+          let draws = v.pbrDraws.asSlice()
+          pass.setPipeline(&self.pbrOpaquePipeline)
+          pass.setBindGroup(0, &frameBg, &[])
+          let mut di: usize = 0
+          while di < draws.length {
+            if draws[di].alphaMode != ALPHA_BLEND {
+              run self.encodePbrDraw(gfx, resources, &mut pass, draws[di])
+            }
+            di = di + 1
+          }
+
+          let mut hasBlend = false
+          di = 0
+          while di < draws.length {
+            if draws[di].alphaMode == ALPHA_BLEND {
+              hasBlend = true
+              break
+            }
+            di = di + 1
+          }
+          if hasBlend {
+            pass.setPipeline(&self.pbrBlendPipeline)
+            pass.setBindGroup(0, &frameBg, &[])
+            di = 0
+            while di < draws.length {
+              if draws[di].alphaMode == ALPHA_BLEND {
+                run self.encodePbrDraw(gfx, resources, &mut pass, draws[di])
+              }
+              di = di + 1
+            }
+          }
+          pass.end()
+        }
+        PassKind.Bloom { hdrIn, hdrOut, threshold, intensity } => {
+          let outSlot = &slotsSlice[u32.toUsize(hdrOut.index)]
+          let bw = if outSlot.width / 2 < 1 { 1 } else { outSlot.width / 2 }
+          let bh = if outSlot.height / 2 < 1 { 1 } else { outSlot.height / 2 }
+          let slotAIdx = run self.acquirePoolSlot(gfx, bw, bh, sys.WGPUTextureFormat_RGBA16Float, false, false)
+          let slotBIdx = run self.acquirePoolSlot(gfx, bw, bh, sys.WGPUTextureFormat_RGBA16Float, false, false)
+          let u0Idx = run self.bloomUniformPool.nextIndex(gfx, b"bloom-u", 16)
+          let u1Idx = run self.bloomUniformPool.nextIndex(gfx, b"bloom-u", 16)
+          let u2Idx = run self.bloomUniformPool.nextIndex(gfx, b"bloom-u", 16)
+          let u3Idx = run self.bloomUniformPool.nextIndex(gfx, b"bloom-u", 16)
+
+          let poolSlice = self.transientPool.asSlice()
+          let inView = run resolveTargetView(poolSlice, resources, gfx, &slotsSlice[u32.toUsize(hdrIn.index)], surfaceView)
+          let outView = run resolveTargetView(poolSlice, resources, gfx, outSlot, surfaceView)
+          let viewA = &poolSlice[slotAIdx].view
+          let viewB = &poolSlice[slotBIdx].view
+          let invW = 1.0 / u32.toF32(bw)
+          let invH = 1.0 / u32.toF32(bh)
+
+          let bufs = self.bloomUniformPool.buffers.asSlice()
+          run runSingleTexFullscreen(gfx, &self.layouts.tonemapLayout, &self.assets.linearSampler, &mut encoder, &self.bloomPrefilterPipeline, inView, viewA, &bufs[u0Idx], &[threshold, intensity, 0.0, 0.0])
+          run runSingleTexFullscreen(gfx, &self.layouts.tonemapLayout, &self.assets.linearSampler, &mut encoder, &self.bloomBlurPipeline, viewA, viewB, &bufs[u1Idx], &[threshold, intensity, invW, 0.0])
+          run runSingleTexFullscreen(gfx, &self.layouts.tonemapLayout, &self.assets.linearSampler, &mut encoder, &self.bloomBlurPipeline, viewB, viewA, &bufs[u2Idx], &[threshold, intensity, 0.0, invH])
+
+          let compBuf = &bufs[u3Idx]
+          let compFloats = [threshold, intensity, 0.0, 0.0]
+          run writeF32Array(gfx, compBuf, &compFloats)
+          self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + 64
+          let mut c0 = BindGroupEntry.default().withTextureView(inView)
+          c0.setBinding(0)
+          let mut c1 = BindGroupEntry.default().withTextureView(viewA)
+          c1.setBinding(1)
+          let mut c2 = BindGroupEntry.default().withSampler(&self.assets.linearSampler)
+          c2.setBinding(2)
+          let mut c3 = BindGroupEntry.default().withBuffer(compBuf)
+          c3.setBinding(3)
+          c3.setSize(16)
+          let compEntries = [c0, c1, c2, c3]
+          let compBg = run unwrapGpu<BindGroup>(
+            move run Effect.result(
+              gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.bloomCompLayout).withEntries(&compEntries)),
+            ),
+          )
+          let mut ca = RenderPassColorAttachment.default().withView(outView)
+          ca.setLoadOp(sys.WGPULoadOp_Clear)
+          ca.setStoreOp(sys.WGPUStoreOp_Store)
+          ca.setClearValue(clearColorOf([0.0, 0.0, 0.0, 0.0]))
+          let colors = [ca]
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+            move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+          )
+          pass.setPipeline(&self.bloomCompositePipeline)
+          pass.setBindGroup(0, &compBg, &[])
+          pass.draw(3, 1, 0, 0)
+          pass.end()
+        }
+        PassKind.ToneMapToPremulSrgb { hdrIn, srgbOut, strength, exposure } => {
+          run self.encodeTonemapPass(gfx, resources, &mut encoder, slotsSlice, surfaceView, hdrIn, srgbOut, strength, exposure, 0.0)
+        }
+        PassKind.ToneMapAgxToPremulSrgb { hdrIn, srgbOut, exposure } => {
+          run self.encodeTonemapPass(gfx, resources, &mut encoder, slotsSlice, surfaceView, hdrIn, srgbOut, 1.0, exposure, 1.0)
+        }
+        PassKind.Fxaa { srgbIn, srgbOut } => {
+          let outSlot = &slotsSlice[u32.toUsize(srgbOut.index)]
+          let fxIdx = run self.fxaaUniformPool.nextIndex(gfx, b"fxaa-u", 16)
+          let poolSlice = self.transientPool.asSlice()
+          let inView = run resolveTargetView(poolSlice, resources, gfx, &slotsSlice[u32.toUsize(srgbIn.index)], surfaceView)
+          let outView = run resolveTargetView(poolSlice, resources, gfx, outSlot, surfaceView)
+          let invW = 1.0 / u32.toF32(if outSlot.width == 0 { 1 } else { outSlot.width })
+          let invH = 1.0 / u32.toF32(if outSlot.height == 0 { 1 } else { outSlot.height })
+          let fxBuf = &self.fxaaUniformPool.buffers.asSlice()[fxIdx]
+          let fxPipe = if outSlot.format == self.surfaceFormat {
+            &self.fxaaSurfacePipeline
+          } else {
+            &self.fxaaPipeline
+          }
+          run runSingleTexFullscreen(gfx, &self.layouts.tonemapLayout, &self.assets.linearSampler, &mut encoder, fxPipe, inView, outView, fxBuf, &[invW, invH, 0.125, 0.0312])
+          self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + 16
+        }
+        PassKind.Sprites2D { target, viewIndex, clear } => {
+          let tSlot = &slotsSlice[u32.toUsize(target.index)]
+          let outView = run resolveTargetView(self.transientPool.asSlice(), resources, gfx, tSlot, surfaceView)
+          let vIdx = u32.toUsize(viewIndex)
+          if vIdx >= views.length {
+            self.releasePool()
+            fail GfxError.InvalidHandle
+          }
+          let v = &views[vIdx]
+          let ortho = spriteOrtho(u32.toF32(tSlot.width), u32.toF32(tSlot.height))
+          run writeF32Array(gfx, &self.spriteUniformBuffer, &ortho)
+          self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(ortho.length * 4)
+
+          let mut ca = RenderPassColorAttachment.default().withView(outView)
+          ca.setLoadOp(if clear { sys.WGPULoadOp_Clear } else { sys.WGPULoadOp_Load })
+          ca.setStoreOp(sys.WGPUStoreOp_Store)
+          ca.setClearValue(clearColorOf(v.clearColor))
+          let colors = [ca]
+          let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+            move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+          )
+          let sprites = v.sprites.asSlice()
+          if sprites.length > 0 {
+            let mut floats = List<f32>.make()
+            run floats.reserve(sprites.length * 12)
+            let mut si: usize = 0
+            while si < sprites.length {
+              let sp = sprites[si]
+              run floats.append(sp.rect[0])
+              run floats.append(sp.rect[1])
+              run floats.append(sp.rect[2])
+              run floats.append(sp.rect[3])
+              run floats.append(sp.uvRect[0])
+              run floats.append(sp.uvRect[1])
+              run floats.append(sp.uvRect[2])
+              run floats.append(sp.uvRect[3])
+              run floats.append(sp.color[0])
+              run floats.append(sp.color[1])
+              run floats.append(sp.color[2])
+              run floats.append(sp.color[3])
+              si = si + 1
+            }
+            let needed = usize.toU64(sprites.length * 48)
+            if self.spriteInstanceBuffer.getSize() < needed {
+              let mut byteBuf = List<u8>.make()
+              run byteBuf.appendRepeated(0, sprites.length * 48)
+              self.spriteInstanceBuffer = run createBufferWithBytes(gfx, b"sprite-inst", sys.WGPUBufferUsage_Storage, byteBuf.asSlice())
+              self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + needed
+            }
+            let spSlice = floats.asSlice()
+            run writeF32Array(gfx, &self.spriteInstanceBuffer, spSlice)
+            self.lastFrameStats.uploadBytes = self.lastFrameStats.uploadBytes + usize.toU64(spSlice.length * 4)
+            self.lastFrameStats.spriteDraws = self.lastFrameStats.spriteDraws + usize.toU32(sprites.length)
+
+            let spPipe = if tSlot.format == self.surfaceFormat {
+              &self.spriteSurfacePipeline
+            } else {
+              &self.spritePipeline
+            }
+            pass.setPipeline(spPipe)
+            si = 0
+            while si < sprites.length {
+              let spTex = run resources.getTexture(gfx, sprites[si].texture)
+              let mut e0 = BindGroupEntry.default().withBuffer(&self.spriteUniformBuffer)
+              e0.setBinding(0)
+              e0.setSize(64)
+              let mut e1 = BindGroupEntry.default().withBuffer(&self.spriteInstanceBuffer)
+              e1.setBinding(1)
+              e1.setSize(self.spriteInstanceBuffer.getSize())
+              let mut e2 = BindGroupEntry.default().withTextureView(&spTex.view)
+              e2.setBinding(2)
+              let mut e3 = BindGroupEntry.default().withSampler(&self.assets.linearSampler)
+              e3.setBinding(3)
+              let entries = [e0, e1, e2, e3]
+              let bg = run unwrapGpu<BindGroup>(
+                move run Effect.result(
+                  gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.layouts.spriteLayout).withEntries(&entries)),
+                ),
+              )
+              pass.setBindGroup(0, &bg, &[])
+              pass.draw(6, 1, 0, usize.toU32(si))
+              si = si + 1
+            }
+          }
+          pass.end()
+        }
+      }
+      oi = oi + 1
+    }
+
+    let cmd = match move run Effect.result(encoder.finish(b"gfx-graph-cmd")) {
+      Result<gpu.CommandBuffer, GpuError>.Success { value } => move value
+      Result<gpu.CommandBuffer, GpuError>.Failure { error } => {
+        self.releasePool()
+        fail GfxError.WebGpu { inner: move error }
+      }
+    }
+    gfx.queue.submit(&[cmd.reference()])
+    self.releasePool()
+    run gfx.checkErrors()
+  }
+}

@@ -1,0 +1,592 @@
+//! Batched mesh merging + GPU compute frustum culling + `drawIndexedIndirect` execution.
+import generated_shaders as advShaders
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createComputePipeline, createRenderPipeline }
+import gfx_gpu.staging { createBufferWithBytes }
+import gfx_math.bounds { Aabb, Frustum }
+import gfx_math.vec4 { Vec3 }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BufferBindingLayout,
+  BufferDescriptor,
+  Color,
+  ColorTargetState,
+  ComputePassDescriptor,
+  ComputePipelineDescriptor,
+  ComputeState,
+  DepthStencilState,
+  Extent3D,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  TextureDescriptor,
+  TextureViewDescriptor,
+  VertexAttribute,
+  VertexBufferLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  ComputePipeline,
+  PipelineLayout,
+  RenderPipeline,
+  Texture,
+  TextureView,
+}
+import webgpu.runtime as runtime
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+/// CPU-side sub-mesh entry stored in [`BatchedMesh`] before/after upload.
+pub struct BatchedSubMesh {
+  pub worldBounds: Aabb,
+  pub indexCount: u32,
+  pub firstIndex: u32,
+  pub baseVertex: i32,
+  pub drawId: u32,
+  pub model: [f32; 16],
+  pub normalMatrix: [f32; 16],
+  pub tint: [f32; 4],
+}
+
+impl Copy for BatchedSubMesh {}
+
+/// Result read back from GPU `indirect_cull` + `stats` buffers.
+pub struct IndirectCullReadback {
+  pub visibleCount: u32,
+  pub instanceCounts: List<u32>,
+}
+
+/// CPU builder packing multiple 12-float PBR sub-meshes into a single contiguous vertex + index buffer.
+pub struct BatchedMeshBuilder {
+  vertices: List<f32>,
+  indices: List<u32>,
+  subMeshes: List<BatchedSubMesh>,
+}
+
+/// Uploaded batched GPU geometry with per-sub-mesh cull records, indirect args, and visible atomic counter.
+pub struct BatchedMesh {
+  pub vertexBuffer: Buffer,
+  pub indexBuffer: Buffer,
+  pub cullRecordBuffer: Buffer,
+  pub indirectArgsBuffer: Buffer,
+  pub statsBuffer: Buffer,
+  pub drawUniformBuffer: Buffer,
+  pub subMeshes: List<BatchedSubMesh>,
+}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn unwrapGpuOom<T>(res: Result<T, GpuError | OutOfMemoryError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError e => {
+          fail GfxError.WebGpu { inner: move e }
+        }
+        OutOfMemoryError _ => {
+          fail GfxError.OutOfMemory
+        }
+      }
+    }
+  }
+}
+
+effect fn appendU32Le(out: &mut List<u8>, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(u32.toU8(v & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 8) & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 16) & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 24) & 0xFF))
+}
+
+effect fn appendF32Le(out: &mut List<u8>, v: f32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendU32Le(&mut out, f32.toBits(v))
+}
+
+fn readU32Le(raw: &[u8], off: usize) -> u32 {
+  let b0 = u8.toU32(raw[off])
+  let b1 = u8.toU32(raw[off + 1])
+  let b2 = u8.toU32(raw[off + 2])
+  let b3 = u8.toU32(raw[off + 3])
+  return b0 | u32.shiftLeft(b1, 8) | u32.shiftLeft(b2, 16) | u32.shiftLeft(b3, 24)
+}
+
+impl BatchedMeshBuilder {
+  pub fn make() -> BatchedMeshBuilder {
+    return BatchedMeshBuilder {
+      vertices: List<f32>.make(),
+      indices: List<u32>.make(),
+      subMeshes: List<BatchedSubMesh>.make(),
+    }
+  }
+
+  /// Appends a 12-float PBR sub-mesh transformed in world space into the batch, computing its world AABB.
+  pub effect fn addPbrSubMesh(
+    self: &mut Self,
+    localVertices: &[f32],
+    localIndices: &[u32],
+    model: [f32; 16],
+    normalMatrix: [f32; 16],
+    tint: [f32; 4],
+  ) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let baseVert = usize.toI32(self.vertices.length() / 12)
+    let firstIdx = usize.toU32(self.indices.length())
+    let drawId = usize.toU32(self.subMeshes.length())
+
+    let mut box = Aabb.empty()
+    let mut vi: usize = 0
+    while vi + 11 < localVertices.length {
+      let lx = localVertices[vi]
+      let ly = localVertices[vi + 1]
+      let lz = localVertices[vi + 2]
+      let wx = model[0] * lx + model[4] * ly + model[8] * lz + model[12]
+      let wy = model[1] * lx + model[5] * ly + model[9] * lz + model[13]
+      let wz = model[2] * lx + model[6] * ly + model[10] * lz + model[14]
+      box = box.expandPoint(Vec3.new(wx, wy, wz))
+
+      let nx = localVertices[vi + 3]
+      let ny = localVertices[vi + 4]
+      let nz = localVertices[vi + 5]
+      let wnx = normalMatrix[0] * nx + normalMatrix[4] * ny + normalMatrix[8] * nz
+      let wny = normalMatrix[1] * nx + normalMatrix[5] * ny + normalMatrix[9] * nz
+      let wnz = normalMatrix[2] * nx + normalMatrix[6] * ny + normalMatrix[10] * nz
+      let nLen = f32.sqrt(wnx * wnx + wny * wny + wnz * wnz)
+      let invN: f32 = if nLen > 1e-6 { 1.0 / nLen } else { 1.0 }
+
+      run self.vertices.append(wx)
+      run self.vertices.append(wy)
+      run self.vertices.append(wz)
+      run self.vertices.append(wnx * invN)
+      run self.vertices.append(wny * invN)
+      run self.vertices.append(wnz * invN)
+      run self.vertices.append(localVertices[vi + 6])
+      run self.vertices.append(localVertices[vi + 7])
+      run self.vertices.append(tint[0])
+      run self.vertices.append(tint[1])
+      run self.vertices.append(tint[2])
+      run self.vertices.append(tint[3])
+      vi = vi + 12
+    }
+
+    run self.indices.appendSlice(localIndices)
+    run self.subMeshes.append(BatchedSubMesh {
+      worldBounds: box,
+      indexCount: usize.toU32(localIndices.length),
+      firstIndex: firstIdx,
+      baseVertex: baseVert,
+      drawId: drawId,
+      model: model,
+      normalMatrix: normalMatrix,
+      tint: tint,
+    })
+    return drawId
+  }
+
+  /// Uploads combined geometry and indirect culling storage/indirect buffers onto `gfx`.
+  pub effect fn upload(
+    self: &Self,
+    gfx: &GfxDevice,
+    label: &[u8],
+  ) -> BatchedMesh ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let vSlice = self.vertices.asSlice()
+    let mut vBytes = List<u8>.make()
+    run vBytes.reserve(vSlice.length * 4)
+    let mut vi: usize = 0
+    while vi < vSlice.length {
+      run appendF32Le(&mut vBytes, vSlice[vi])
+      vi = vi + 1
+    }
+    let iSlice = self.indices.asSlice()
+    let mut iBytes = List<u8>.make()
+    run iBytes.reserve(iSlice.length * 4)
+    let mut ii: usize = 0
+    while ii < iSlice.length {
+      run appendU32Le(&mut iBytes, iSlice[ii])
+      ii = ii + 1
+    }
+
+    let sSlice = self.subMeshes.asSlice()
+    let mut recBytes = List<u8>.make()
+    let mut argBytes = List<u8>.make()
+    let mut subCopy = List<BatchedSubMesh>.make()
+    let mut si: usize = 0
+    while si < sSlice.length {
+      let sm = sSlice[si]
+      run subCopy.append(sm)
+      // BatchCullRecord: 48 bytes
+      run appendF32Le(&mut recBytes, sm.worldBounds.min.x)
+      run appendF32Le(&mut recBytes, sm.worldBounds.min.y)
+      run appendF32Le(&mut recBytes, sm.worldBounds.min.z)
+      run appendF32Le(&mut recBytes, 0.0)
+      run appendF32Le(&mut recBytes, sm.worldBounds.max.x)
+      run appendF32Le(&mut recBytes, sm.worldBounds.max.y)
+      run appendF32Le(&mut recBytes, sm.worldBounds.max.z)
+      run appendF32Le(&mut recBytes, 0.0)
+      run appendU32Le(&mut recBytes, sm.indexCount)
+      run appendU32Le(&mut recBytes, sm.firstIndex)
+      run appendU32Le(&mut recBytes, i32.toU32(sm.baseVertex))
+      run appendU32Le(&mut recBytes, sm.drawId)
+
+      // DrawIndexedIndirectArgs: 20 bytes
+      run appendU32Le(&mut argBytes, sm.indexCount)
+      run appendU32Le(&mut argBytes, 0) // populated by compute culling
+      run appendU32Le(&mut argBytes, sm.firstIndex)
+      run appendU32Le(&mut argBytes, i32.toU32(sm.baseVertex))
+      run appendU32Le(&mut argBytes, 0) // firstInstance must be 0 when indirect-first-instance is not requested
+      si = si + 1
+    }
+
+    let vb = run createBufferWithBytes(gfx, label, sys.WGPUBufferUsage_Vertex, vBytes.asSlice())
+    let ib = run createBufferWithBytes(gfx, label, sys.WGPUBufferUsage_Index, iBytes.asSlice())
+    let recBuf = run createBufferWithBytes(gfx, b"batch-records", sys.WGPUBufferUsage_Storage, recBytes.asSlice())
+    let argBuf = run createBufferWithBytes(
+      gfx,
+      b"batch-indirect",
+      sys.WGPUBufferUsage_Storage | sys.WGPUBufferUsage_Indirect | sys.WGPUBufferUsage_CopySrc,
+      argBytes.asSlice(),
+    )
+    let zeroStats: [u8; 16] = [0; 16]
+    let statsBuf = run createBufferWithBytes(
+      gfx,
+      b"batch-stats",
+      sys.WGPUBufferUsage_Storage | sys.WGPUBufferUsage_CopySrc,
+      &zeroStats,
+    )
+    let zeroCam: [u8; 64] = [0; 64]
+    let drawBuf = run createBufferWithBytes(gfx, b"batch-vp", sys.WGPUBufferUsage_Uniform, &zeroCam)
+
+    return BatchedMesh {
+      vertexBuffer: move vb,
+      indexBuffer: move ib,
+      cullRecordBuffer: move recBuf,
+      indirectArgsBuffer: move argBuf,
+      statsBuffer: move statsBuf,
+      drawUniformBuffer: move drawBuf,
+      subMeshes: move subCopy,
+    }
+  }
+}
+
+/// GPU indirect frustum culling compute pipeline + batched shaded renderer.
+pub struct BatchedIndirectRenderer {
+  cullLayout: BindGroupLayout,
+  cullPipeline: ComputePipeline,
+  cullUniformBuf: Buffer,
+  renderLayout: BindGroupLayout,
+  renderPipeline: RenderPipeline,
+}
+
+fn bufEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUBufferBindingType, minBytes: u64) -> BindGroupLayoutEntry<'static> {
+  let mut bl = BufferBindingLayout.default()
+  bl.setType(ty)
+  bl.setMinBindingSize(minBytes)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setBuffer(bl)
+  return e
+}
+
+const BATCH_DRAW_WGSL: &[u8] = b"struct BatchCam {\n  viewProj: mat4x4<f32>,\n}\n@group(0) @binding(0) var<uniform> uCam: BatchCam;\nstruct VsIn {\n  @location(0) pos: vec3<f32>,\n  @location(1) normal: vec3<f32>,\n  @location(2) uv: vec2<f32>,\n  @location(3) tint: vec4<f32>,\n}\nstruct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n  @location(0) normal: vec3<f32>,\n  @location(1) tint: vec4<f32>,\n}\n@vertex\nfn vs(input: VsIn) -> VsOut {\n  var out: VsOut;\n  out.clipPos = uCam.viewProj * vec4<f32>(input.pos, 1.0);\n  out.normal = input.normal;\n  out.tint = input.tint;\n  return out;\n}\n@fragment\nfn fs(input: VsOut) -> @location(0) vec4<f32> {\n  let n = normalize(input.normal);\n  let l = normalize(vec3<f32>(0.45, 0.85, 0.35));\n  let lit = input.tint.rgb * (0.28 + 0.72 * max(dot(n, l), 0.0));\n  return vec4<f32>(lit, input.tint.a);\n}\n"
+
+impl BatchedIndirectRenderer {
+  /// Compiles the `indirect_cull` compute pipeline and batched render pipeline targeting `RGBA8Unorm`.
+  pub effect fn create(gfx: &GfxDevice) -> BatchedIndirectRenderer ! GfxError {
+    let e0 = bufEntry(0, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Uniform, 112)
+    let e1 = bufEntry(1, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_ReadOnlyStorage, 48)
+    let e2 = bufEntry(2, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 20)
+    let e3 = bufEntry(3, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 4)
+    let cEntries = [e0, e1, e2, e3]
+    let cullLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"batch-cull-bgl").withEntries(&cEntries)),
+      ),
+    )
+    let cPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[cullLayout.reference()])),
+      ),
+    )
+    let cullMod = run compileShaderModule(gfx, b"indirect_cull", advShaders.indirectCull())
+    let cState = ComputeState.default().withModule(&cullMod).withEntryPoint(b"cs_main")
+    let cDesc = ComputePipelineDescriptor.default().withLabel(b"indirect-cull-pipe").withLayout(&cPipeLayout).withCompute(cState)
+    let cullPipeline = run createComputePipeline(gfx, &cDesc)
+
+    let zeroU: [u8; 112] = [0; 112]
+    let cullUniformBuf = run createBufferWithBytes(gfx, b"batch-cull-u", sys.WGPUBufferUsage_Uniform, &zeroU)
+
+    let r0 = bufEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 64)
+    let rEntries = [r0]
+    let renderLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"batch-draw-bgl").withEntries(&rEntries)),
+      ),
+    )
+    let rPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[renderLayout.reference()])),
+      ),
+    )
+    let drawMod = run compileShaderModule(gfx, b"batch-draw", BATCH_DRAW_WGSL)
+    let mut aPos = VertexAttribute.default()
+    aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+    aPos.setOffset(0)
+    aPos.setShaderLocation(0)
+    let mut aNorm = VertexAttribute.default()
+    aNorm.setFormat(sys.WGPUVertexFormat_Float32x3)
+    aNorm.setOffset(12)
+    aNorm.setShaderLocation(1)
+    let mut aUv = VertexAttribute.default()
+    aUv.setFormat(sys.WGPUVertexFormat_Float32x2)
+    aUv.setOffset(24)
+    aUv.setShaderLocation(2)
+    let mut aTint = VertexAttribute.default()
+    aTint.setFormat(sys.WGPUVertexFormat_Float32x4)
+    aTint.setOffset(32)
+    aTint.setShaderLocation(3)
+    let attrs = [aPos, aNorm, aUv, aTint]
+    let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+    vbl.setArrayStride(48)
+    let vbls = [vbl]
+    let vs = VertexState.default().withModule(&drawMod).withEntryPoint(b"vs").withBuffers(&vbls)
+    let mut ct = ColorTargetState.default()
+    ct.setFormat(sys.WGPUTextureFormat_RGBA8Unorm)
+    ct.setWriteMask(sys.WGPUColorWriteMask_All)
+    let cts = [ct]
+    let fs = FragmentState.default().withModule(&drawMod).withEntryPoint(b"fs").withTargets(&cts)
+    let mut depth = DepthStencilState.default()
+    depth.setFormat(sys.WGPUTextureFormat_Depth24Plus)
+    depth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+    depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+    let mut prim = PrimitiveState.default()
+    prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+    prim.setFrontFace(sys.WGPUFrontFace_CCW)
+    prim.setCullMode(sys.WGPUCullMode_Back)
+    let mut ms = MultisampleState.default()
+    ms.setCount(1)
+    ms.setMask(0xFFFFFFFF)
+    let mut rDesc = RenderPipelineDescriptor.default()
+      .withLabel(b"batch-draw-pipe")
+      .withLayout(&rPipeLayout)
+      .withVertex(vs)
+      .withFragment(&fs)
+      .withDepthStencil(&depth)
+    rDesc.setPrimitive(prim)
+    rDesc.setMultisample(ms)
+    let renderPipeline = run createRenderPipeline(gfx, &rDesc)
+
+    return BatchedIndirectRenderer {
+      cullLayout: move cullLayout,
+      cullPipeline: move cullPipeline,
+      cullUniformBuf: move cullUniformBuf,
+      renderLayout: move renderLayout,
+      renderPipeline: move renderPipeline,
+    }
+  }
+
+  /// Dispatches compute frustum culling over `batch`, then draws every slot using
+  /// `drawIndexedIndirect` (culled instances execute with `instanceCount == 0`) into `targetView`.
+  pub effect fn cullAndDraw(
+    self: &Self,
+    gfx: &GfxDevice,
+    batch: &BatchedMesh,
+    viewProj: [f32; 16],
+    width: u32,
+    height: u32,
+    targetView: &TextureView,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let drawCount = usize.toU32(batch.subMeshes.length())
+    if drawCount == 0 {
+      return ()
+    }
+    let frustum = Frustum.fromViewProjRhZo(viewProj)
+    let mut cullBytes = List<u8>.make()
+    run cullBytes.reserve(112)
+    let mut pi: usize = 0
+    while pi < 6 {
+      let pl = frustum.planes[pi]
+      run appendF32Le(&mut cullBytes, pl.normal.x)
+      run appendF32Le(&mut cullBytes, pl.normal.y)
+      run appendF32Le(&mut cullBytes, pl.normal.z)
+      run appendF32Le(&mut cullBytes, pl.d)
+      pi = pi + 1
+    }
+    run appendU32Le(&mut cullBytes, drawCount)
+    run appendU32Le(&mut cullBytes, 0)
+    run appendU32Le(&mut cullBytes, 0)
+    run appendU32Le(&mut cullBytes, 0)
+    gfx.queue.writeBuffer(&self.cullUniformBuf, 0, cullBytes.asSlice())
+
+    let zeroStats: [u8; 16] = [0; 16]
+    gfx.queue.writeBuffer(&batch.statsBuffer, 0, &zeroStats)
+
+    let mut camBytes = List<u8>.make()
+    run camBytes.reserve(64)
+    let mut mi: usize = 0
+    while mi < 16 {
+      run appendF32Le(&mut camBytes, viewProj[mi])
+      mi = mi + 1
+    }
+    gfx.queue.writeBuffer(&batch.drawUniformBuffer, 0, camBytes.asSlice())
+
+    let mut c0 = BindGroupEntry.default().withBuffer(&self.cullUniformBuf)
+    c0.setBinding(0)
+    c0.setSize(112)
+    let mut c1 = BindGroupEntry.default().withBuffer(&batch.cullRecordBuffer)
+    c1.setBinding(1)
+    c1.setSize(batch.cullRecordBuffer.getSize())
+    let mut c2 = BindGroupEntry.default().withBuffer(&batch.indirectArgsBuffer)
+    c2.setBinding(2)
+    c2.setSize(batch.indirectArgsBuffer.getSize())
+    let mut c3 = BindGroupEntry.default().withBuffer(&batch.statsBuffer)
+    c3.setBinding(3)
+    c3.setSize(batch.statsBuffer.getSize())
+    let cEntries = [c0, c1, c2, c3]
+    let cullBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.cullLayout).withEntries(&cEntries)),
+      ),
+    )
+
+    let mut d0 = BindGroupEntry.default().withBuffer(&batch.drawUniformBuffer)
+    d0.setBinding(0)
+    d0.setSize(64)
+    let dEntries = [d0]
+    let drawBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.renderLayout).withEntries(&dEntries)),
+      ),
+    )
+
+    let mut ext = Extent3D.default()
+    ext.setWidth(width)
+    ext.setHeight(height)
+    ext.setDepthOrArrayLayers(1)
+    let mut dTexDesc = TextureDescriptor.default().withLabel(b"batch-depth")
+    dTexDesc.setSize(ext)
+    dTexDesc.setFormat(sys.WGPUTextureFormat_Depth24Plus)
+    dTexDesc.setDimension(sys.WGPUTextureDimension_2D)
+    dTexDesc.setMipLevelCount(1)
+    dTexDesc.setSampleCount(1)
+    dTexDesc.setUsage(sys.WGPUTextureUsage_RenderAttachment)
+    let dTex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &dTexDesc)))
+    let dView = run unwrapGpu<TextureView>(move run Effect.result(dTex.createView(&TextureViewDescriptor.default())))
+
+    let mut encoder = run unwrapGpu<gpu.CommandEncoder>(
+      move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"batch-indirect-cmd")),
+    )
+    let mut cPass = run unwrapGpu<gpu.ComputePassEncoder>(
+      move run Effect.result(encoder.beginComputePass(&ComputePassDescriptor.default())),
+    )
+    cPass.setPipeline(&self.cullPipeline)
+    cPass.setBindGroup(0, &cullBg, &[])
+    let groups = (drawCount + 63) / 64
+    cPass.dispatchWorkgroups(groups, 1, 1)
+    cPass.end()
+
+    let mut clearCol = Color.default()
+    clearCol.setR(0.05)
+    clearCol.setG(0.06)
+    clearCol.setB(0.10)
+    clearCol.setA(1.0)
+    let mut ca = RenderPassColorAttachment.default().withView(targetView)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(clearCol)
+    let colors = [ca]
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&dView)
+    da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    da.setDepthClearValue(1.0)
+    let mut rPass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da))),
+    )
+    rPass.setPipeline(&self.renderPipeline)
+    rPass.setBindGroup(0, &drawBg, &[])
+    rPass.setVertexBuffer(0, &batch.vertexBuffer, 0, batch.vertexBuffer.getSize())
+    rPass.setIndexBuffer(&batch.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, batch.indexBuffer.getSize())
+    let mut di: usize = 0
+    while di < batch.subMeshes.length() {
+      rPass.drawIndexedIndirect(&batch.indirectArgsBuffer, usize.toU64(di * 20))
+      di = di + 1
+    }
+    rPass.end()
+
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(encoder.finish(b"batch-indirect-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run gfx.checkErrors()
+  }
+
+  /// Copies and reads back GPU culling results (`visibleCount` + per-draw `instanceCount` values).
+  pub effect fn readbackIndirectResults(
+    self: &Self,
+    gfx: &GfxDevice,
+    batch: &BatchedMesh,
+  ) -> IndirectCullReadback ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let count = batch.subMeshes.length()
+    let argsBytes = count * 20
+    let statsReadBuf = run unwrapGpu<Buffer>(
+      move run Effect.result(
+        gpu.createBuffer(&gfx.device, &BufferDescriptor.make(b"batch-stats-rb", 16, sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead, false)),
+      ),
+    )
+    let argsReadBuf = run unwrapGpu<Buffer>(
+      move run Effect.result(
+        gpu.createBuffer(&gfx.device, &BufferDescriptor.make(b"batch-args-rb", usize.toU64(argsBytes), sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead, false)),
+      ),
+    )
+    let mut enc = run unwrapGpu<gpu.CommandEncoder>(
+      move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"batch-rb-cmd")),
+    )
+    enc.copyBufferToBuffer(&batch.statsBuffer, 0, &statsReadBuf, 0, 16)
+    enc.copyBufferToBuffer(&batch.indirectArgsBuffer, 0, &argsReadBuf, 0, usize.toU64(argsBytes))
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(enc.finish(b"batch-rb-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run unwrapGpuOom<()>(move run Effect.result(runtime.onSubmittedWorkDone(&gfx.device, &gfx.queue)))
+
+    let statsRaw = move run unwrapGpuOom<List<u8>>(move run Effect.result(runtime.mapRead(&gfx.device, &statsReadBuf, 0, 16)))
+    let argsRaw = move run unwrapGpuOom<List<u8>>(move run Effect.result(runtime.mapRead(&gfx.device, &argsReadBuf, 0, argsBytes)))
+
+    let visibleCount = readU32Le(statsRaw.asSlice(), 0)
+    let mut instCounts = List<u32>.make()
+    let aSlice = argsRaw.asSlice()
+    let mut i: usize = 0
+    while i < count {
+      run instCounts.append(readU32Le(aSlice, i * 20 + 4))
+      i = i + 1
+    }
+    return IndirectCullReadback {
+      visibleCount: visibleCount,
+      instanceCounts: move instCounts,
+    }
+  }
+}

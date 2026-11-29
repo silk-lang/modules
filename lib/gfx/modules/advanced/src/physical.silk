@@ -1,0 +1,1052 @@
+//! `PhysicalMaterial` (clearcoat, sheen, transmission), Forward+ clustered lighting compute culling,
+//! and 3-cascade CSM + PCSS soft shadows rendering to `RGBA16Float` HDR + sampleable `Depth32Float`.
+import generated_shaders as advShaders
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createComputePipeline, createRenderPipeline }
+import gfx_gpu.staging { createBufferWithBytes, writeTexture2d }
+import gfx_math.projection { lookAtRh, mat4Identity, mat4Inverse, mat4Mul, mat4MulVec4, orthographicRhZo, perspectiveRhZo }
+import gfx_math.vec4 { Vec3, Vec4 }
+import gfx_render.resources { MeshHandle, ResourceStore, TextureHandle }
+import gfx_scene.scene3d { Camera3D }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BufferBindingLayout,
+  Color,
+  ColorTargetState,
+  ComputePassDescriptor,
+  ComputePipelineDescriptor,
+  ComputeState,
+  DepthStencilState,
+  Extent3D,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  TextureDescriptor,
+  TextureViewDescriptor,
+  VertexAttribute,
+  VertexBufferLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  ComputePipeline,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  Texture,
+  TextureView,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+pub const MAX_CLUSTER_LIGHTS: usize = 64
+pub const CLUSTER_TOTAL: usize = 256
+pub const CLUSTER_MAX_PER_FROXEL: usize = 32
+pub const CSM_CASCADES: usize = 3
+
+/// Dynamic clustered light (`0 = directional`, `1 = point`, `2 = spot`).
+pub struct ClusterLight {
+  pub posRadius: [f32; 4],
+  pub colorIntensity: [f32; 4],
+  pub dirInner: [f32; 4],
+  pub spotKind: [f32; 4],
+}
+
+impl Copy for ClusterLight {}
+
+impl ClusterLight {
+  pub fn point(pos: Vec3, radius: f32, color: [f32; 3], intensity: f32) -> ClusterLight {
+    return ClusterLight {
+      posRadius: [pos.x, pos.y, pos.z, radius],
+      colorIntensity: [color[0], color[1], color[2], intensity],
+      dirInner: [0.0, -1.0, 0.0, 1.0],
+      spotKind: [0.0, 1.0, 0.0, 0.0],
+    }
+  }
+
+  pub fn spot(
+    pos: Vec3,
+    radius: f32,
+    dir: Vec3,
+    innerCos: f32,
+    outerCos: f32,
+    color: [f32; 3],
+    intensity: f32,
+  ) -> ClusterLight {
+    return ClusterLight {
+      posRadius: [pos.x, pos.y, pos.z, radius],
+      colorIntensity: [color[0], color[1], color[2], intensity],
+      dirInner: [dir.x, dir.y, dir.z, innerCos],
+      spotKind: [outerCos, 2.0, 0.0, 0.0],
+    }
+  }
+}
+
+/// Physically based material parameters including clearcoat, sheen, and Beer-Lambert transmission.
+pub struct PhysicalMaterial {
+  pub baseColorFactor: [f32; 4],
+  pub emissiveFactor: [f32; 3],
+  pub metallicFactor: f32,
+  pub roughnessFactor: f32,
+  pub clearcoatFactor: f32,
+  pub clearcoatRoughness: f32,
+  pub sheenColor: [f32; 3],
+  pub sheenRoughness: f32,
+  pub transmissionFactor: f32,
+  pub ior: f32,
+  pub thickness: f32,
+  pub attenuationColor: [f32; 3],
+  pub attenuationDistance: f32,
+  pub alphaCutoff: f32,
+  pub unlit: bool,
+  pub baseColorTex: TextureHandle,
+  pub normalTex: TextureHandle,
+}
+
+impl Copy for PhysicalMaterial {}
+
+impl PhysicalMaterial {
+  pub fn make() -> PhysicalMaterial {
+    return PhysicalMaterial {
+      baseColorFactor: [1.0, 1.0, 1.0, 1.0],
+      emissiveFactor: [0.0, 0.0, 0.0],
+      metallicFactor: 0.0,
+      roughnessFactor: 0.45,
+      clearcoatFactor: 0.0,
+      clearcoatRoughness: 0.08,
+      sheenColor: [0.0, 0.0, 0.0],
+      sheenRoughness: 0.5,
+      transmissionFactor: 0.0,
+      ior: 1.5,
+      thickness: 0.0,
+      attenuationColor: [1.0, 1.0, 1.0],
+      attenuationDistance: 1.0,
+      alphaCutoff: 0.0,
+      unlit: false,
+      baseColorTex: TextureHandle.invalid(),
+      normalTex: TextureHandle.invalid(),
+    }
+  }
+}
+
+/// Draw item submitted to [`PhysicalRenderer.render`].
+pub struct PhysicalDraw {
+  pub mesh: MeshHandle,
+  pub model: [f32; 16],
+  pub normalMatrix: [f32; 16],
+  pub material: PhysicalMaterial,
+}
+
+impl Copy for PhysicalDraw {}
+
+/// CSM & PCSS shadow quality and frustum split distances.
+pub struct CsmConfig {
+  pub splits: [f32; 3],
+  pub shadowResolution: u32,
+  pub lightWorldSize: f32,
+}
+
+impl Copy for CsmConfig {}
+
+impl CsmConfig {
+  pub fn default() -> CsmConfig {
+    return CsmConfig {
+      splits: [4.5, 14.0, 45.0],
+      shadowResolution: 512,
+      lightWorldSize: 3.0,
+    }
+  }
+}
+
+/// Physical render scene parameters (`camera`, sun directional light, ambient, optional IBL map).
+pub struct PhysicalSceneParams {
+  pub camera: Camera3D,
+  pub width: u32,
+  pub height: u32,
+  pub sunDirToLight: Vec3,
+  pub sunColor: [f32; 3],
+  pub sunIntensity: f32,
+  pub ambientStrength: f32,
+  pub envStrength: f32,
+  pub envMap: TextureHandle,
+  pub clearColor: [f32; 4],
+  pub timeSec: f32,
+}
+
+impl Copy for PhysicalSceneParams {}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn writeF32s(gfx: &GfxDevice, buf: &Buffer, vals: &[f32]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes = List<u8>.make()
+  run bytes.reserve(vals.length * 4)
+  let mut i: usize = 0
+  while i < vals.length {
+    let bits = f32.toBits(vals[i])
+    run bytes.append(u32.toU8(bits & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 8) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 16) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 24) & 0xFF))
+    i = i + 1
+  }
+  gfx.queue.writeBuffer(buf, 0, bytes.asSlice())
+}
+
+fn mat4MulPt(m: [f32; 16], p: Vec4) -> Vec3 {
+  let r = mat4MulVec4(m, p)
+  let wAbs = f32.abs(r.w)
+  let invW: f32 = if wAbs > 1e-6 { 1.0 / r.w } else { 1.0 }
+  return Vec3.new(r.x * invW, r.y * invW, r.z * invW)
+}
+
+/// Computes a texel-snapped orthographic light view-projection matrix covering the frustum sub-range `[zStart, zEnd]`.
+pub fn computeCascadeViewProj(
+  camera: Camera3D,
+  sunDirToLight: Vec3,
+  zStart: f32,
+  zEnd: f32,
+  shadowRes: u32,
+) -> [f32; 16] {
+  let view = lookAtRh(camera.eye, camera.target, camera.up)
+  let aspect = f32.max(0.001, camera.aspect)
+  let sliceProj = if camera.ortho {
+    let hh = camera.orthoHalfH
+    let hw = hh * aspect
+    orthographicRhZo(-hw, hw, -hh, hh, zStart, zEnd)
+  } else {
+    perspectiveRhZo(camera.fovYRad, aspect, zStart, zEnd)
+  }
+  let invSliceVp = match mat4Inverse(mat4Mul(sliceProj, view)) {
+    Option<[f32; 16]>.Some { value } => value
+    Option<[f32; 16]>.None => mat4Identity()
+  }
+
+  let mut corners: [Vec3; 8] = [Vec3.zero(); 8]
+  let mut idx: usize = 0
+  let zs: [f32; 2] = [0.0, 1.0]
+  let ys: [f32; 2] = [-1.0, 1.0]
+  let xs: [f32; 2] = [-1.0, 1.0]
+  let mut zi: usize = 0
+  while zi < 2 {
+    let mut yi: usize = 0
+    while yi < 2 {
+      let mut xi: usize = 0
+      while xi < 2 {
+        corners[idx] = mat4MulPt(invSliceVp, Vec4.new(xs[xi], ys[yi], zs[zi], 1.0))
+        idx = idx + 1
+        xi = xi + 1
+      }
+      yi = yi + 1
+    }
+    zi = zi + 1
+  }
+
+  let mut center = Vec3.zero()
+  let mut ci: usize = 0
+  while ci < 8 {
+    center = center.add(corners[ci])
+    ci = ci + 1
+  }
+  center = center.scale(0.125)
+
+  let mut maxR: f32 = 1.0
+  ci = 0
+  while ci < 8 {
+    let d = corners[ci].sub(center).length()
+    if d > maxR {
+      maxR = d
+    }
+    ci = ci + 1
+  }
+
+  let sunUnit = sunDirToLight.normalized()
+  let upHint = if f32.abs(sunUnit.y) > 0.96 { Vec3.new(0.0, 0.0, 1.0) } else { Vec3.new(0.0, 1.0, 0.0) }
+  let lightEye = center.add(sunUnit.scale(maxR * 3.0))
+  let lightView = lookAtRh(lightEye, center, upHint)
+
+  let mut minX: f32 = 1e9
+  let mut maxX: f32 = -1e9
+  let mut minY: f32 = 1e9
+  let mut maxY: f32 = -1e9
+  let mut minZ: f32 = 1e9
+  let mut maxZ: f32 = -1e9
+  ci = 0
+  while ci < 8 {
+    let lc = mat4MulVec4(lightView, Vec4.new(corners[ci].x, corners[ci].y, corners[ci].z, 1.0))
+    if lc.x < minX { minX = lc.x }
+    if lc.x > maxX { maxX = lc.x }
+    if lc.y < minY { minY = lc.y }
+    if lc.y > maxY { maxY = lc.y }
+    if lc.z < minZ { minZ = lc.z }
+    if lc.z > maxZ { maxZ = lc.z }
+    ci = ci + 1
+  }
+
+  let pad: f32 = 1.0
+  minX = minX - pad
+  maxX = maxX + pad
+  minY = minY - pad
+  maxY = maxY + pad
+  // Texel snap to eliminate sub-texel shadow swimming.
+  let resF = u32.toF32(if shadowRes > 0 { shadowRes } else { 512 })
+  let texelX = (maxX - minX) / resF
+  let texelY = (maxY - minY) / resF
+  minX = f32.floor(minX / texelX) * texelX
+  maxX = f32.floor(maxX / texelX) * texelX
+  minY = f32.floor(minY / texelY) * texelY
+  maxY = f32.floor(maxY / texelY) * texelY
+
+  // Note lookAtRh looks toward -Z: distance from eye to points is -lc.z.
+  let nearDist = f32.max(0.1, -maxZ - 12.0)
+  let farDist = f32.max(nearDist + 1.0, -minZ + 8.0)
+  let lightProj = orthographicRhZo(minX, maxX, minY, maxY, nearDist, farDist)
+  return mat4Mul(lightProj, lightView)
+}
+
+fn bufEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUBufferBindingType, minBytes: u64) -> BindGroupLayoutEntry<'static> {
+  let mut bl = BufferBindingLayout.default()
+  bl.setType(ty)
+  bl.setMinBindingSize(minBytes)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setBuffer(bl)
+  return e
+}
+
+fn tex2dEntry(binding: u32, vis: sys.WGPUShaderStage, sampleTy: sys.WGPUTextureSampleType, dim: sys.WGPUTextureViewDimension) -> BindGroupLayoutEntry<'static> {
+  let mut tl = TextureBindingLayout.default()
+  tl.setSampleType(sampleTy)
+  tl.setViewDimension(dim)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setTexture(tl)
+  return e
+}
+
+fn sampEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUSamplerBindingType) -> BindGroupLayoutEntry<'static> {
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(ty)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setSampler(sl)
+  return e
+}
+
+struct UniformPool {
+  buffers: List<Buffer>,
+  cursor: usize,
+}
+
+impl UniformPool {
+  fn make() -> UniformPool {
+    return UniformPool { buffers: List<Buffer>.make(), cursor: 0 }
+  }
+
+  fn reset(self: &mut Self) -> () {
+    self.cursor = 0
+  }
+
+  effect fn nextIndex(self: &mut Self, gfx: &GfxDevice, label: &[u8], bytes: usize) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let idx = self.cursor
+    self.cursor = self.cursor + 1
+    while self.buffers.length() <= idx {
+      let mut zeros = List<u8>.make()
+      run zeros.appendRepeated(0, bytes)
+      let b = run createBufferWithBytes(gfx, label, sys.WGPUBufferUsage_Uniform, zeros.asSlice())
+      run self.buffers.append(move b)
+    }
+    return idx
+  }
+}
+
+/// Forward+ clustered physical-material renderer with 3-cascade CSM + PCSS shadows and sampleable `Depth32Float`.
+pub struct PhysicalRenderer {
+  pub shadowRes: u32,
+  clusterLayout: BindGroupLayout,
+  clusterPipeline: ComputePipeline,
+  clusterParamsBuf: Buffer,
+  lightsBuf: Buffer,
+  clusterGridBuf: Buffer,
+  clusterIndicesBuf: Buffer,
+  csmLayout: BindGroupLayout,
+  csmPipeline: RenderPipeline,
+  csmTex: Texture,
+  csmArrayView: TextureView,
+  csmSliceViews: List<TextureView>,
+  csmUniformPool: UniformPool,
+  frameLayout: BindGroupLayout,
+  matLayout: BindGroupLayout,
+  drawLayout: BindGroupLayout,
+  physPipeline: RenderPipeline,
+  frameUniformBuf: Buffer,
+  matUniformPool: UniformPool,
+  drawUniformPool: UniformPool,
+  linearSampler: Sampler,
+  envSampler: Sampler,
+  cmpSampler: Sampler,
+  whiteTex: Texture,
+  whiteView: TextureView,
+  flatNormalTex: Texture,
+  flatNormalView: TextureView,
+  fallbackEnvTex: Texture,
+  fallbackEnvView: TextureView,
+}
+
+effect fn createFallbackTex(gfx: &GfxDevice, label: &[u8], pixels: &[u8; 4]) -> Texture ! GfxError {
+  let mut ext = Extent3D.default()
+  ext.setWidth(1)
+  ext.setHeight(1)
+  ext.setDepthOrArrayLayers(1)
+  let mut desc = TextureDescriptor.default().withLabel(label)
+  desc.setSize(ext)
+  desc.setFormat(sys.WGPUTextureFormat_RGBA8Unorm)
+  desc.setDimension(sys.WGPUTextureDimension_2D)
+  desc.setMipLevelCount(1)
+  desc.setSampleCount(1)
+  desc.setUsage(sys.WGPUTextureUsage_TextureBinding | sys.WGPUTextureUsage_CopyDst)
+  let tex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &desc)))
+  writeTexture2d(gfx, &tex, 1, 1, 4, pixels)
+  return move tex
+}
+
+effect fn resolveTexView<'a>(
+  resources: &'a ResourceStore,
+  gfx: &GfxDevice,
+  handle: TextureHandle,
+  fallback: &'a TextureView,
+) -> &'a TextureView ! GfxError {
+  if handle.isValid() {
+    let t = run resources.getTexture(gfx, handle)
+    return &t.view
+  }
+  return fallback
+}
+
+impl PhysicalRenderer {
+  /// Compiles cluster-culling compute, CSM shadow, and Physical PBR render pipelines.
+  pub effect fn create(gfx: &GfxDevice, shadowRes: u32) -> PhysicalRenderer ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let shRes = if shadowRes >= 64 { shadowRes } else { 256 }
+
+    // 1. Cluster cull compute layout & pipeline.
+    let c0 = bufEntry(0, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Uniform, 144)
+    let c1 = bufEntry(1, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_ReadOnlyStorage, 64)
+    let c2 = bufEntry(2, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 16)
+    let c3 = bufEntry(3, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 4)
+    let clusterEntries = [c0, c1, c2, c3]
+    let clusterLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"phys-cluster-bgl").withEntries(&clusterEntries)),
+      ),
+    )
+    let clusterPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[clusterLayout.reference()])),
+      ),
+    )
+    let clusterMod = run compileShaderModule(gfx, b"cluster_cull", advShaders.clusterCull())
+    let clusterCs = ComputeState.default().withModule(&clusterMod).withEntryPoint(b"cs_main")
+    let clusterDesc = ComputePipelineDescriptor.default().withLabel(b"phys-cluster-pipe").withLayout(&clusterPipeLayout).withCompute(clusterCs)
+    let clusterPipeline = run createComputePipeline(gfx, &clusterDesc)
+
+    let mut z144: [u8; 144] = [0; 144]
+    let clusterParamsBuf = run createBufferWithBytes(gfx, b"phys-cluster-params", sys.WGPUBufferUsage_Uniform, &z144)
+    let mut zLights = List<u8>.make()
+    run zLights.appendRepeated(0, MAX_CLUSTER_LIGHTS * 64)
+    let lightsBuf = run createBufferWithBytes(gfx, b"phys-lights", sys.WGPUBufferUsage_Storage, zLights.asSlice())
+    let mut zGrid = List<u8>.make()
+    run zGrid.appendRepeated(0, CLUSTER_TOTAL * 16)
+    let clusterGridBuf = run createBufferWithBytes(gfx, b"phys-cluster-grid", sys.WGPUBufferUsage_Storage, zGrid.asSlice())
+    let mut zIndices = List<u8>.make()
+    run zIndices.appendRepeated(0, CLUSTER_TOTAL * CLUSTER_MAX_PER_FROXEL * 4)
+    let clusterIndicesBuf = run createBufferWithBytes(gfx, b"phys-cluster-idx", sys.WGPUBufferUsage_Storage, zIndices.asSlice())
+
+    // 2. CSM 3-layer Depth32Float shadow array & pipeline.
+    let s0 = bufEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 128)
+    let csmEntries = [s0]
+    let csmLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"phys-csm-bgl").withEntries(&csmEntries)),
+      ),
+    )
+    let csmPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[csmLayout.reference()])),
+      ),
+    )
+    let csmMod = run compileShaderModule(gfx, b"csm_shadow", advShaders.csmShadow())
+    let mut shAttr = VertexAttribute.default()
+    shAttr.setFormat(sys.WGPUVertexFormat_Float32x3)
+    shAttr.setOffset(0)
+    shAttr.setShaderLocation(0)
+    let shAttrs = [shAttr]
+    let mut shVbl = VertexBufferLayout.default().withAttributes(&shAttrs)
+    shVbl.setArrayStride(48)
+    let shVbls = [shVbl]
+    let shVs = VertexState.default().withModule(&csmMod).withEntryPoint(b"vs").withBuffers(&shVbls)
+    let mut shDepth = DepthStencilState.default()
+    shDepth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+    shDepth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+    shDepth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+    shDepth.setDepthBias(2)
+    shDepth.setDepthBiasSlopeScale(1.5)
+    let mut shPrim = PrimitiveState.default()
+    shPrim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+    shPrim.setFrontFace(sys.WGPUFrontFace_CCW)
+    shPrim.setCullMode(sys.WGPUCullMode_None)
+    let mut shMs = MultisampleState.default()
+    shMs.setCount(1)
+    shMs.setMask(0xFFFFFFFF)
+    let mut csmPipeDesc = RenderPipelineDescriptor.default()
+      .withLabel(b"phys-csm-pipe")
+      .withLayout(&csmPipeLayout)
+      .withVertex(shVs)
+      .withDepthStencil(&shDepth)
+    csmPipeDesc.setPrimitive(shPrim)
+    csmPipeDesc.setMultisample(shMs)
+    let csmPipeline = run createRenderPipeline(gfx, &csmPipeDesc)
+
+    let mut csmExt = Extent3D.default()
+    csmExt.setWidth(shRes)
+    csmExt.setHeight(shRes)
+    csmExt.setDepthOrArrayLayers(3)
+    let mut csmTexDesc = TextureDescriptor.default().withLabel(b"phys-csm-tex")
+    csmTexDesc.setSize(csmExt)
+    csmTexDesc.setFormat(sys.WGPUTextureFormat_Depth32Float)
+    csmTexDesc.setDimension(sys.WGPUTextureDimension_2D)
+    csmTexDesc.setMipLevelCount(1)
+    csmTexDesc.setSampleCount(1)
+    csmTexDesc.setUsage(sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_TextureBinding)
+    let csmTex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &csmTexDesc)))
+
+    let mut arrViewDesc = TextureViewDescriptor.default()
+    arrViewDesc.setFormat(sys.WGPUTextureFormat_Depth32Float)
+    arrViewDesc.setDimension(sys.WGPUTextureViewDimension_2DArray)
+    arrViewDesc.setBaseArrayLayer(0)
+    arrViewDesc.setArrayLayerCount(3)
+    arrViewDesc.setBaseMipLevel(0)
+    arrViewDesc.setMipLevelCount(1)
+    let csmArrayView = run unwrapGpu<TextureView>(move run Effect.result(csmTex.createView(&arrViewDesc)))
+
+    let mut csmSliceViews = List<TextureView>.make()
+    let mut ci: u32 = 0
+    while ci < 3 {
+      let mut sliceViewDesc = TextureViewDescriptor.default()
+      sliceViewDesc.setFormat(sys.WGPUTextureFormat_Depth32Float)
+      sliceViewDesc.setDimension(sys.WGPUTextureViewDimension_2D)
+      sliceViewDesc.setBaseArrayLayer(ci)
+      sliceViewDesc.setArrayLayerCount(1)
+      sliceViewDesc.setBaseMipLevel(0)
+      sliceViewDesc.setMipLevelCount(1)
+      let sv = run unwrapGpu<TextureView>(move run Effect.result(csmTex.createView(&sliceViewDesc)))
+      run csmSliceViews.append(move sv)
+      ci = ci + 1
+    }
+
+    // 3. Physical PBR Frame/Mat/Draw layouts + pipeline.
+    let vfStage = sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment
+    let f0 = bufEntry(0, vfStage, sys.WGPUBufferBindingType_Uniform, 416)
+    let f1 = bufEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 64)
+    let f2 = bufEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 16)
+    let f3 = bufEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 4)
+    let f4 = tex2dEntry(4, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Depth, sys.WGPUTextureViewDimension_2DArray)
+    let f5 = sampEntry(5, sys.WGPUShaderStage_Fragment, sys.WGPUSamplerBindingType_Comparison)
+    let f6 = tex2dEntry(6, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float, sys.WGPUTextureViewDimension_2D)
+    let f7 = sampEntry(7, sys.WGPUShaderStage_Fragment, sys.WGPUSamplerBindingType_Filtering)
+    let frameEntries = [f0, f1, f2, f3, f4, f5, f6, f7]
+    let frameLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"phys-frame-bgl").withEntries(&frameEntries)),
+      ),
+    )
+
+    let m0 = bufEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_Uniform, 96)
+    let m1 = tex2dEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float, sys.WGPUTextureViewDimension_2D)
+    let m2 = tex2dEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float, sys.WGPUTextureViewDimension_2D)
+    let m3 = sampEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUSamplerBindingType_Filtering)
+    let matEntries = [m0, m1, m2, m3]
+    let matLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"phys-mat-bgl").withEntries(&matEntries)),
+      ),
+    )
+
+    let d0 = bufEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 128)
+    let drawEntries = [d0]
+    let drawLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"phys-draw-bgl").withEntries(&drawEntries)),
+      ),
+    )
+
+    let physPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(
+          &gfx.device,
+          &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[
+            frameLayout.reference(),
+            matLayout.reference(),
+            drawLayout.reference(),
+          ]),
+        ),
+      ),
+    )
+
+    let physMod = run compileShaderModule(gfx, b"pbr_physical", advShaders.pbrPhysical())
+    let mut aPos = VertexAttribute.default()
+    aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+    aPos.setOffset(0)
+    aPos.setShaderLocation(0)
+    let mut aNorm = VertexAttribute.default()
+    aNorm.setFormat(sys.WGPUVertexFormat_Float32x3)
+    aNorm.setOffset(12)
+    aNorm.setShaderLocation(1)
+    let mut aUv = VertexAttribute.default()
+    aUv.setFormat(sys.WGPUVertexFormat_Float32x2)
+    aUv.setOffset(24)
+    aUv.setShaderLocation(2)
+    let mut aTan = VertexAttribute.default()
+    aTan.setFormat(sys.WGPUVertexFormat_Float32x4)
+    aTan.setOffset(32)
+    aTan.setShaderLocation(3)
+    let attrs = [aPos, aNorm, aUv, aTan]
+    let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+    vbl.setArrayStride(48)
+    let vbls = [vbl]
+    let physVs = VertexState.default().withModule(&physMod).withEntryPoint(b"vs").withBuffers(&vbls)
+
+    let mut hdrCt = ColorTargetState.default()
+    hdrCt.setFormat(sys.WGPUTextureFormat_RGBA16Float)
+    hdrCt.setWriteMask(sys.WGPUColorWriteMask_All)
+    let physTargets = [hdrCt]
+    let physFs = FragmentState.default().withModule(&physMod).withEntryPoint(b"fs").withTargets(&physTargets)
+    let mut physDepth = DepthStencilState.default()
+    physDepth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+    physDepth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+    physDepth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+    let mut physDesc = RenderPipelineDescriptor.default()
+      .withLabel(b"phys-pbr-pipe")
+      .withLayout(&physPipeLayout)
+      .withVertex(physVs)
+      .withFragment(&physFs)
+      .withDepthStencil(&physDepth)
+    physDesc.setPrimitive(shPrim)
+    physDesc.setMultisample(shMs)
+    let physPipeline = run createRenderPipeline(gfx, &physDesc)
+
+    let mut z416 = List<u8>.make()
+    run z416.appendRepeated(0, 416)
+    let frameUniformBuf = run createBufferWithBytes(gfx, b"phys-frame-u", sys.WGPUBufferUsage_Uniform, z416.asSlice())
+
+    let mut linDesc = SamplerDescriptor.default().withLabel(b"phys-lin-samp")
+    linDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    linDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    linDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    linDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    let linearSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &linDesc)))
+
+    let mut envDesc = SamplerDescriptor.default().withLabel(b"phys-env-samp")
+    envDesc.setAddressModeU(sys.WGPUAddressMode_Repeat)
+    envDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    envDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    envDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    let envSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &envDesc)))
+
+    let mut cmpDesc = SamplerDescriptor.default().withLabel(b"phys-cmp-samp")
+    cmpDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    cmpDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    cmpDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    cmpDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    cmpDesc.setCompare(sys.WGPUCompareFunction_LessEqual)
+    let cmpSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &cmpDesc)))
+
+    let whitePx: [u8; 4] = [255, 255, 255, 255]
+    let whiteTex = run createFallbackTex(gfx, b"phys-white", &whitePx)
+    let whiteView = run unwrapGpu<TextureView>(move run Effect.result(whiteTex.createView(&TextureViewDescriptor.default())))
+    let normPx: [u8; 4] = [128, 128, 255, 255]
+    let flatNormalTex = run createFallbackTex(gfx, b"phys-flat-n", &normPx)
+    let flatNormalView = run unwrapGpu<TextureView>(move run Effect.result(flatNormalTex.createView(&TextureViewDescriptor.default())))
+    let envPx: [u8; 4] = [140, 175, 225, 255]
+    let fallbackEnvTex = run createFallbackTex(gfx, b"phys-env", &envPx)
+    let fallbackEnvView = run unwrapGpu<TextureView>(move run Effect.result(fallbackEnvTex.createView(&TextureViewDescriptor.default())))
+
+    return PhysicalRenderer {
+      shadowRes: shRes,
+      clusterLayout: move clusterLayout,
+      clusterPipeline: move clusterPipeline,
+      clusterParamsBuf: move clusterParamsBuf,
+      lightsBuf: move lightsBuf,
+      clusterGridBuf: move clusterGridBuf,
+      clusterIndicesBuf: move clusterIndicesBuf,
+      csmLayout: move csmLayout,
+      csmPipeline: move csmPipeline,
+      csmTex: move csmTex,
+      csmArrayView: move csmArrayView,
+      csmSliceViews: move csmSliceViews,
+      csmUniformPool: UniformPool.make(),
+      frameLayout: move frameLayout,
+      matLayout: move matLayout,
+      drawLayout: move drawLayout,
+      physPipeline: move physPipeline,
+      frameUniformBuf: move frameUniformBuf,
+      matUniformPool: UniformPool.make(),
+      drawUniformPool: UniformPool.make(),
+      linearSampler: move linearSampler,
+      envSampler: move envSampler,
+      cmpSampler: move cmpSampler,
+      whiteTex: move whiteTex,
+      whiteView: move whiteView,
+      flatNormalTex: move flatNormalTex,
+      flatNormalView: move flatNormalView,
+      fallbackEnvTex: move fallbackEnvTex,
+      fallbackEnvView: move fallbackEnvView,
+    }
+  }
+
+  /// Renders `draws` and `lights` with 3-cascade CSM/PCSS + Forward+ cluster culling into `hdrOut` (`RGBA16Float`)
+  /// and `depthOut` (`Depth32Float`, `TextureBinding`-enabled for downstream GTAO/DoF).
+  pub effect fn render(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    params: PhysicalSceneParams,
+    csm: CsmConfig,
+    draws: &[PhysicalDraw],
+    lights: &[ClusterLight],
+    hdrOut: TextureHandle,
+    depthOut: TextureHandle,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.renderConfigured(gfx, resources, params, csm, draws, lights, hdrOut, depthOut, true)
+  }
+
+  /// Renders `draws` and `lights`, clearing CSM slices when `shadowsEnabled == false`.
+  pub effect fn renderConfigured(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    params: PhysicalSceneParams,
+    csm: CsmConfig,
+    draws: &[PhysicalDraw],
+    lights: &[ClusterLight],
+    hdrOut: TextureHandle,
+    depthOut: TextureHandle,
+    shadowsEnabled: bool,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    self.csmUniformPool.reset()
+    self.matUniformPool.reset()
+    self.drawUniformPool.reset()
+
+    let hdrTexRec = run resources.getTexture(gfx, hdrOut)
+    let depthTexRec = run resources.getTexture(gfx, depthOut)
+    let viewMat = lookAtRh(params.camera.eye, params.camera.target, params.camera.up)
+    let aspect = f32.max(0.001, params.camera.aspect)
+    let projMat = if params.camera.ortho {
+      let hh = params.camera.orthoHalfH
+      let hw = hh * aspect
+      orthographicRhZo(-hw, hw, -hh, hh, params.camera.near, params.camera.far)
+    } else {
+      perspectiveRhZo(params.camera.fovYRad, aspect, params.camera.near, params.camera.far)
+    }
+    let vpMat = mat4Mul(projMat, viewMat)
+    let invProj = match mat4Inverse(projMat) {
+      Option<[f32; 16]>.Some { value } => value
+      Option<[f32; 16]>.None => mat4Identity()
+    }
+
+    // 1. Upload clustered light list (clamped to MAX_CLUSTER_LIGHTS) & ClusterParamsUniforms.
+    let activeLights = if lights.length > MAX_CLUSTER_LIGHTS { MAX_CLUSTER_LIGHTS } else { lights.length }
+    if activeLights > 0 {
+      let mut lightFloats = List<f32>.make()
+      run lightFloats.reserve(activeLights * 16)
+      let mut li: usize = 0
+      while li < activeLights {
+        let l = lights[li]
+        run lightFloats.appendSlice(&l.posRadius)
+        run lightFloats.appendSlice(&l.colorIntensity)
+        run lightFloats.appendSlice(&l.dirInner)
+        run lightFloats.appendSlice(&l.spotKind)
+        li = li + 1
+      }
+      run writeF32s(gfx, &self.lightsBuf, lightFloats.asSlice())
+    }
+    let mut cpFloats = List<f32>.make()
+    run cpFloats.reserve(36)
+    run cpFloats.appendSlice(&invProj)
+    run cpFloats.appendSlice(&viewMat)
+    run cpFloats.append(params.camera.near)
+    run cpFloats.append(params.camera.far)
+    run cpFloats.append(usize.toU32(activeLights) |> u32.toF32)
+    run cpFloats.append(u32.toF32(usize.toU32(CLUSTER_TOTAL)))
+    run writeF32s(gfx, &self.clusterParamsBuf, cpFloats.asSlice())
+
+    // 2. Compute 3 cascade orthographic matrices.
+    let s0 = f32.max(params.camera.near + 0.1, csm.splits[0])
+    let s1 = f32.max(s0 + 0.5, csm.splits[1])
+    let s2 = f32.max(s1 + 1.0, csm.splits[2])
+    let cVp0 = computeCascadeViewProj(params.camera, params.sunDirToLight, params.camera.near, s0, self.shadowRes)
+    let cVp1 = computeCascadeViewProj(params.camera, params.sunDirToLight, s0 * 0.9, s1, self.shadowRes)
+    let cVp2 = computeCascadeViewProj(params.camera, params.sunDirToLight, s1 * 0.9, s2, self.shadowRes)
+    let cascadeVps: [[f32; 16]; 3] = [cVp0, cVp1, cVp2]
+
+    // 3. Upload PhysicalFrameUniforms (416 bytes = 104 floats).
+    let mut ff = List<f32>.make()
+    run ff.reserve(104)
+    run ff.appendSlice(&vpMat)
+    run ff.appendSlice(&viewMat)
+    run ff.appendSlice(&cVp0)
+    run ff.appendSlice(&cVp1)
+    run ff.appendSlice(&cVp2)
+    run ff.append(s0)
+    run ff.append(s1)
+    run ff.append(s2)
+    run ff.append(csm.lightWorldSize)
+    run ff.append(params.camera.eye.x)
+    run ff.append(params.camera.eye.y)
+    run ff.append(params.camera.eye.z)
+    run ff.append(params.timeSec)
+    run ff.append(params.sunDirToLight.x)
+    run ff.append(params.sunDirToLight.y)
+    run ff.append(params.sunDirToLight.z)
+    run ff.append(params.sunIntensity)
+    run ff.append(params.sunColor[0])
+    run ff.append(params.sunColor[1])
+    run ff.append(params.sunColor[2])
+    run ff.append(params.ambientStrength)
+    run ff.append(8.0)
+    run ff.append(4.0)
+    run ff.append(8.0)
+    run ff.append(params.camera.near)
+    run ff.append(u32.toF32(params.width))
+    run ff.append(u32.toF32(params.height))
+    run ff.append(params.camera.far)
+    run ff.append(params.envStrength)
+    run writeF32s(gfx, &self.frameUniformBuf, ff.asSlice())
+
+    let mut encoder = run unwrapGpu<gpu.CommandEncoder>(
+      move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"phys-frame-cmd")),
+    )
+
+    // Pass A: Cluster cull compute.
+    let mut cl0 = BindGroupEntry.default().withBuffer(&self.clusterParamsBuf)
+    cl0.setBinding(0)
+    cl0.setSize(144)
+    let mut cl1 = BindGroupEntry.default().withBuffer(&self.lightsBuf)
+    cl1.setBinding(1)
+    cl1.setSize(self.lightsBuf.getSize())
+    let mut cl2 = BindGroupEntry.default().withBuffer(&self.clusterGridBuf)
+    cl2.setBinding(2)
+    cl2.setSize(self.clusterGridBuf.getSize())
+    let mut cl3 = BindGroupEntry.default().withBuffer(&self.clusterIndicesBuf)
+    cl3.setBinding(3)
+    cl3.setSize(self.clusterIndicesBuf.getSize())
+    let clEntries = [cl0, cl1, cl2, cl3]
+    let clusterBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.clusterLayout).withEntries(&clEntries)),
+      ),
+    )
+    let mut cPass = run unwrapGpu<gpu.ComputePassEncoder>(
+      move run Effect.result(encoder.beginComputePass(&ComputePassDescriptor.default())),
+    )
+    cPass.setPipeline(&self.clusterPipeline)
+    cPass.setBindGroup(0, &clusterBg, &[])
+    cPass.dispatchWorkgroups(4, 1, 1) // 256 clusters / 64 threads = 4
+    cPass.end()
+
+    // Pass B: 3 CSM depth passes.
+    let sliceViews = self.csmSliceViews.asSlice()
+    let mut ci: usize = 0
+    while ci < 3 {
+      let mut shDa = RenderPassDepthStencilAttachment.default().withView(&sliceViews[ci])
+      shDa.setDepthLoadOp(sys.WGPULoadOp_Clear)
+      shDa.setDepthStoreOp(sys.WGPUStoreOp_Store)
+      shDa.setDepthClearValue(1.0)
+      let emptyColors: [RenderPassColorAttachment<'static>; 0] = []
+      let shRpDesc = RenderPassDescriptor.default().withColorAttachments(&emptyColors).withDepthStencilAttachment(&shDa)
+      let mut shPass = run unwrapGpu<gpu.RenderPassEncoder>(move run Effect.result(encoder.beginRenderPass(&shRpDesc)))
+      if shadowsEnabled {
+        shPass.setPipeline(&self.csmPipeline)
+        let mut di: usize = 0
+        while di < draws.length {
+        let d = draws[di]
+        let mesh = run resources.getMesh(gfx, d.mesh)
+        let uIdx = run self.csmUniformPool.nextIndex(gfx, b"csm-u", 128)
+        let uBuf = &self.csmUniformPool.buffers.asSlice()[uIdx]
+        let mut shFloats = List<f32>.make()
+        run shFloats.reserve(32)
+        run shFloats.appendSlice(&cascadeVps[ci])
+        run shFloats.appendSlice(&d.model)
+        run writeF32s(gfx, uBuf, shFloats.asSlice())
+
+        let mut se0 = BindGroupEntry.default().withBuffer(uBuf)
+        se0.setBinding(0)
+        se0.setSize(128)
+        let seArr = [se0]
+        let shBg = run unwrapGpu<BindGroup>(
+          move run Effect.result(
+            gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.csmLayout).withEntries(&seArr)),
+          ),
+        )
+        shPass.setBindGroup(0, &shBg, &[])
+        shPass.setVertexBuffer(0, &mesh.vertexBuffer, 0, mesh.vertexBuffer.getSize())
+        shPass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, mesh.indexBuffer.getSize())
+        shPass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+        di = di + 1
+        }
+      }
+      shPass.end()
+      ci = ci + 1
+    }
+
+    // Pass C: Physical PBR forward pass outputting HDR color + Depth32Float.
+    let envView = run resolveTexView(resources, gfx, params.envMap, &self.fallbackEnvView)
+    let mut fe0 = BindGroupEntry.default().withBuffer(&self.frameUniformBuf)
+    fe0.setBinding(0)
+    fe0.setSize(416)
+    let mut fe1 = BindGroupEntry.default().withBuffer(&self.lightsBuf)
+    fe1.setBinding(1)
+    fe1.setSize(self.lightsBuf.getSize())
+    let mut fe2 = BindGroupEntry.default().withBuffer(&self.clusterGridBuf)
+    fe2.setBinding(2)
+    fe2.setSize(self.clusterGridBuf.getSize())
+    let mut fe3 = BindGroupEntry.default().withBuffer(&self.clusterIndicesBuf)
+    fe3.setBinding(3)
+    fe3.setSize(self.clusterIndicesBuf.getSize())
+    let mut fe4 = BindGroupEntry.default().withTextureView(&self.csmArrayView)
+    fe4.setBinding(4)
+    let mut fe5 = BindGroupEntry.default().withSampler(&self.cmpSampler)
+    fe5.setBinding(5)
+    let mut fe6 = BindGroupEntry.default().withTextureView(envView)
+    fe6.setBinding(6)
+    let mut fe7 = BindGroupEntry.default().withSampler(&self.envSampler)
+    fe7.setBinding(7)
+    let feArr = [fe0, fe1, fe2, fe3, fe4, fe5, fe6, fe7]
+    let frameBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.frameLayout).withEntries(&feArr)),
+      ),
+    )
+
+    let mut clearC = Color.default()
+    clearC.setR(f32.toF64(params.clearColor[0]))
+    clearC.setG(f32.toF64(params.clearColor[1]))
+    clearC.setB(f32.toF64(params.clearColor[2]))
+    clearC.setA(f32.toF64(params.clearColor[3]))
+    let mut ca = RenderPassColorAttachment.default().withView(&hdrTexRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(clearC)
+    let colors = [ca]
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&depthTexRec.view)
+    da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    da.setDepthClearValue(1.0)
+    let mut pPass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da))),
+    )
+    pPass.setPipeline(&self.physPipeline)
+    pPass.setBindGroup(0, &frameBg, &[])
+
+    let mut di: usize = 0
+    while di < draws.length {
+      let d = draws[di]
+      let mesh = run resources.getMesh(gfx, d.mesh)
+      let matIdx = run self.matUniformPool.nextIndex(gfx, b"phys-mat-u", 96)
+      let drawIdx = run self.drawUniformPool.nextIndex(gfx, b"phys-draw-u", 128)
+      let matBuf = &self.matUniformPool.buffers.asSlice()[matIdx]
+      let drawBuf = &self.drawUniformPool.buffers.asSlice()[drawIdx]
+
+      let m = d.material
+      let unlitF: f32 = if m.unlit { 1.0 } else { 0.0 }
+      let matFloats: [f32; 24] = [
+        m.baseColorFactor[0], m.baseColorFactor[1], m.baseColorFactor[2], m.baseColorFactor[3],
+        m.emissiveFactor[0], m.emissiveFactor[1], m.emissiveFactor[2], m.alphaCutoff,
+        m.metallicFactor, m.roughnessFactor, m.clearcoatFactor, m.clearcoatRoughness,
+        m.sheenColor[0], m.sheenColor[1], m.sheenColor[2], m.sheenRoughness,
+        m.transmissionFactor, m.ior, m.thickness, m.attenuationDistance,
+        m.attenuationColor[0], m.attenuationColor[1], m.attenuationColor[2], unlitF,
+      ]
+      run writeF32s(gfx, matBuf, &matFloats)
+
+      let mut drawFloats = List<f32>.make()
+      run drawFloats.reserve(32)
+      run drawFloats.appendSlice(&d.model)
+      run drawFloats.appendSlice(&d.normalMatrix)
+      run writeF32s(gfx, drawBuf, drawFloats.asSlice())
+
+      let baseView = run resolveTexView(resources, gfx, m.baseColorTex, &self.whiteView)
+      let normView = run resolveTexView(resources, gfx, m.normalTex, &self.flatNormalView)
+
+      let mut me0 = BindGroupEntry.default().withBuffer(matBuf)
+      me0.setBinding(0)
+      me0.setSize(96)
+      let mut me1 = BindGroupEntry.default().withTextureView(baseView)
+      me1.setBinding(1)
+      let mut me2 = BindGroupEntry.default().withTextureView(normView)
+      me2.setBinding(2)
+      let mut me3 = BindGroupEntry.default().withSampler(&self.linearSampler)
+      me3.setBinding(3)
+      let meArr = [me0, me1, me2, me3]
+      let matBg = run unwrapGpu<BindGroup>(
+        move run Effect.result(
+          gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.matLayout).withEntries(&meArr)),
+        ),
+      )
+
+      let mut de0 = BindGroupEntry.default().withBuffer(drawBuf)
+      de0.setBinding(0)
+      de0.setSize(128)
+      let deArr = [de0]
+      let drawBg = run unwrapGpu<BindGroup>(
+        move run Effect.result(
+          gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.drawLayout).withEntries(&deArr)),
+        ),
+      )
+
+      pPass.setBindGroup(1, &matBg, &[])
+      pPass.setBindGroup(2, &drawBg, &[])
+      pPass.setVertexBuffer(0, &mesh.vertexBuffer, 0, mesh.vertexBuffer.getSize())
+      pPass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, mesh.indexBuffer.getSize())
+      pPass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+      di = di + 1
+    }
+    pPass.end()
+
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(encoder.finish(b"phys-frame-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run gfx.checkErrors()
+  }
+}

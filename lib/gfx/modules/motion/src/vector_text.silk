@@ -1,0 +1,240 @@
+//! Variable-font glyph outline extraction via `font-outline` + `font-parse`, rasterized into `gpu_scene`.
+import font_outline.outline { Outlines }
+import font_outline.vector_path { PathRecorder }
+import font_types.lib { F2Dot14, Fixed, GlyphId, Tag }
+import gpu_scene.scene { Scene as GpuScene }
+import read_fonts.lib { Avar, FontRef, Head, ReadError }
+import read_fonts.model.charmap { Charmap }
+import read_fonts.model.metrics.glyph { GlyphMetrics }
+import read_fonts.tables.fvar { Fvar, UserCoordinate }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+import silk.text.string { String }
+import vector.geometry { Affine }
+import vector.geometry_error { GeometryError }
+import vector.path { Path }
+import vector.pixmap { Rgba8 }
+import vector.strips { Coverage, NONZERO, Rasterizer }
+import vector.stroke { Stroke, Stroker }
+
+pub const TAG_WGHT: u32 = 0x77676874
+pub const TAG_WDTH: u32 = 0x77647468
+pub const TAG_OPSZ: u32 = 0x6F70737A
+pub const TAG_SLNT: u32 = 0x736C6E74
+
+/// Errors raised while parsing variable fonts, extracting glyph outlines, or rasterizing strokes.
+pub union VectorTextError {
+  InvalidFont,
+  MissingTable,
+  OutlineFailed,
+  GeometryFailed,
+  OutOfMemory,
+}
+
+/// User-space variation coordinate (`tag` + value, e.g. `TAG_WGHT` at `700.0`).
+pub struct AxisSetting {
+  pub tag: u32,
+  pub value: f64,
+}
+
+impl Copy for AxisSetting {}
+
+/// Packs a 4-byte OpenType axis tag from ASCII characters (e.g. `axisTag(119, 103, 104, 116)` for `'wght'`).
+pub fn axisTag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+  return u32.shiftLeft(u8.toU32(a), 24)
+    | u32.shiftLeft(u8.toU32(b), 16)
+    | u32.shiftLeft(u8.toU32(c), 8)
+    | u8.toU32(d)
+}
+
+fn nextCodepoint(bytes: &[u8], cursor: &mut usize) -> u32 {
+  let i = cursor.*
+  if i >= bytes.length {
+    return 0
+  }
+  let b0 = bytes[i]
+  if b0 < 0x80 {
+    cursor.* = i + 1
+    return u8.toU32(b0)
+  }
+  if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.length {
+    cursor.* = i + 2
+    return u32.shiftLeft(u8.toU32(b0 & 0x1F), 6) | u8.toU32(bytes[i + 1] & 0x3F)
+  }
+  if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.length {
+    cursor.* = i + 3
+    return u32.shiftLeft(u8.toU32(b0 & 0x0F), 12)
+      | u32.shiftLeft(u8.toU32(bytes[i + 1] & 0x3F), 6)
+      | u8.toU32(bytes[i + 2] & 0x3F)
+  }
+  if (b0 & 0xF8) == 0xF0 && i + 3 < bytes.length {
+    cursor.* = i + 4
+    return u32.shiftLeft(u8.toU32(b0 & 0x07), 18)
+      | u32.shiftLeft(u8.toU32(bytes[i + 1] & 0x3F), 12)
+      | u32.shiftLeft(u8.toU32(bytes[i + 2] & 0x3F), 6)
+      | u8.toU32(bytes[i + 3] & 0x3F)
+  }
+  cursor.* = i + 1
+  return 0xFFFD
+}
+
+/// Maps user-space [`AxisSetting`] coordinates through `fvar`/`avar` into normalized `F2Dot14` coordinates.
+pub effect fn normalizeVariationCoords<'a>(
+  font: &FontRef<'a>,
+  axes: &[AxisSetting],
+) -> List<F2Dot14> ! OutOfMemoryError ? &mut Allocator {
+  let mut coords = List<F2Dot14>.make()
+  let fvar = match move FontRef.fvar(font) {
+    Result<Fvar<'a>, ReadError>.Success { value } => value
+    Result<Fvar<'a>, ReadError>.Failure { .. } => {
+      return move coords
+    }
+  }
+  let count = u16.toUsize(Fvar.axisCount(&fvar))
+  if count == 0 {
+    return move coords
+  }
+  run coords.appendRepeated(F2Dot14.zero(), count)
+  let mut userCoords = List<UserCoordinate>.make()
+  let mut i: usize = 0
+  while i < axes.length {
+    run userCoords.append(UserCoordinate {
+      tag: Tag.fromU32(axes[i].tag),
+      value: Fixed.fromF64(axes[i].value),
+    })
+    i = i + 1
+  }
+  let avar = match move FontRef.avar(font) {
+    Result<Avar<'a>, ReadError>.Success { value } => Option<Avar<'a>>.some(value)
+    Result<Avar<'a>, ReadError>.Failure { .. } => Option<Avar<'a>>.None
+  }
+  run Fvar.userToNormalized(&fvar, move avar, userCoords.asSlice(), coords.asMutSlice())
+  return move coords
+}
+
+/// Appends variable-font glyph outlines for UTF-8 `text` onto `outPath` starting at baseline
+/// `(originX, originY)` and returns total horizontal advance in pixels.
+pub effect fn buildTextOutlinePath(
+  fontBytes: &[u8],
+  text: string,
+  fontSizePx: f64,
+  originX: f64,
+  originY: f64,
+  axes: &[AxisSetting],
+  outPath: &mut Path,
+) -> f64 ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let font = match move FontRef.new(fontBytes) {
+    Result<FontRef<'_>, ReadError>.Success { value } => move value
+    Result<FontRef<'_>, ReadError>.Failure { .. } => {
+      fail VectorTextError.InvalidFont
+    }
+  }
+  match move FontRef.head(&font) {
+    Result<Head<'_>, ReadError>.Success { .. } => {}
+    Result<Head<'_>, ReadError>.Failure { .. } => {
+      fail VectorTextError.MissingTable
+    }
+  }
+  let coords = run normalizeVariationCoords(&font, axes)
+  let coordsSlice = coords.asSlice()
+  let metrics = GlyphMetrics.new(&font, coordsSlice)
+  let upem = GlyphMetrics.unitsPerEm(&metrics)
+  let numGlyphs = GlyphMetrics.numGlyphs(&metrics)
+  if upem == 0 || numGlyphs == 0 {
+    fail VectorTextError.MissingTable
+  }
+  let scale = fontSizePx / u16.toF64(upem)
+  let outlines = Outlines.new(&font, numGlyphs, upem)
+  let charmap = Charmap.new(&font)
+
+  let bytes = String.utf8Bytes(text)
+  let mut cursor: usize = 0
+  let mut penX = originX
+  while cursor < bytes.length {
+    let cp = nextCodepoint(bytes, &mut cursor)
+    if let Option<GlyphId>.Some { value: gid } = Charmap.mapUnicode(&charmap, cp) {
+      let mut rec = PathRecorder.new(&mut outPath, scale, penX, originY)
+      drop run Outlines.draw(&outlines, gid, coordsSlice, &mut rec)
+      if rec.failed {
+        fail VectorTextError.OutlineFailed
+      }
+      penX = penX + f32.toF64(GlyphMetrics.hAdvance(&metrics, gid)) * scale
+    }
+  }
+  return penX - originX
+}
+
+/// Rasterizes filled and optional stroked text `path` into `scene`.
+pub effect fn appendFilledAndStrokedText(
+  scene: &mut GpuScene,
+  path: &Path,
+  fillColor: Rgba8,
+  fillOpacity: u8,
+  strokeStyle: Option<&Stroke>,
+  strokeColor: Rgba8,
+  strokeOpacity: u8,
+) -> () ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let mut raster = Rasterizer.make()
+  let mut cov = Coverage.make(scene.width(), scene.height())
+  let id = Affine.identity()
+
+  if fillOpacity > 0 {
+    match move run Effect.result(raster.fill(path, &id, NONZERO, &mut cov)) {
+      Result<(), OutOfMemoryError | GeometryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError | GeometryError>.Failure { error } => {
+        match move error {
+          GeometryError _ => {
+            fail VectorTextError.GeometryFailed
+          }
+          OutOfMemoryError _ => {
+            fail VectorTextError.OutOfMemory
+          }
+        }
+      }
+    }
+    run scene.fill(&cov, fillColor, fillOpacity)
+  }
+
+  if let Option<&Stroke>.Some { value: st } = strokeStyle {
+    if strokeOpacity > 0 {
+      let mut stroker = Stroker.make()
+      let mut strokedPath = Path.make()
+      match move run Effect.result(stroker.stroke(path, st, &id, 0.25, &mut strokedPath)) {
+        Result<(), OutOfMemoryError | GeometryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError | GeometryError>.Failure { error } => {
+          match move error {
+            GeometryError _ => {
+              fail VectorTextError.GeometryFailed
+            }
+            OutOfMemoryError _ => {
+              fail VectorTextError.OutOfMemory
+            }
+          }
+        }
+      }
+      match move run Effect.result(raster.fill(&strokedPath, &id, NONZERO, &mut cov)) {
+        Result<(), OutOfMemoryError | GeometryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError | GeometryError>.Failure { error } => {
+          match move error {
+            GeometryError _ => {
+              fail VectorTextError.GeometryFailed
+            }
+            OutOfMemoryError _ => {
+              fail VectorTextError.OutOfMemory
+            }
+          }
+        }
+      }
+      run scene.fill(&cov, strokeColor, strokeOpacity)
+    }
+  }
+}

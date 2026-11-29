@@ -1,0 +1,397 @@
+//! GPU device lifecycle (sync native & non-blocking wasm32 polling), latched device-loss reporting,
+//! and generation invalidation.
+import webgpu_sys.generated_webgpu as sys
+import webgpu.runtime { Instance, Adapter, AdapterRequest, Device, DeviceRequest, GpuError, RequestAdapterOptions }
+import webgpu.resources as gpu
+import webgpu.resources { Queue }
+import webgpu.descriptors { DeviceDescriptor }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { OutOfMemoryError }
+import silk.num.usize
+
+/// Semantic errors returned by `gfx-gpu`, `gfx-render`, and `gfx-motion`.
+pub union GfxError {
+  DeviceLost { pub reason: u32 },
+  StaleDeviceResource { pub expectedGeneration: u64, pub actualGeneration: u64 },
+  ValidationFailed,
+  GraphCycle,
+  DuplicateUiEncode,
+  DuplicateGpuSceneEncode,
+  UnsupportedFormat { pub format: u32 },
+  UnsupportedOnBackend,
+  ReadbackFailed,
+  InvalidHandle,
+  OutOfMemory,
+  WebGpu { pub inner: GpuError },
+}
+
+/// Graphics backend target used for capability & render-graph compatibility validation.
+pub enum BackendKind {
+  WebGpu,
+  WebGl2Sdr,
+}
+
+/// Capabilities supported by a given [`BackendKind`].
+pub struct BackendCapabilities {
+  pub supportsCompute: bool,
+  pub supportsStorageBuffers: bool,
+  pub supportsHdrFloatTargets: bool,
+  pub supportsUiRenderer: bool,
+  pub supportsGpuScene: bool,
+  pub supportsMetalEscape: bool,
+}
+
+impl Copy for BackendCapabilities {}
+
+impl BackendCapabilities {
+  pub fn forBackend(kind: BackendKind) -> BackendCapabilities {
+    return match kind {
+      BackendKind.WebGpu => {
+        let mut hasMetal = false
+        static if Intrinsic.targetOperatingSystem() == "darwin" {
+          hasMetal = true
+        }
+        BackendCapabilities {
+          supportsCompute: true,
+          supportsStorageBuffers: true,
+          supportsHdrFloatTargets: true,
+          supportsUiRenderer: true,
+          supportsGpuScene: true,
+          supportsMetalEscape: hasMetal,
+        }
+      }
+      BackendKind.WebGl2Sdr => BackendCapabilities {
+        supportsCompute: false,
+        supportsStorageBuffers: false,
+        supportsHdrFloatTargets: false,
+        supportsUiRenderer: false,
+        supportsGpuScene: false,
+        supportsMetalEscape: false,
+      }
+    }
+  }
+}
+
+const NATIVE_FEATURES: [u32; 1] = [gpu.SHADER_MODULE_COMPILATION_OPTIONS]
+const WEB_FEATURES: [u32; 0] = []
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn unwrapGpuOom<T>(res: Result<T, GpuError | OutOfMemoryError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError e => {
+          fail GfxError.WebGpu { inner: move e }
+        }
+        OutOfMemoryError _ => {
+          fail GfxError.OutOfMemory
+        }
+      }
+    }
+  }
+}
+
+effect fn unwrapOom<T>(res: Result<T, OutOfMemoryError>) -> T ! GfxError {
+  return match move res {
+    Result<T, OutOfMemoryError>.Success { value } => move value
+    Result<T, OutOfMemoryError>.Failure { .. } => {
+      fail GfxError.OutOfMemory
+    }
+  }
+}
+
+effect fn startDeviceRequest(adapter: &Adapter) -> DeviceRequest ! GfxError {
+  let baseDesc = DeviceDescriptor.default().withLabel(b"silk-gfx")
+  let mut desc = baseDesc
+  static if Intrinsic.targetArchitecture() == "wasm32" {
+    desc = baseDesc.withRequiredFeatures(&WEB_FEATURES)
+  } else {
+    if adapter.hasFeature(gpu.SHADER_MODULE_COMPILATION_OPTIONS) {
+      desc = baseDesc.withRequiredFeatures(&NATIVE_FEATURES)
+    } else {
+      desc = baseDesc.withRequiredFeatures(&WEB_FEATURES)
+    }
+  }
+  return run unwrapOom<DeviceRequest>(move run Effect.result(adapter.requestDeviceStart(&desc)))
+}
+
+struct AcquiredDevice {
+  adapter: Adapter,
+  device: Device,
+}
+
+effect fn acquireDevice(instance: &Instance, extraFeatures: &[u32]) -> AcquiredDevice ! GfxError {
+  let adapter = run unwrapGpuOom<Adapter>(
+    move run Effect.result(instance.requestAdapter(&RequestAdapterOptions.default())),
+  )
+  let mut feats: [u32; 16] = [0; 16]
+  let mut featCount: usize = 0
+  static if Intrinsic.targetArchitecture() != "wasm32" {
+    if adapter.hasFeature(gpu.SHADER_MODULE_COMPILATION_OPTIONS) {
+      feats[0] = gpu.SHADER_MODULE_COMPILATION_OPTIONS
+      featCount = 1
+    }
+  }
+  let mut fi: usize = 0
+  while fi < extraFeatures.length && featCount < 16 {
+    let candidate = extraFeatures[fi]
+    if adapter.hasFeature(candidate) {
+      let mut seen = false
+      let mut sj: usize = 0
+      while sj < featCount {
+        if feats[sj] == candidate {
+          seen = true
+        }
+        sj = sj + 1
+      }
+      if !seen {
+        feats[featCount] = candidate
+        featCount = featCount + 1
+      }
+    }
+    fi = fi + 1
+  }
+  let featSlice: &[u32] = &feats
+  let reqFeats = Slice.view<u32>(featSlice, 0, featCount)
+  let desc = DeviceDescriptor.default().withLabel(b"silk-gfx").withRequiredFeatures(reqFeats)
+  let device = run unwrapGpuOom<Device>(
+    move run Effect.result(adapter.requestDevice(&desc)),
+  )
+  return AcquiredDevice { adapter: move adapter, device: move device }
+}
+
+/// Owned WebGPU instance/adapter/device/queue paired with a monotonic `generation` counter so
+/// resources created prior to [`GfxDevice.recreate`] are deterministically rejected.
+pub struct GfxDevice {
+  pub instance: Instance,
+  pub adapter: Adapter,
+  pub device: Device,
+  pub queue: Queue,
+  pub generation: u64,
+}
+
+impl GfxDevice {
+  pub effect fn createWithRequiredFeatures(extraFeatures: &[u32]) -> GfxDevice ! GfxError {
+    let instance = run unwrapGpuOom<Instance>(move run Effect.result(Instance.create()))
+    let acquired = move run acquireDevice(&instance, extraFeatures)
+    let queue = run unwrapGpu<Queue>(move run Effect.result(gpu.getQueue(&acquired.device)))
+    return GfxDevice {
+      instance: move instance,
+      adapter: move acquired.adapter,
+      device: move acquired.device,
+      queue: move queue,
+      generation: 1,
+    }
+  }
+
+  pub effect fn create() -> GfxDevice ! GfxError {
+    return run GfxDevice.createWithRequiredFeatures(&[])
+  }
+
+  /// True only when the device experienced an unexpected loss (`WGPUDeviceLostReason_Destroyed`
+  /// from an explicit [`GfxDevice.destroy`] is never treated as an error loss).
+  pub fn isLost(self: &Self) -> bool {
+    return self.device.isLost()
+  }
+
+  pub fn lostReason(self: &Self) -> Option<u32> {
+    return self.device.lostReason()
+  }
+
+  pub effect fn checkGeneration(self: &Self, handleGeneration: u64) -> () ! GfxError {
+    if handleGeneration != self.generation {
+      fail GfxError.StaleDeviceResource {
+        expectedGeneration: self.generation,
+        actualGeneration: handleGeneration,
+      }
+    }
+  }
+
+  pub effect fn checkErrors(self: &Self) -> () ! GfxError {
+    run unwrapGpu<()>(move run Effect.result(self.device.checkErrors()))
+    if self.isLost() {
+      let reason = match self.lostReason() {
+        Option<u32>.Some { value } => value
+        Option<u32>.None => sys.WGPUDeviceLostReason_Unknown
+      }
+      fail GfxError.DeviceLost { reason: reason }
+    }
+  }
+
+  pub fn pushValidationScope(self: &Self) -> () {
+    self.device.pushErrorScope(sys.WGPUErrorFilter_Validation)
+  }
+
+  pub effect fn popValidationScope(self: &Self) -> () ! GfxError {
+    match move run Effect.result(self.device.popErrorScope()) {
+      Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GpuError _ => {
+            fail GfxError.ValidationFailed
+          }
+          OutOfMemoryError _ => {
+            fail GfxError.OutOfMemory
+          }
+        }
+      }
+    }
+  }
+
+  pub fn destroy(self: &Self) -> () {
+    self.device.destroy()
+    self.instance.processEvents()
+  }
+
+  /// Drops and destroys the current logical device, acquires a replacement adapter/device/queue,
+  /// and increments `generation` so all previously created handles fail cleanly.
+  pub effect fn recreate(self: &mut Self) -> () ! GfxError {
+    self.device.destroy()
+    self.instance.processEvents()
+    let acquired = move run acquireDevice(&self.instance, &[])
+    let nextQueue = run unwrapGpu<Queue>(move run Effect.result(gpu.getQueue(&acquired.device)))
+    drop Intrinsic.replace(self.adapter, move acquired.adapter)
+    drop Intrinsic.replace(self.device, move acquired.device)
+    drop Intrinsic.replace(self.queue, move nextQueue)
+    self.generation = self.generation + 1
+  }
+
+  /// Test hook: simulates an unexpected device-loss callback after any prior validation error.
+  pub fn simulateUnexpectedLossForTest(self: &Self, reason: u32, message: &[u8]) -> () {
+    self.device.simulateUnexpectedLossForTest(reason, message)
+  }
+}
+
+struct DeviceInitFailed {}
+
+struct DeviceInitAdapter {
+  instance: Instance,
+  request: AdapterRequest<'static>,
+  generation: u64,
+}
+
+struct DeviceInitDevice {
+  instance: Instance,
+  adapter: Adapter,
+  request: DeviceRequest,
+  generation: u64,
+}
+
+struct DeviceInitReady {
+  device: GfxDevice,
+}
+
+/// Non-blocking adapter/device initializer using `start`/`poll`/`finish` (required on `wasm32`).
+pub struct GfxDeviceInit {
+  stage: DeviceInitFailed | DeviceInitAdapter | DeviceInitDevice | DeviceInitReady,
+}
+
+impl GfxDeviceInit {
+  pub effect fn start() -> GfxDeviceInit ! GfxError {
+    let instance = run unwrapGpuOom<Instance>(move run Effect.result(Instance.create()))
+    let req = run unwrapOom<AdapterRequest<'static>>(
+      move run Effect.result(instance.requestAdapterStart(&RequestAdapterOptions.default())),
+    )
+    return GfxDeviceInit {
+      stage: DeviceInitAdapter {
+        instance: move instance,
+        request: move req,
+        generation: 1,
+      },
+    }
+  }
+
+  pub effect fn startRecreate(instance: Instance, nextGeneration: u64) -> GfxDeviceInit ! GfxError {
+    let req = run unwrapOom<AdapterRequest<'static>>(
+      move run Effect.result(instance.requestAdapterStart(&RequestAdapterOptions.default())),
+    )
+    return GfxDeviceInit {
+      stage: DeviceInitAdapter {
+        instance: move instance,
+        request: move req,
+        generation: nextGeneration,
+      },
+    }
+  }
+
+  pub effect fn poll(self: &mut Self) -> bool ! GfxError {
+    let prev = Intrinsic.replace(self.stage, DeviceInitFailed {})
+    match move prev {
+      DeviceInitFailed _ => {
+        fail GfxError.InvalidHandle
+      }
+      DeviceInitAdapter { instance, request, generation } => {
+        let mut pending = move request
+        if pending.poll() {
+          let adapter = run unwrapGpu<Adapter>(move run Effect.result(pending.finish()))
+          let nextReq = run startDeviceRequest(&adapter)
+          self.stage = DeviceInitDevice {
+            instance: move instance,
+            adapter: move adapter,
+            request: move nextReq,
+            generation: generation,
+          }
+        } else {
+          self.stage = DeviceInitAdapter {
+            instance: move instance,
+            request: move pending,
+            generation: generation,
+          }
+        }
+        return false
+      }
+      DeviceInitDevice { instance, adapter, request, generation } => {
+        let mut pending = move request
+        if pending.poll() {
+          let device = run unwrapGpu<Device>(move run Effect.result(pending.finish()))
+          let queue = run unwrapGpu<Queue>(move run Effect.result(gpu.getQueue(&device)))
+          self.stage = DeviceInitReady {
+            device: GfxDevice {
+              instance: move instance,
+              adapter: move adapter,
+              device: move device,
+              queue: move queue,
+              generation: generation,
+            },
+          }
+          return true
+        }
+        self.stage = DeviceInitDevice {
+          instance: move instance,
+          adapter: move adapter,
+          request: move pending,
+          generation: generation,
+        }
+        return false
+      }
+      DeviceInitReady ready => {
+        self.stage = move ready
+        return true
+      }
+    }
+  }
+
+  pub effect fn finish(self: Self) -> GfxDevice ! GfxError {
+    let mut owned = move self
+    let prev = Intrinsic.replace(owned.stage, DeviceInitFailed {})
+    return match move prev {
+      DeviceInitReady { device } => move device
+      _ => {
+        fail GfxError.InvalidHandle
+      }
+    }
+  }
+}

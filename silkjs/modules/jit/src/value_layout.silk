@@ -1,26 +1,19 @@
-//! Where the engine keeps the parts of a ValueBits, as compiled code needs them.
-//!
-//! Compiled code holds a boxed value as a 16-byte ValueBits laid out exactly as the engine
-//! lays it out (docs/jit/compiled-entry.md, "Values"). Silk does not promise a union layout, so
-//! the JIT reads it once from the engine's own code: it writes each variant into memory filled
-//! with zeros and again with ones, and finds the bytes that carry the tag and the payload.
-//! The record is a fact of one engine build; an artefact stored ahead of time keys on it.
+//! How compiled code reads and writes a ValueBits: the engine's NaN-boxed word
+//! (js_value.ValueBits), with the engine's own constants. A value in memory is the word
+//! and, until values move to eight bytes, the word again in the second eight bytes. A
+//! value in registers is `first` and `second`, both the word (as loadValue leaves them).
 import silk.core.option { Option }
 import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.layout { Layout }
 import silk.mem.pointer { Pointer }
 import silk.num.i32
-import silk.num.u8
+import silk.num.u16
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
-import silkjs.js_heap { HeapHeader }
-import silkjs.js_value { ValueBits }
-import asm_x64 { Alu, Assembler, Cond, Label, Mem, Reg, Shift, Width, Xmm }
-
-/// The kinds of value compiled code tells apart: one per ValueBits variant.
-pub enum Kind { BigInt, Symbol, String, Rope, Module, FunctionBytecode, Object, Int, Bool, Null, Undefined, Uninitialized, CatchOffset, Exception, ShortBigInt, Float64 }
-
+import silkjs.js_value { ValueBits, ValueKind as Kind, heapCode, immediateWordOf, isHeapKind, DOUBLE_WORD_BIAS, SHORT_BIG_INT_WORD, INT_WORD, CATCH_OFFSET_WORD, NULL_WORD, UNDEFINED_WORD, FALSE_WORD, TRUE_WORD, CANONICAL_NAN }
+import asm_x64 { Alu, Assembler, Cond, Label, Mem, Reg, Shift, Width, Xmm, invert }
 
 /// The engine tag (ValueBits.tag) of kind.
 pub fn engineTag(kind: Kind) -> i32 {
@@ -65,271 +58,387 @@ pub fn kindOfTag(tag: i32) -> Kind {
   return Kind.Object
 }
 
-/// Engine tags (ValueBits.tag) from -9 to 8 index `tags` as tag + 9.
-pub const TAG_BIAS: i32 = 9
-pub const TAG_COUNT: usize = 18
+
+/// Whether tag is the engine tag of a kind.
+pub fn isKindTag(tag: i32) -> bool { return tag >= -9 && tag <= 8 && tag != -5 && tag != -4 }
+
+/// The top 16 bits of an Int's word, a CatchOffset's and an immediate's.
+const INT_TOP: u16 = 0xfffe
+const CATCH_TOP: u16 = 0xffff
+/// An immediate's word as the sign-extended 32-bit constant machine code writes.
+fn immediate32(word: u64) -> i32 { return u32.wrappingToI32(u64.wrappingToU32(word)) }
+/// The bits that are zero in an Object's word: the top 16 and the low 3.
+const HEAP_KIND_MASK: u64 = 0xffff000000000007
 
 pub struct ValueLayout {
   /// Bytes from one ValueBits to the next.
-  pub size: u32,
-  /// The tag field: a little-endian unsigned integer of `tagWidth` (1, 2 or 4) bytes at
-  /// `tagOffset`, in the first word.
-  pub tagOffset: u32,
-  pub tagWidth: u32,
-  /// The payload starts at this offset (the second word): an Int's i32, a Bool's byte, a
-  /// Float64's bits or a heap reference.
-  pub payloadOffset: u32,
-  /// The tag field's value per engine tag (index tag + 9); u32.MAX for tags with no variant.
-  pub tags: [u32; 18],
-  /// The heap variants' field values are exactly lowest..=highest.
-  pub heapLowest: u32,
-  pub heapHighest: u32
+  pub size: u32
 }
 impl Copy for ValueLayout {}
 
 impl ValueLayout {
-  /// The tag field value of the variant whose engine tag is `tag`.
-  pub fn tagOf(self: &Self, tag: i32) -> u32 { return self.tags[i32.toUsize(tag + TAG_BIAS)] }
-  pub fn int(self: &Self) -> u32 { return self.tagOf(0) }
-  pub fn boolean(self: &Self) -> u32 { return self.tagOf(1) }
-  pub fn null(self: &Self) -> u32 { return self.tagOf(2) }
-  pub fn undefined(self: &Self) -> u32 { return self.tagOf(3) }
-  pub fn uninitialized(self: &Self) -> u32 { return self.tagOf(4) }
-  pub fn float64(self: &Self) -> u32 { return self.tagOf(8) }
-  /// The marker `catch` pushes; its handler offset is an i32 payload like an Int's.
-  pub fn catchOffset(self: &Self) -> u32 { return self.tagOf(5) }
-  pub fn object(self: &Self) -> u32 { return self.tagOf(-1) }
-  /// The first word of a value whose tag field is `field` and whose other first-word bytes
-  /// are zero.
-  pub fn tagWord(self: &Self, field: u32) -> u64 { return u64.shiftLeft(u32.toU64(field), u32.toU64(self.tagOffset * 8)) }
-  /// The tag field value of kind.
-  pub fn tagOfKind(self: &Self, kind: Kind) -> u32 { return self.tagOf(engineTag(kind)) }
+  // The code that reads and writes values. `at` is a value's first byte in memory. A
+  // `scratch` register may be clobbered; the kind tests return the condition that holds
+  // when the value is of the kind.
 
-  // The code that reads and writes values. Compiled code goes through these for everything
-  // that depends on how a value is encoded; `at` is a value's first byte in memory, and a
-  // value in registers is its two words, `first` and `second` (as loadValue leaves them).
-  // A `scratch` register may be clobbered.
-
-  /// Flags Equal when the value at `at` is of kind.
-  pub effect fn testKind(self: &Self, a: &mut Assembler, at: Mem, kind: Kind, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    let tag = self.tagOfKind(kind)
-    let field = at.plus(u32.wrappingToI32(self.tagOffset))
-    if self.tagWidth == 1 && tag < 256 { run a.cmp8MemImm(field, u32.wrappingToU8(tag)) return () }
-    run self.loadTag(&mut a, scratch, field)
-    run a.aluImm(Alu.Cmp, Width.W32, scratch, u32.wrappingToI32(tag))
+  /// Flags for whether the value at `at` is of kind: the condition returned holds when it is.
+  pub effect fn testKind(self: &Self, a: &mut Assembler, at: Mem, kind: Kind, scratch: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    let top = at.plus(6)
+    if kind == Kind.Int { run a.cmp16MemImm(top, INT_TOP) return Cond.Equal }
+    if kind == Kind.ShortBigInt { run a.cmp16MemImm(top, 1) return Cond.Equal }
+    if kind == Kind.CatchOffset { run a.aluStoreImm(Alu.Cmp, Width.W32, at.plus(4), u32.wrappingToI32(u64.wrappingToU32(u64.shiftRight(CATCH_OFFSET_WORD, 32)))) return Cond.Equal }
+    if kind == Kind.Float64 {
+      run a.loadZero16(scratch, top)
+      run a.aluImm(Alu.Sub, Width.W32, scratch, 2)
+      run a.aluImm(Alu.Cmp, Width.W32, scratch, u16.toI32(INT_TOP) - 2)
+      return Cond.Below
+    }
+    if kind == Kind.Bool {
+      run a.load(Width.W64, scratch, at)
+      return run self.boolFlags(&mut a, scratch)
+    }
+    if !isHeapKind(kind) { run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(immediateWordOf(kind))) return Cond.Equal }
+    run a.load(Width.W64, scratch, at)
+    return run self.heapKindFlags(&mut a, scratch, kind)
   }
-  /// To `to` when the value at `at` is of kind.
+  /// Flags Equal when the value at `at` is the immediate kind (Undefined, Null,
+  /// Uninitialized or Exception), NotEqual when not.
+  pub effect fn testImmediate(self: &Self, a: &mut Assembler, at: Mem, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
+    run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(immediateWordOf(kind)))
+  }
+  /// To `to` when the value at `at` is of kind. Needs no register.
   pub effect fn jumpIfKind(self: &Self, a: &mut Assembler, at: Mem, kind: Kind, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run self.testKind(&mut a, at, kind, scratch)
-    run a.jcc(Cond.Equal, to)
+    let top = at.plus(6)
+    if isHeapKind(kind) {
+      let skip = run a.label()
+      run a.cmp16MemImm(top, 0)
+      run a.jcc(Cond.NotEqual, skip)
+      let code = heapCode(kind)
+      if code == 0 { run a.test8MemImm(at, 7) run a.jcc(Cond.Equal, to) }
+      else { run self.heapCodeTests(&mut a, at, code, skip) run a.jmp(to) }
+      a.bind(skip)
+      return ()
+    }
+    if kind == Kind.Bool {
+      run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(FALSE_WORD))
+      run a.jcc(Cond.Equal, to)
+      run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(TRUE_WORD))
+      run a.jcc(Cond.Equal, to)
+      return ()
+    }
+    if kind == Kind.Float64 {
+      let skip = run a.label()
+      run a.cmp16MemImm(top, 2)
+      run a.jcc(Cond.Below, skip)
+      run a.cmp16MemImm(top, INT_TOP)
+      run a.jcc(Cond.Below, to)
+      a.bind(skip)
+      return ()
+    }
+    let holds = run self.testKind(&mut a, at, kind, scratch)
+    run a.jcc(holds, to)
   }
-  /// To `to` unless the value at `at` is of kind.
+  /// To `to` unless the value at `at` is of kind. Needs no register.
   pub effect fn jumpUnlessKind(self: &Self, a: &mut Assembler, at: Mem, kind: Kind, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run self.testKind(&mut a, at, kind, scratch)
-    run a.jcc(Cond.NotEqual, to)
+    let top = at.plus(6)
+    if isHeapKind(kind) {
+      run a.cmp16MemImm(top, 0)
+      run a.jcc(Cond.NotEqual, to)
+      run self.heapCodeTests(&mut a, at, heapCode(kind), to)
+      return ()
+    }
+    if kind == Kind.Bool {
+      let is = run a.label()
+      run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(FALSE_WORD))
+      run a.jcc(Cond.Equal, is)
+      run a.aluStoreImm(Alu.Cmp, Width.W64, at, immediate32(TRUE_WORD))
+      run a.jcc(Cond.NotEqual, to)
+      a.bind(is)
+      return ()
+    }
+    if kind == Kind.Float64 {
+      run a.cmp16MemImm(top, 2)
+      run a.jcc(Cond.Below, to)
+      run a.cmp16MemImm(top, INT_TOP)
+      run a.jcc(Cond.AboveOrEqual, to)
+      return ()
+    }
+    let holds = run self.testKind(&mut a, at, kind, scratch)
+    run a.jcc(invert(holds), to)
   }
-  /// Flags Equal when the value whose words are in first (and second) is of kind.
-  pub effect fn testKindIn(self: &Self, a: &mut Assembler, first: Reg, kind: Kind, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    let tag = self.tagOfKind(kind)
-    if self.tagOffset == 0 && self.tagWidth == 1 && tag < 256 { run a.cmp8Imm(first, u32.wrappingToU8(tag)) return () }
-    run self.tagInto(&mut a, scratch, first)
-    run a.aluImm(Alu.Cmp, Width.W32, scratch, u32.wrappingToI32(tag))
+  /// testKind for the value whose words are first (and second). first keeps its word; only
+  /// Float64 takes scratch.
+  pub effect fn testKindIn(self: &Self, a: &mut Assembler, first: Reg, kind: Kind, scratch: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    // Rotates set only the carry and overflow flags: the tests below keep their zero flag
+    // across the rotate back, and lea sets none.
+    if kind == Kind.Int || kind == Kind.ShortBigInt {
+      run a.shiftImm(Shift.Rol, Width.W64, first, 16)
+      if kind == Kind.Int { run a.cmp16Imm(first, INT_TOP) } else { run a.cmp16Imm(first, 1) }
+      run a.shiftImm(Shift.Ror, Width.W64, first, 16)
+      return Cond.Equal
+    }
+    if kind == Kind.Float64 {
+      run a.mov(Width.W64, scratch, first)
+      run a.shiftImm(Shift.Shr, Width.W64, scratch, 48)
+      run a.aluImm(Alu.Sub, Width.W32, scratch, 2)
+      run a.aluImm(Alu.Cmp, Width.W32, scratch, u16.toI32(INT_TOP) - 2)
+      return Cond.Below
+    }
+    if kind == Kind.CatchOffset {
+      run a.shiftImm(Shift.Rol, Width.W64, first, 32)
+      run a.aluImm(Alu.Cmp, Width.W32, first, u32.wrappingToI32(u64.wrappingToU32(u64.shiftRight(CATCH_OFFSET_WORD, 32))))
+      run a.shiftImm(Shift.Ror, Width.W64, first, 32)
+      return Cond.Equal
+    }
+    if kind == Kind.Bool { return run self.rangeOfTwoIn(&mut a, first, FALSE_WORD) }
+    if !isHeapKind(kind) { run a.aluImm(Alu.Cmp, Width.W64, first, immediate32(immediateWordOf(kind))) return Cond.Equal }
+    // Less its code, a heap word of kind has zero top 16 and low 3 bits (lea sets no flags).
+    let code = u64.wrappingToI32(heapCode(kind))
+    if code != 0 { run a.lea(Width.W64, first, Mem.at(first, 0 - code)) }
+    run a.testConst(first, HEAP_KIND_MASK)
+    if code != 0 { run a.lea(Width.W64, first, Mem.at(first, code)) }
+    return Cond.Equal
   }
   /// Whether undefined and null are told from all else by one test (nullishFlags).
-  pub fn nullishOneTest(self: &Self) -> bool { return self.undefined() == self.null() + 1 || self.null() == self.undefined() + 1 }
-  /// Flags for whether the value at `at` is undefined or null (nullishOneTest holds): the
-  /// condition returned holds when it is.
+  pub fn nullishOneTest(self: &Self) -> bool { return true }
+  /// Flags for whether the value at `at` is undefined or null: the condition returned
+  /// holds when it is.
   pub effect fn nullishFlags(self: &Self, a: &mut Assembler, at: Mem, scratch: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
-    run self.loadTag(&mut a, scratch, at.plus(u32.wrappingToI32(self.tagOffset)))
-    run a.aluImm(Alu.Sub, Width.W32, scratch, u32.wrappingToI32(self.nullishLow()))
-    run a.aluImm(Alu.Cmp, Width.W32, scratch, 1)
-    return Cond.BelowOrEqual
+    run a.load(Width.W64, scratch, at)
+    return run self.nullishIn(&mut a, scratch)
   }
   /// nullishFlags for the value whose words are in first (and second).
   pub effect fn nullishFlagsIn(self: &Self, a: &mut Assembler, first: Reg, scratch: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
-    if self.tagOffset == 0 && self.tagWidth == 1 {
-      // The tag is first's low byte: the difference's low byte is the tags' difference.
-      run a.lea(Width.W32, scratch, Mem.at(first, 0 - u32.wrappingToI32(self.nullishLow())))
-      run a.cmp8Imm(scratch, 1)
-      return Cond.BelowOrEqual
-    }
-    run self.tagInto(&mut a, scratch, first)
-    run a.aluImm(Alu.Sub, Width.W32, scratch, u32.wrappingToI32(self.nullishLow()))
-    run a.aluImm(Alu.Cmp, Width.W32, scratch, 1)
-    return Cond.BelowOrEqual
+    return run self.rangeOfTwoIn(&mut a, first, NULL_WORD)
   }
-  fn nullishLow(self: &Self) -> u32 {
-    if self.undefined() < self.null() { return self.undefined() }
-    return self.null()
-  }
-  /// To `to` unless the values whose first words are in first and other are of one kind.
-  pub effect fn jumpUnlessSameKindIn(self: &Self, a: &mut Assembler, first: Reg, other: Reg, to: Label) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.tagOffset == 0 && self.tagWidth == 1 { run a.alu(Alu.Cmp, Width.W32, first, other) }
-    else { run a.alu(Alu.Cmp, Width.W64, first, other) }
+  /// To `to` unless the values whose words are in first and other are of one kind, as far
+  /// as the code after needs: two doubles may count as different kinds, and two Bools of
+  /// different values do.
+  pub effect fn jumpUnlessSameKindIn(self: &Self, a: &mut Assembler, first: Reg, other: Reg, to: Label, scratch: Reg, spare: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+    let same = run a.label()
+    let notHeap = run a.label()
+    run a.mov(Width.W64, scratch, first)
+    run a.shiftImm(Shift.Shr, Width.W64, scratch, 48)
+    run a.mov(Width.W64, spare, other)
+    run a.shiftImm(Shift.Shr, Width.W64, spare, 48)
+    run a.alu(Alu.Cmp, Width.W32, scratch, spare)
     run a.jcc(Cond.NotEqual, to)
+    run a.test(Width.W32, scratch, scratch)
+    run a.jcc(Cond.NotEqual, notHeap)
+    // Two heap references: their kinds are their low three bits.
+    run a.mov(Width.W64, scratch, first)
+    run a.alu(Alu.Xor, Width.W32, scratch, other)
+    run a.testImm(Width.W32, scratch, 7)
+    run a.jcc(Cond.NotEqual, to)
+    run a.jmp(same)
+    // Numbers share their top 16 bits by kind; the immediates are one word each.
+    a.bind(notHeap)
+    run a.aluImm(Alu.Cmp, Width.W32, scratch, u16.toI32(CATCH_TOP))
+    run a.jcc(Cond.NotEqual, same)
+    run a.alu(Alu.Cmp, Width.W64, first, other)
+    run a.jcc(Cond.NotEqual, to)
+    a.bind(same)
   }
   /// To `to` when the value whose words are in first (and second) is of kind.
   pub effect fn jumpIfKindIn(self: &Self, a: &mut Assembler, first: Reg, kind: Kind, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run self.testKindIn(&mut a, first, kind, scratch)
-    run a.jcc(Cond.Equal, to)
+    let holds = run self.testKindIn(&mut a, first, kind, scratch)
+    run a.jcc(holds, to)
   }
   /// To `to` unless the value whose words are in first (and second) is of kind.
   pub effect fn jumpUnlessKindIn(self: &Self, a: &mut Assembler, first: Reg, kind: Kind, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run self.testKindIn(&mut a, first, kind, scratch)
-    run a.jcc(Cond.NotEqual, to)
+    let holds = run self.testKindIn(&mut a, first, kind, scratch)
+    run a.jcc(invert(holds), to)
   }
-  /// To `to` unless the value at `at` holds a counted heap reference.
+  /// To `to` unless the value at `at` holds a counted heap reference: its top 16 bits zero.
   pub effect fn jumpUnlessHeap(self: &Self, a: &mut Assembler, at: Mem, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    let field = at.plus(u32.wrappingToI32(self.tagOffset))
-    if self.tagWidth == 1 && self.heapLowest == 0 {
-      run a.cmp8MemImm(field, u32.wrappingToU8(self.heapHighest))
-      run a.jcc(Cond.Above, to)
-      return ()
-    }
-    run self.loadTag(&mut a, scratch, field)
-    run self.heapRange(&mut a, scratch, to)
+    run a.cmp16MemImm(at.plus(6), 0)
+    run a.jcc(Cond.NotEqual, to)
   }
   /// To `to` when the value at `at` holds a counted heap reference.
   pub effect fn jumpIfHeap(self: &Self, a: &mut Assembler, at: Mem, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    let field = at.plus(u32.wrappingToI32(self.tagOffset))
-    if self.tagWidth == 1 && self.heapLowest == 0 {
-      run a.cmp8MemImm(field, u32.wrappingToU8(self.heapHighest))
-      run a.jcc(Cond.BelowOrEqual, to)
-      return ()
-    }
-    run a.load(Width.W64, scratch, at)
-    run self.jumpIfHeapIn(&mut a, scratch, to, scratch)
+    run a.cmp16MemImm(at.plus(6), 0)
+    run a.jcc(Cond.Equal, to)
   }
   /// To `to` unless the value whose first word is in first holds a counted heap reference.
   pub effect fn jumpUnlessHeapIn(self: &Self, a: &mut Assembler, first: Reg, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.tagOffset == 0 && self.tagWidth == 1 && self.heapLowest == 0 {
-      run a.cmp8Imm(first, u32.wrappingToU8(self.heapHighest))
-      run a.jcc(Cond.Above, to)
-      return ()
-    }
-    run self.tagInto(&mut a, scratch, first)
-    run self.heapRange(&mut a, scratch, to)
+    run a.aluConst(Alu.Cmp, first, SHORT_BIG_INT_WORD)
+    run a.jcc(Cond.AboveOrEqual, to)
   }
   /// To `to` when the value whose first word is in first holds a counted heap reference.
   pub effect fn jumpIfHeapIn(self: &Self, a: &mut Assembler, first: Reg, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.tagOffset == 0 && self.tagWidth == 1 && self.heapLowest == 0 {
-      run a.cmp8Imm(first, u32.wrappingToU8(self.heapHighest))
-      run a.jcc(Cond.BelowOrEqual, to)
-      return ()
-    }
-    let plain = run a.label()
-    run self.jumpUnlessHeapIn(&mut a, first, plain, scratch)
-    run a.jmp(to)
-    a.bind(plain)
+    run a.aluConst(Alu.Cmp, first, SHORT_BIG_INT_WORD)
+    run a.jcc(Cond.Below, to)
   }
 
   /// The i32 of an Int (or a CatchOffset's handler offset) at `at`, as a 32-bit operand.
-  pub fn int32At(self: &Self, at: Mem) -> Mem { return at.plus(u32.wrappingToI32(self.payloadOffset)) }
+  pub fn int32At(self: &Self, at: Mem) -> Mem { return at }
   /// The 0 or 1 byte of a Bool at `at`.
-  pub fn boolAt(self: &Self, at: Mem) -> Mem { return at.plus(u32.wrappingToI32(self.payloadOffset)) }
+  pub fn boolAt(self: &Self, at: Mem) -> Mem { return at }
   /// The object pointer of an Object at `at`, as a 64-bit operand.
-  pub fn objectAt(self: &Self, at: Mem) -> Mem { return at.plus(u32.wrappingToI32(self.payloadOffset)) }
+  pub fn objectAt(self: &Self, at: Mem) -> Mem { return at }
   /// A 64-bit operand of the heap reference at `at` that two references of one kind share
   /// exactly when they name the same cell.
-  pub fn identityAt(self: &Self, at: Mem) -> Mem { return at.plus(u32.wrappingToI32(self.payloadOffset)) }
+  pub fn identityAt(self: &Self, at: Mem) -> Mem { return at }
   /// The register of the value whose words are first and second that identityAt reads.
-  pub fn identityIn(self: &Self, first: Reg, second: Reg) -> Reg { return second }
+  pub fn identityIn(self: &Self, first: Reg, second: Reg) -> Reg { return first }
   /// The register holding the i32 of the Int whose words are first and second.
-  pub fn int32In(self: &Self, first: Reg, second: Reg) -> Reg { return second }
+  pub fn int32In(self: &Self, first: Reg, second: Reg) -> Reg { return first }
   /// The register holding the pointer of the Object whose words are first and second.
-  pub fn objectIn(self: &Self, first: Reg, second: Reg) -> Reg { return second }
+  pub fn objectIn(self: &Self, first: Reg, second: Reg) -> Reg { return first }
   /// The register holding the cell address of the heap reference whose words are first and
-  /// second (any heap kind); it may be scratch, computed here.
-  pub effect fn referenceIn(self: &Self, a: &mut Assembler, first: Reg, second: Reg, scratch: Reg) -> Reg ! OutOfMemoryError ? &mut Allocator { return second }
+  /// second (any heap kind): scratch, computed here.
+  pub effect fn referenceIn(self: &Self, a: &mut Assembler, first: Reg, second: Reg, scratch: Reg) -> Reg ! OutOfMemoryError ? &mut Allocator {
+    run a.mov(Width.W64, scratch, first)
+    run a.aluImm(Alu.And, Width.W64, scratch, -8)
+    return scratch
+  }
   /// dst = the cell address of the heap reference at `at` (any heap kind).
   pub effect fn loadReference(self: &Self, a: &mut Assembler, dst: Reg, at: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.load(Width.W64, dst, at.plus(u32.wrappingToI32(self.payloadOffset)))
+    run a.load(Width.W64, dst, at)
+    run a.aluImm(Alu.And, Width.W64, dst, -8)
+  }
+  /// reg = the word of the reference of kind whose cell address reg holds.
+  pub effect fn referenceWordIn(self: &Self, a: &mut Assembler, reg: Reg, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
+    let code = heapCode(kind)
+    if code != 0 { run a.aluImm(Alu.Add, Width.W64, reg, u64.wrappingToI32(code)) }
   }
   /// dst = the cell address of the heap reference of kind at `at`.
   pub effect fn loadReferenceOf(self: &Self, a: &mut Assembler, dst: Reg, at: Mem, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.load(Width.W64, dst, at.plus(u32.wrappingToI32(self.payloadOffset)))
+    run a.load(Width.W64, dst, at)
+    let code = heapCode(kind)
+    if code != 0 { run a.aluImm(Alu.Sub, Width.W64, dst, u64.wrappingToI32(code)) }
   }
   /// dst = the double of the Float64 at `at`.
   pub effect fn loadDouble(self: &Self, a: &mut Assembler, dst: Xmm, at: Mem, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.loadDouble(dst, at.plus(u32.wrappingToI32(self.payloadOffset)))
+    run self.loadDoubleBits(&mut a, scratch, at)
+    run a.bitsToDouble(dst, scratch)
   }
   /// dst = the bits of the double of the Float64 at `at`.
   pub effect fn loadDoubleBits(self: &Self, a: &mut Assembler, dst: Reg, at: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.load(Width.W64, dst, at.plus(u32.wrappingToI32(self.payloadOffset)))
+    run a.load(Width.W64, dst, at)
+    run decodeDouble(&mut a, dst)
+  }
+  /// dst = the bits of the double at `at`, or to `to` (dst clobbered) unless it is a Float64:
+  /// the kind test and the decode in one subtract and one compare.
+  pub effect fn loadDoubleBitsUnless(self: &Self, a: &mut Assembler, dst: Reg, at: Mem, to: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+    run a.load(Width.W64, dst, at)
+    run decodeDouble(&mut a, dst)
+    // A Float64's word minus the bias is below INT_WORD minus the bias; every other word,
+    // the ones under the bias wrapping around, is at or above it.
+    run a.aluConst(Alu.Cmp, dst, u64.wrappingSubtract(INT_WORD, DOUBLE_WORD_BIAS))
+    run a.jcc(Cond.AboveOrEqual, to)
+  }
+  /// dst = the double at `at`, or to `to` unless it is a Float64 (scratch clobbered).
+  pub effect fn loadDoubleUnless(self: &Self, a: &mut Assembler, dst: Xmm, at: Mem, to: Label, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.loadDoubleBitsUnless(&mut a, scratch, at, to)
+    run a.bitsToDouble(dst, scratch)
+  }
+  /// reg = the bits of the double reg held, made CANONICAL_NAN when it is a NaN: for doubles
+  /// from memory the engine did not write (a Float64Array's), before they become values.
+  pub effect fn canonicalizeDouble(self: &Self, a: &mut Assembler, reg: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+    let done = run a.label()
+    // A NaN: all eleven exponent bits set and a mantissa that is not zero.
+    run a.mov(Width.W64, scratch, reg)
+    run a.shiftImm(Shift.Shl, Width.W64, scratch, 1)
+    run a.shiftImm(Shift.Shr, Width.W64, scratch, 53)
+    run a.aluImm(Alu.Cmp, Width.W32, scratch, 0x7ff)
+    run a.jcc(Cond.NotEqual, done)
+    run a.mov(Width.W64, scratch, reg)
+    run a.shiftImm(Shift.Shl, Width.W64, scratch, 12)
+    run a.jcc(Cond.Equal, done)
+    run a.movImm64(reg, CANONICAL_NAN)
+    a.bind(done)
   }
 
-  /// Writes an Int of the i32 in src (zero-extended to 64 bits) at `at`.
+  /// Writes an Int of the i32 in src at `at` (src's upper half is cleared).
   pub effect fn storeInt32(self: &Self, a: &mut Assembler, at: Mem, src: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.int()))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    run a.mov(Width.W32, src, src)
+    run a.movImm64(scratch, INT_WORD)
+    run a.alu(Alu.Or, Width.W64, scratch, src)
+    run self.storeWord(&mut a, at, scratch)
   }
-  /// Writes the i32 in src (zero-extended) into the Int at `at`, which stays an Int.
+  /// Writes the i32 in src into the Int at `at`, which stays an Int.
   pub effect fn storeIntoInt32(self: &Self, a: &mut Assembler, at: Mem, src: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    run self.storeInt32(&mut a, at, src, scratch)
   }
   /// Writes value into the Int at `at`, which stays an Int.
   pub effect fn storeIntoInt32Imm(self: &Self, a: &mut Assembler, at: Mem, value: i32, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    if value >= 0 { run a.storeImm(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), value) return () }
-    // The payload is the i32 zero-extended: a negative immediate would sign-extend.
-    run a.movImm32(scratch, i32.wrappingToU32(value))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), scratch)
+    run self.storeInt32Imm(&mut a, at, value, scratch)
   }
-  /// Makes the value at `at` an Int whose i32 a storeIntoInt32 right after writes.
+  /// Makes the value at `at` an Int (of whatever i32 its low half holds), for a
+  /// storeIntoInt32 after or a reader of its kind alone: the high half of each word.
   pub effect fn retagInt32(self: &Self, a: &mut Assembler, at: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.int()))
+    let high = u32.wrappingToI32(u64.wrappingToU32(u64.shiftRight(INT_WORD, 32)))
+    run a.storeImm(Width.W32, at.plus(4), high)
+    run a.storeImm(Width.W32, at.plus(12), high)
   }
   /// Writes a Bool of value (0 or 1) at `at`.
   pub effect fn storeBoolImm(self: &Self, a: &mut Assembler, at: Mem, value: i32) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.boolean()))
-    run a.storeImm(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), value)
+    run self.storeWordImm(&mut a, at, immediate32(FALSE_WORD) + value)
   }
   /// Writes an Int of value at `at`.
   pub effect fn storeInt32Imm(self: &Self, a: &mut Assembler, at: Mem, value: i32, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.int()))
-    if value >= 0 { run a.storeImm(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), value) return () }
-    // The payload is the i32 zero-extended: a negative immediate would sign-extend.
-    run a.movImm32(scratch, i32.wrappingToU32(value))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), scratch)
+    run a.movImm64(scratch, u64.bitOr(INT_WORD, u32.toU64(i32.wrappingToU32(value))))
+    run self.storeWord(&mut a, at, scratch)
   }
   /// Writes a Bool of the 0 or 1 in src (zero-extended to 64 bits) at `at`.
+  /// src keeps its value and no register is needed.
   pub effect fn storeBool(self: &Self, a: &mut Assembler, at: Mem, src: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.boolean()))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    let low = immediate32(FALSE_WORD)
+    if at.uses(src) {
+      run a.lea(Width.W64, scratch, Mem.at(src, low))
+      run self.storeWord(&mut a, at, scratch)
+      return ()
+    }
+    run a.lea(Width.W64, src, Mem.at(src, low))
+    run self.storeWord(&mut a, at, src)
+    run a.lea(Width.W64, src, Mem.at(src, 0 - low))
   }
   /// Writes a Float64 of the double in src at `at`.
   pub effect fn storeDouble(self: &Self, a: &mut Assembler, at: Mem, src: Xmm, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.float64()))
-    run a.storeDouble(at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    run a.doubleToBits(scratch, src)
+    run encodeDouble(&mut a, scratch)
+    run self.storeWord(&mut a, at, scratch)
   }
   /// Writes a Float64 of the double whose bits are in src at `at`.
   pub effect fn storeDoubleBits(self: &Self, a: &mut Assembler, at: Mem, src: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.float64()))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    run a.mov(Width.W64, scratch, src)
+    run encodeDouble(&mut a, scratch)
+    run self.storeWord(&mut a, at, scratch)
   }
   /// Writes a heap reference of kind to the cell at the address in src at `at`.
   pub effect fn storeReference(self: &Self, a: &mut Assembler, at: Mem, kind: Kind, src: Reg, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.tagOfKind(kind)))
-    run a.store(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), src)
+    let code = u64.wrappingToI32(heapCode(kind))
+    if code == 0 { run self.storeWord(&mut a, at, src) return () }
+    if at.uses(src) {
+      run a.lea(Width.W64, scratch, Mem.at(src, code))
+      run self.storeWord(&mut a, at, scratch)
+      return ()
+    }
+    // src keeps the address and no register is needed (lea sets no flags).
+    run a.lea(Width.W64, src, Mem.at(src, code))
+    run self.storeWord(&mut a, at, src)
+    run a.lea(Width.W64, src, Mem.at(src, 0 - code))
   }
   /// Writes an immediate of kind (Undefined, Null, Uninitialized or Exception) at `at`.
   pub effect fn storeImmediate(self: &Self, a: &mut Assembler, at: Mem, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.tagOfKind(kind)))
+    run self.storeWordImm(&mut a, at, immediate32(immediateWordOf(kind)))
   }
-  /// storeImmediate with the payload word zero too (a frame's `this` the engine compares
-  /// whole).
+  /// storeImmediate (a frame's `this` the engine compares whole).
   pub effect fn storeImmediateWhole(self: &Self, a: &mut Assembler, at: Mem, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.tagOfKind(kind)))
-    run a.storeImm(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), 0)
+    run self.storeImmediate(&mut a, at, kind)
   }
-  /// Writes a CatchOffset of offset at `at`.
+  /// Writes a CatchOffset of offset at `at`. Rare: four 4-byte stores, no register.
   pub effect fn storeCatchOffset(self: &Self, a: &mut Assembler, at: Mem, offset: i32) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.storeImm(Width.W64, at, u32.wrappingToI32(self.catchOffset()))
-    run a.storeImm(Width.W64, at.plus(u32.wrappingToI32(self.payloadOffset)), offset)
+    let high = u32.wrappingToI32(u64.wrappingToU32(u64.shiftRight(CATCH_OFFSET_WORD, 32)))
+    run a.storeImm(Width.W32, at, offset)
+    run a.storeImm(Width.W32, at.plus(4), high)
+    run a.storeImm(Width.W32, at.plus(8), offset)
+    run a.storeImm(Width.W32, at.plus(12), high)
   }
   /// first = the first word of the value at `at`, whose second word is already in its
   /// register (where code that only tested the value takes it whole).
   pub effect fn loadFirstWord(self: &Self, a: &mut Assembler, first: Reg, at: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.tagOffset == 0 && self.tagWidth == 1 { run a.loadZero8(first, at) return () }
     run a.load(Width.W64, first, at)
   }
   /// second = the second word of the value at `at`, whose first word is already in its
@@ -340,23 +449,35 @@ impl ValueLayout {
   /// first and second = the words of an Object of the pointer in pointer (which may be
   /// second, not first).
   pub effect fn objectWords(self: &Self, a: &mut Assembler, first: Reg, second: Reg, pointer: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.movImm32(first, self.object())
+    if first != pointer { run a.mov(Width.W64, first, pointer) }
     if second != pointer { run a.mov(Width.W64, second, pointer) }
   }
   /// first and second = the words of a value of kind (Int, Bool, Float64 or a heap kind)
   /// whose payload is in second already: the i32 or bool zero-extended, the double's bits,
   /// or the cell address.
   pub effect fn boxWords(self: &Self, a: &mut Assembler, first: Reg, second: Reg, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.movImm64(first, self.tagWord(self.tagOfKind(kind)))
+    if kind == Kind.Int {
+      run a.mov(Width.W32, second, second)
+      run a.movImm64(first, INT_WORD)
+      run a.alu(Alu.Or, Width.W64, first, second)
+    } else if kind == Kind.Bool {
+      run a.lea(Width.W64, first, Mem.at(second, immediate32(FALSE_WORD)))
+    } else if kind == Kind.Float64 {
+      run a.mov(Width.W64, first, second)
+      run encodeDouble(&mut a, first)
+    } else {
+      run a.lea(Width.W64, first, Mem.at(second, u64.wrappingToI32(heapCode(kind))))
+    }
+    run a.mov(Width.W64, second, first)
   }
   /// first = the first word of an immediate of kind (the second word is anything).
   pub effect fn immediateFirst(self: &Self, a: &mut Assembler, first: Reg, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.movImm32(first, self.tagOfKind(kind))
+    run a.movImmSigned32(first, immediate32(immediateWordOf(kind)))
   }
-  /// first and second = the words of an immediate of kind, the second zero.
+  /// first and second = the words of an immediate of kind.
   pub effect fn immediateWords(self: &Self, a: &mut Assembler, first: Reg, second: Reg, kind: Kind) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.movImm32(first, self.tagOfKind(kind))
-    run a.movImm32(second, 0)
+    run a.movImmSigned32(first, immediate32(immediateWordOf(kind)))
+    run a.mov(Width.W64, second, first)
   }
   /// first and second = the words of the value at `at`.
   pub effect fn loadValue(self: &Self, a: &mut Assembler, first: Reg, second: Reg, at: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -382,133 +503,83 @@ impl ValueLayout {
     run a.store(Width.W64, at.plus(8), second)
   }
 
-  /// dst = the tag field at mem, zero-extended.
-  effect fn loadTag(self: &Self, a: &mut Assembler, dst: Reg, mem: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.tagWidth == 1 { run a.loadZero8(dst, mem) }
-    else if self.tagWidth == 2 { run a.loadZero16(dst, mem) }
-    else { run a.load(Width.W32, dst, mem) }
+  /// Writes the value whose word is in word at `at`.
+  effect fn storeWord(self: &Self, a: &mut Assembler, at: Mem, word: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+    run a.store(Width.W64, at, word)
+    run a.store(Width.W64, at.plus(8), word)
   }
-  /// dst = the tag field of the first word in first.
-  effect fn tagInto(self: &Self, a: &mut Assembler, dst: Reg, first: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
-    run a.mov(Width.W64, dst, first)
-    if self.tagOffset != 0 { run a.shiftImm(Shift.Shr, Width.W64, dst, u32.wrappingToU8(self.tagOffset * 8)) }
-    if self.tagWidth == 1 { run a.aluImm(Alu.And, Width.W32, dst, 255) }
-    else if self.tagWidth == 2 { run a.aluImm(Alu.And, Width.W32, dst, 65535) }
+  /// Writes the value whose word is value sign-extended at `at`.
+  effect fn storeWordImm(self: &Self, a: &mut Assembler, at: Mem, value: i32) -> () ! OutOfMemoryError ? &mut Allocator {
+    run a.storeImm(Width.W64, at, value)
+    run a.storeImm(Width.W64, at.plus(8), value)
   }
-  /// To `to` unless the tag field in reg names a heap variant; clobbers reg.
-  effect fn heapRange(self: &Self, a: &mut Assembler, reg: Reg, to: Label) -> () ! OutOfMemoryError ? &mut Allocator {
-    if self.heapLowest != 0 { run a.aluImm(Alu.Sub, Width.W32, reg, u32.wrappingToI32(self.heapLowest)) }
-    run a.aluImm(Alu.Cmp, Width.W32, reg, u32.wrappingToI32(self.heapHighest - self.heapLowest))
-    run a.jcc(Cond.Above, to)
+  /// Flags for whether the word in reg (clobbered) is a heap reference of kind.
+  effect fn heapKindFlags(self: &Self, a: &mut Assembler, reg: Reg, kind: Kind) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    let code = heapCode(kind)
+    // Less its code, a heap word of kind has zero top 16 and low 3 bits, which `rol 16`
+    // gathers in the low 19 (a borrow from the low bits never leaves them zero).
+    if code != 0 { run a.aluImm(Alu.Sub, Width.W64, reg, u64.wrappingToI32(code)) }
+    run a.testConst(reg, HEAP_KIND_MASK)
+    return Cond.Equal
+  }
+  /// Flags for whether the word in reg (clobbered) is a Bool.
+  effect fn boolFlags(self: &Self, a: &mut Assembler, reg: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    run a.aluImm(Alu.Sub, Width.W64, reg, immediate32(FALSE_WORD))
+    run a.aluImm(Alu.Cmp, Width.W64, reg, 1)
+    return Cond.BelowOrEqual
+  }
+  /// Flags for whether the word in reg (kept) is low or low + 1: the BelowOrEqual returned.
+  effect fn rangeOfTwoIn(self: &Self, a: &mut Assembler, reg: Reg, low: u64) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    let at = immediate32(low)
+    run a.lea(Width.W64, reg, Mem.at(reg, 0 - at))
+    run a.aluImm(Alu.Cmp, Width.W64, reg, 1)
+    run a.lea(Width.W64, reg, Mem.at(reg, at))
+    return Cond.BelowOrEqual
+  }
+  /// To otherwise unless the low three bits of the heap word at `at` are code; falls through
+  /// when they are (byte tests: no register). A jump to otherwise may arrive with the zero
+  /// flag set: code that reads the flags where otherwise lands tests the kind in a register.
+  effect fn heapCodeTests(self: &Self, a: &mut Assembler, at: Mem, code: u64, otherwise: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+    let zeros = u64.wrappingToU8(u64.bitAnd(u64.bitNot(code), 7))
+    if zeros != 0 { run a.test8MemImm(at, zeros) run a.jcc(Cond.NotEqual, otherwise) }
+    let mut bit: u64 = 1
+    while bit <= 4 {
+      if u64.bitAnd(code, bit) != 0 {
+        run a.test8MemImm(at, u64.wrappingToU8(bit))
+        run a.jcc(Cond.Equal, otherwise)
+      }
+      bit = bit * 2
+    }
+  }
+  /// Flags for whether the word in reg (clobbered) is undefined or null.
+  effect fn nullishIn(self: &Self, a: &mut Assembler, reg: Reg) -> Cond ! OutOfMemoryError ? &mut Allocator {
+    run a.aluImm(Alu.Sub, Width.W64, reg, immediate32(NULL_WORD))
+    run a.aluImm(Alu.Cmp, Width.W64, reg, 1)
+    return Cond.BelowOrEqual
   }
 }
 
-/// Writes `value` into 16 bytes filled with `fill` and returns them.
-fn image(value: ValueBits, fill: u8) -> [u8; 32] {
-  let mut bytes: [u8; 32] = [fill; 32]
-  let target = unsafe Intrinsic.pointerReinterpret<*mut u8, *mut ValueBits>(Pointer.fromMutRef<u8>(&mut bytes[0]))
-  unsafe Pointer.write<ValueBits>(target, value)
-  return bytes
+/// reg = the word of the double whose bits reg holds: the bits + 2^49 (DOUBLE_WORD_BIAS),
+/// read from the code's constants.
+pub effect fn encodeDouble(a: &mut Assembler, reg: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  run a.aluConst(Alu.Add, reg, DOUBLE_WORD_BIAS)
+}
+/// reg = the bits of the double whose word reg holds (encodeDouble undone).
+pub effect fn decodeDouble(a: &mut Assembler, reg: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  run a.aluConst(Alu.Sub, reg, DOUBLE_WORD_BIAS)
 }
 
-/// Reads the layout, or None when it is not one compiled code understands (then the JIT
-/// compiles nothing).
+/// The layout, or None when the engine's values are not the ones this code writes (then
+/// the JIT compiles nothing).
 pub fn probe() -> Option<ValueLayout> {
-  // Stride: two adjacent cells.
-  let mut pair: [ValueBits; 2] = [ValueBits.undefined(), ValueBits.undefined()]
-  let first = Pointer.address<ValueBits>(Pointer.fromMutRef<ValueBits>(&mut pair[0]))
-  let second = Pointer.address<ValueBits>(Pointer.fromMutRef<ValueBits>(&mut pair[1]))
-  let size = second - first
+  let size = Layout.of<ValueBits>().bytes
   if size != 16 { return Option<ValueLayout>.none() }
-  // The payload: an Int of distinct bytes, found in both fills at the same place.
-  let marker: u32 = 0x5a3c1e0f
-  let low = image(ValueBits.int(u32.wrappingToI32(marker)), 0)
-  let high = image(ValueBits.int(u32.wrappingToI32(marker)), 255)
-  let payload: usize = 8
-  if readU32(&low, payload) != marker || readU32(&high, payload) != marker { return Option<ValueLayout>.none() }
-  let handler = image(ValueBits.catchOffset(0x1e0f), 255)
-  if readU32(&handler, payload) != 0x1e0f { return Option<ValueLayout>.none() }
-  // The tag: the first-word bytes an immediate variant writes the same under both fills.
-  let u0 = image(ValueBits.undefined(), 0)
-  let u1 = image(ValueBits.undefined(), 255)
-  let mut tagStart: usize = 8
-  let mut tagEnd: usize = 0
-  let mut b: usize = 0
-  while b < 8 {
-    if u0[b] == u1[b] { if b < tagStart { tagStart = b } tagEnd = b + 1 }
-    b = b + 1
-  }
-  if tagEnd <= tagStart { return Option<ValueLayout>.none() }
-  // Silk may copy a whole word for a narrower discriminant, so the stable bytes can be wider
-  // than the tag. The variants' values are below 256: the lowest stable byte decides, and the
-  // rest of the first word must read zero for every variant (checked below), which makes a
-  // one-byte read correct whether the field is one byte with padding or a wider integer.
-  let width: usize = 1
-  let mut layout = ValueLayout { size: 16, tagOffset: usize.toU32(tagStart), tagWidth: usize.toU32(width), payloadOffset: 8,
-    tags: [u32.MAX; 18], heapLowest: u32.MAX, heapHighest: 0 }
-  // Each variant's field, read under both fills: they must agree, and differ between variants.
-  // Any address will do for the bits; nothing reads through it.
-  let mut cell: u64 = 0
-  let fake = unsafe Intrinsic.pointerReinterpret<*mut u64, *mut HeapHeader>(Pointer.fromMutRef<u64>(&mut cell))
-  let fakeAddress = usize.toU64(Pointer.address<HeapHeader>(fake))
-  let mut samples: [ValueBits; 16] = [ValueBits.undefined(); 16]
-  samples[0] = ValueBits.bigInt(fake)
-  samples[1] = ValueBits.symbol(fake)
-  samples[2] = ValueBits.string(fake)
-  samples[3] = ValueBits.rope(fake)
-  samples[4] = ValueBits.module(fake)
-  samples[5] = ValueBits.functionBytecode(fake)
-  samples[6] = ValueBits.object(fake)
-  samples[7] = ValueBits.int(7)
-  samples[8] = ValueBits.boolean(true)
-  samples[9] = ValueBits.null()
-  samples[10] = ValueBits.undefined()
-  samples[11] = ValueBits.uninitialized()
-  samples[12] = ValueBits.catchOffset(3)
-  samples[13] = ValueBits.exception()
-  samples[14] = ValueBits.shortBigInt(5)
-  samples[15] = ValueBits.float64(1.5)
-  let mut s: usize = 0
-  while s < 16 {
-    let value = samples[s]
-    let tag = value.tag()
-    let a = image(value, 0)
-    let c = image(value, 255)
-    let field = readField(&a, tagStart, width)
-    if field != readField(&c, tagStart, width) { return Option<ValueLayout>.none() }
-    let mut rest: usize = 0
-    while rest < 8 {
-      if rest != tagStart && rest >= tagStart && rest < tagEnd && (a[rest] != 0 || c[rest] != 0) { return Option<ValueLayout>.none() }
-      rest = rest + 1
-    }
-    let mut t: usize = 0
-    while t < TAG_COUNT { if layout.tags[t] == field { return Option<ValueLayout>.none() } t = t + 1 }
-    layout.tags[i32.toUsize(tag + TAG_BIAS)] = field
-    if s < 7 {
-      // A heap reference: its pointer is the payload word.
-      if readU64(&a, payload) != fakeAddress { return Option<ValueLayout>.none() }
-      if field < layout.heapLowest { layout.heapLowest = field }
-      if field > layout.heapHighest { layout.heapHighest = field }
-    }
-    s = s + 1
-  }
-  // Every field from lowest to highest must be a heap variant, so one range check decides.
-  if layout.heapHighest - layout.heapLowest != 6 { return Option<ValueLayout>.none() }
-  // A Bool's payload byte is 0 or 1; a Float64's payload is its bits.
-  let truth = image(ValueBits.boolean(true), 255)
-  if truth[payload] != 1 { return Option<ValueLayout>.none() }
-  let double = image(ValueBits.float64(1.5), 255)
-  if readU64(&double, payload) != 0x3ff8000000000000 { return Option<ValueLayout>.none() }
-  return Option<ValueLayout>.some(layout)
-}
-
-fn readField(bytes: &[u8; 32], at: usize, width: usize) -> u32 {
-  let mut value: u32 = 0
-  let mut i: usize = 0
-  while i < width { value = value | u32.shiftLeft(u8.toU32(bytes[at + i]), usize.toU32(i * 8)) i = i + 1 }
-  return value
-}
-fn readU32(bytes: &[u8; 32], at: usize) -> u32 { return readField(bytes, at, 4) }
-fn readU64(bytes: &[u8; 32], at: usize) -> u64 {
-  return u64.bitOr(u32.toU64(readField(bytes, at, 4)), u64.shiftLeft(u32.toU64(readField(bytes, at + 4, 4)), 32))
+  // Each kind's word as the engine writes it, and the second word the same.
+  if ValueBits.int(-7).word() != u64.bitOr(INT_WORD, 0xfffffff9) { return Option<ValueLayout>.none() }
+  if ValueBits.undefined().word() != UNDEFINED_WORD || ValueBits.boolean(true).word() != TRUE_WORD { return Option<ValueLayout>.none() }
+  if ValueBits.float64(1.5).word() != u64.wrappingAdd(0x3ff8000000000000, DOUBLE_WORD_BIAS) { return Option<ValueLayout>.none() }
+  let pair = ValueBits.int(5)
+  let words = unsafe Pointer.assumeMany<u64>(unsafe Intrinsic.pointerReinterpret<*const ValueBits, *const u64>(Pointer.fromRef<ValueBits>(&pair)))
+  if unsafe Pointer.read<u64>(unsafe Pointer.at<u64>(words, 1)) != pair.word() { return Option<ValueLayout>.none() }
+  return Option<ValueLayout>.some(ValueLayout { size: usize.toU32(size) })
 }

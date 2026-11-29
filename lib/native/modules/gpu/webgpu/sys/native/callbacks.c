@@ -3,17 +3,15 @@
 _Static_assert(WGPUFeatureName_ShaderModuleCompilationOptions == 0x0005002e,
                "Update resources.SHADER_MODULE_COMPILATION_OPTIONS for the pinned Dawn ABI");
 
-/* LIMITATION-4: Silk requires one callback invocation mode per declaration. */
-void silkWebgpuRegisterError(WGPUDeviceDescriptor *descriptor,
-                            WGPUUncapturedErrorCallback callback) {
-    descriptor->uncapturedErrorCallbackInfo.callback = callback;
-}
-
+/* Silk does not traverse through pointers to check descriptor-embedded callbacks;
+ * this single bridge receives both callbacks directly so Silk checks their distinct modes. */
 WGPUFuture silkWebgpuRequestDevice(WGPUAdapter adapter,
                                   WGPUDeviceDescriptor *descriptor,
                                   WGPUDeviceLostCallback lostCallback,
+                                  WGPUUncapturedErrorCallback errorCallback,
                                   WGPURequestDeviceCallbackInfo callbackInfo) {
     descriptor->deviceLostCallbackInfo.callback = lostCallback;
+    descriptor->uncapturedErrorCallbackInfo.callback = errorCallback;
     return wgpuAdapterRequestDevice(adapter, descriptor, callbackInfo);
 }
 

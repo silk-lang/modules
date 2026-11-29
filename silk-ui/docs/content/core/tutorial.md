@@ -13,7 +13,7 @@ Add a task, press **Focus**, and let the fifteen seconds run out. That is the fi
 | 1 | A list you can check off | Model, message, `update`, `view` |
 | 2 | A field to add tasks, and a count | Input, and what does not belong in the model |
 | 3 | A countdown | Subscriptions |
-| 4 | A log with the time of day | Commands and services |
+| 4 | A log with the time of day | Fibers and services |
 | 5 | A test of a whole session | Why the rules pay off |
 
 You do not need to have read anything else. If a step feels fast, each one links to the page that goes deeper.
@@ -50,15 +50,15 @@ And `view` says what the model looks like:
 
 Three things to notice in the view.
 
-- `row` is an ordinary function. There is no component system to learn: a piece of UI is a function that returns a `Node`.
-- `h.each` builds one node per task, and `h.keyed(task.id, ...)` tells the runtime which row is which, so a row keeps its identity when the list changes.
-- `Message.ClickedToggle { id: task.id }` is a value, built while drawing. Nothing runs when the view is built. If the user clicks, the runtime hands that value to `update`.
+- `row` is an ordinary function. There is no sub-component boilerplate to learn: a piece of UI is a function that returns a `Node<Message>`.
+- `h.each` builds one node per task, and `.key(task.id)` tells the runtime which row is which, so a row keeps its identity when the list changes.
+- `.onClick(Message.ClickedToggle { id: task.id })` stores a message value while drawing. Nothing runs when the view is built. If the user clicks, the runtime hands that value to `update`.
 
-The last piece is `init`, the model the program starts with:
+The last piece is `init`, the model the component starts with:
 
 ::source examples/src/focus/step1.silk "effect fn init"
 
-That is a complete program. Click a checkbox above: the message goes to `update`, `update` returns a model with that task flipped, and `view` draws it struck through.
+That is a complete component. Click a checkbox above: the message goes to `update`, `update` flips that task on `self`, and `view` draws it struck through.
 
 **The whole file at this point:**
 
@@ -78,17 +78,17 @@ Two more things can happen now: the text changed, and the user asked to add it.
 
 ::source examples/src/focus/step2.silk "pub union Message"
 
-The field shows `model.draft` and reports every change:
+The field shows `self.draft` and reports every change:
 
 ```silk
-h.input(
-  String.view(&model.draft),
-  &[
-    h.onInput(|value| Message.ChangedDraft { value: move value }),
-    h.onEnter(Message.SubmittedDraft),
-    ...
-  ],
-),
+h.input(String.view(&self.draft))
+  .testId("draft")
+  .label("New task")
+  .placeholder("What will you work on?")
+  .onInput(|value| Message.ChangedDraft { value: move value })
+  .onEnter(Message.SubmittedDraft)
+  .with(fieldLook<Message>)
+  .style(&[css.flexGrow(1.0)]),
 primary(h, "Add", Message.SubmittedDraft),
 ```
 
@@ -156,74 +156,71 @@ More on this: [Subscriptions](/core/subscriptions/).
 
 ::demo focus-4
 
-When a session ends, a line appears under the list with the time it ended. That needs the time of day, and here you hit a wall on purpose: `update` cannot read the clock. Its signature allows it to allocate memory and nothing else, and the compiler holds it to that.
+When a session ends, a line appears under the list with the time it ended. Reading the system clock is external I/O, so `update` does not block on it directly — its signature lets it update state and spawn work through `cx`.
 
-So `update` asks. It returns a **command** next to the model: a value that describes what it wants.
-
-::source examples/src/focus/step4.silk "pub union Command"
-
-In the `Ticked` branch, the end of a session now looks like this:
+In the `Ticked` branch, when `self.secondsLeft <= 0`, `update` marks the task finished and asks `cx` to spawn a fiber (`spawnStamp(&mut cx, move title)`):
 
 ```silk
-let title = run finish(&mut model, id)
-return run Next.with(move model, Command.StampSession { title: move title })
+let title = run finish(&mut self, id)
+spawnStamp(&mut cx, move title)
 ```
 
-The runtime takes the command and runs it. Running a command is the one place in the program that reaches outside:
+The spawned fiber runs outside the synchronous `update` turn and returns a `Message` when it completes:
 
-::source examples/src/focus/step4.silk "impl CommandSet"
+::source examples/src/focus/step4.silk "effect fn clockTask"
 
-`execute` gets the time and returns a message with it. That message goes to `update` like every other one:
+::source examples/src/focus/step4.silk "fn spawnStamp"
+
+`clockTask` reads the time and returns `Message.GotTime`. That message arrives back in `update` like every other one:
 
 ::source examples/src/focus/step4.silk "pub union Message"
 
 ```silk
 Message.GotTime { title, minutes } => {
-  run model.log.append(Entry { title: move title, minutes: minutes })
+  run self.log.append(Entry { title: move title, minutes: minutes })
 }
 ```
 
-So a command is a round trip: `update` returns a request, the runtime does the work, and the answer comes back as a message. A command always ends in a message.
+So a fiber is an async round trip: `update` spawns a task on `cx`, the runtime drives it, and its return value comes back to `update` as a message.
 
 ### Who has a clock?
 
-`execute` does not call the system clock either. It calls `Clock.minutes()`, and `Clock` is a **service**: a small interface the program declares and somebody else implements.
+`clockTask` calls `Clock.minutes()`, and `Clock` is a **service** declared right in `step4.silk`:
 
 ::source examples/src/focus/step4.silk "pub service Clock"
 
-Whoever starts the program provides it. In this page, the clock is three lines that call the browser's `Date`. In a native app it would read the system clock. In the test in the next step it always says 14:32.
+`spawnStamp` checks `cx.tryGet<ClockEnv>()` on `FiberScheduler`. In normal runs (`osClockTask`), it falls back to the standard library's `OsSystemClock` (`SystemClock.now()`). In the test in the next step, the test registers a `ClockEnv` that always returns `872` (14:32).
 
 | Piece | Knows about the outside world? |
 | --- | --- |
-| `update`, `view`, `subscriptions` | No. Plain functions of their arguments |
-| `Command` | No. It is data that describes a wish |
-| `execute` | Only through services it names |
-| The service's implementation | Yes. This is the only code that differs per platform |
+| `update`, `view`, `subscriptions` | No. Pure UI state transitions and declarations |
+| `clockTask` | Only through the `Clock` service |
+| `ClockEnv` / `OsSystemClock` | Yes. Hosts or tests swap this capability without touching `Focus` |
 
-This is the same shape you would use to save the tasks to disk or to fetch them from a server: a `Store` service with `load` and `save`, a `Command.Save`, and a `Message.Loaded` that brings the answer back.
+This is the same shape you would use to save tasks to disk or fetch them from a server: a `Store` service with `load` and `save`, a fiber spawned on `cx`, and a `Message.Loaded` that brings the answer back.
 
 **The whole file at this point:**
 
 ::source examples/src/focus/step4.silk
 
-More on this: [Commands](/core/commands/).
+More on this: [Fibers and services](/core/commands/).
 
 ## Step 5: test a whole session
 
-Everything so far had a purpose beyond tidiness. Because the model is the only state, messages are the only input, and the world is behind a service, you can run the whole app in a test, with no window, in milliseconds.
+Everything so far had a purpose beyond tidiness. Because `Focus` holds all state, messages are the only input, and the clock sits behind `ClockEnv`, you can run the whole app in a test, with no window, in milliseconds.
 
 ::source tests/src/focus.silk
 
 Read `sessionBody` as a script of what a user would do:
 
-1. `program.make` builds the same program the demo runs, and `app.start` runs `init`.
-2. `app.send(...)` delivers a message as if the view had sent it. `drain` lets the loop run until it is idle.
-3. `tick` moves time forward. Fifteen ticks are a whole session, and they take no real time at all.
-4. `app.model.value` is the model. The test reads it directly.
+1. `FiberScheduler.makeInlineForClock<VirtualClock>(&mut clock)` creates a deterministic inline scheduler, installs `ClockEnv.make(Stopped { minutes: 872 })`, and `Runtime.mountWithScheduler<Focus, Message>(move sched)` mounts `Focus`. `rt.start(&mut page)` runs `init`.
+2. `rt.sendRoot<Focus, Message>(...)` queues a message as if the view had sent it. `settleAll` runs `rt.turn` until idle.
+3. `clock.advanceNanos(1000000000)` + `rt.turn(&mut page, &mut clock)` moves virtual time forward one second per iteration. Fifteen steps are a whole session, and they take no real time at all.
+4. `focusSummary(&rt)` reads the model through `rt.withRootModel<Focus, Message, FocusSummary>(...)`.
 
-And `Stopped` is the clock. The test provides it the same way the page provides its real one, so the log's time is known in advance: 872 minutes after midnight, which is 14:32.
+And `Stopped` is the test clock: 872 minutes after midnight is 14:32.
 
-Notice what the test checks that would be hard to check by hand: after the session, `app.nextDeadline()` is empty. The timer really did stop.
+Notice what the test checks that would be hard to check by hand: after the session, `rt.nextDeadline().isNone()` is true. The timer really did stop.
 
 More on this: [Testing](/core/testing/).
 
@@ -231,14 +228,14 @@ More on this: [Testing](/core/testing/).
 
 | Concept | Where it showed up |
 | --- | --- |
-| Model | Tasks, draft, focused task, seconds left, log |
-| Messages | Three from the view, one from a timer, one from a command |
-| `update` | One `match` with every behavior of the app |
+| Model | `Focus`: tasks, draft, focused task, seconds left, log |
+| Messages | Three from the view, one from a timer, one from a fiber |
+| `update` | One `match` with every state transition and fiber spawn |
 | `view` | Functions of the model, with `row` and `logged` as helpers |
-| Derived data | `open(model)`, never stored |
+| Derived data | `open(self)`, never stored |
 | Subscription | A timer that exists exactly while a task is focused |
-| Command | `StampSession`, a request returned from `update` |
-| Service | `Clock`, real in the page and fixed in the test |
+| Fiber | `spawnStamp(&mut cx, move title)` spawned from `update` |
+| Service | `Clock` / `ClockEnv`, `OsSystemClock` by default and fixed in the test |
 | Test | A full session with no screen |
 
 The order you added things in is also a good order to design in: state first, then what can happen, then what it looks like, then how the world gets in. [Thinking in Silk UI](/core/thinking/) turns that into a method.
@@ -251,5 +248,5 @@ Changes to try, from easy to hard. Each one is a small edit if you ask the same 
 2. **Pause and resume.** Does this need new state, or only a new message? What does `subscriptions` look at now?
 3. **Session length.** Let the user choose between 15 and 25 minutes. Where does the choice live?
 4. **Hide finished tasks.** A toggle and a filter in the view. Should the filtered list be stored?
-5. **Remember the tasks.** Add a `Store` service with `load` and `save`. `init` can return a command too, so loading starts with the program.
+5. **Remember the tasks.** Add a `Store` service with `load` and `save`. Spawn a load fiber from `init` via `cx.spawn`, and spawn save fibers from `update`.
 6. **Put the filter in the address.** `/open` shows open tasks only. [Routing](/core/routing/) shows how the address becomes a message.

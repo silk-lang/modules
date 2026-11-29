@@ -1,17 +1,25 @@
 //! Isolated DevTools window-group host (`DEVTOOLS_GROUP`).
 //!
-//! Runs the in-process DevTools `UiTree` and `Runtime<Devtools, Message, Command>` on its own
+//! Runs the in-process DevTools `UiTree` and Loom [`Runtime`] on its own
 //! dedicated group thread, talking to the inspected application over an asynchronous
 //! `MemoryChannel` woken via `Waiter` and `appWake.nudge()`. A stalled primary app never freezes
 //! DevTools input, scrolling, or window closing.
-import devtools { Devtools, Message, Command, FONT, MONO }
+import devtools {
+  Devtools,
+  Message,
+  Command,
+  configureRuntime,
+  hasPendingCommands,
+  takePendingCommand,
+  FONT,
+  MONO
+}
 import embedded { shortcut }
-import theme { UI_FAMILIES, MONO_FAMILIES }
+import theme { Look, UI_FAMILIES, MONO_FAMILIES }
 import link { Link, Requests }
 import remote { ViewHost, isViewBatch }
-import loom.app { Perform }
-import loom.runtime { Runtime, pump, drain, tick }
-import loom.ui { ROOT_ID }
+import loom.runtime { Runtime }
+import loom.lib { ROOT_ID }
 import loom_tree.lib { frame }
 import ui_inspect_server.channel { Channel, MemoryChannel }
 import ui_transport.wake { Waiter }
@@ -49,6 +57,7 @@ import window.event { Event, Key, Modifiers }
 import window.keys { KeyCode }
 import window.types { WindowError, WindowId }
 import silk.collections.list { List }
+import silk.concurrency.scheduler { TaskIdExhaustedError }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
 import silk.core.result { Result }
@@ -59,14 +68,17 @@ import silk.json.value { Json, Value }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.f32
 import silk.num.f64
+import silk.num.i64
 import silk.num.u32
 import silk.num.u64
 import silk.system.host_input { HostInput, HostInputError }
+import silk.system.monotonic_clock { MonotonicClock }
 import silk.text.string { String }
 
 static if Intrinsic.targetArchitecture() != "wasm32" {
   import font_collection.system as fontFiles
   import font_collection.system { Options as FontOptions }
+  import silk.system.monotonic_clock_native { OsMonotonicClock }
 
   static if Intrinsic.targetOperatingSystem() == "windows" {
     import silk.platform.windows.host_input { WindowsHostInput }
@@ -323,41 +335,6 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     }
   }
 
-  /// Placeholder `Link` used during message pumping so deferred `Command`s run with `GroupLink`.
-  struct IdleLink {}
-
-  impl Link for IdleLink {
-    effect fn request(self: &mut Self, line: string, reply: &mut String) -> bool
-      ! OutOfMemoryError
-      ? &mut Allocator {
-      drop line
-      reply.clear()
-      run reply.append("not now")
-      return false
-    }
-
-    effect fn notify(self: &mut Self, line: string) -> bool
-      ! OutOfMemoryError
-      ? &mut Allocator {
-      drop line
-      return false
-    }
-
-    effect fn ask(self: &mut Self, line: string) -> u64
-      ! OutOfMemoryError
-      ? &mut Allocator {
-      drop line
-      return 0
-    }
-
-    effect fn take(self: &mut Self, out: &mut List<String>) -> bool
-      ! OutOfMemoryError
-      ? &mut Allocator {
-      drop out
-      return true
-    }
-  }
-
   struct OpenSession<'f> {
     window: WindowId,
     surface: u32,
@@ -369,7 +346,8 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     commitEpoch: u64,
     consumedInputSeq: u64,
     tree: UiTree<'f>,
-    runtime: Runtime<Devtools, Message, Command>,
+    runtime: Runtime,
+    monoClock: OsMonotonicClock,
     numbering: Requests,
     views: ViewHost,
   }
@@ -425,9 +403,8 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
   effect fn openWindowSession<'f>(
     ctx: &SecondaryGroupContext,
     fonts: &'f FontCollection,
-    now: f64,
   ) -> Option<OpenSession<'f>>
-    ! TreeError | OutOfMemoryError
+    ! TreeError | OutOfMemoryError | TaskIdExhaustedError
     ? &mut Allocator {
     let opened = run Effect.result(
       ctx.platform.openWindow("Silk devtools", DEVTOOLS_WIDTH, DEVTOOLS_HEIGHT, true),
@@ -450,11 +427,11 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     run batch.fontFamily(FONT, UI_FAMILIES)
     run batch.fontFamily(MONO, MONO_FAMILIES)
     run tree.apply(run batch.take())
-    let model = run Devtools.make("this process")
-    let mut runtime = Runtime<Devtools, Message, Command>.make(move model)
-    runtime.deferCommands()
-    run runtime.start(&mut tree, now)
-    runtime.send(Message.Refresh)
+    let mut monoClock = OsMonotonicClock.make()
+    let mut runtime = run Runtime.mount<Devtools, Message, OsMonotonicClock>(&mut monoClock)
+    run configureRuntime(&mut runtime, "this process", Look { ui: FONT, mono: MONO }, 0.0)
+    run runtime.start(&mut tree)
+    drop runtime.sendRoot<Devtools, Message>(Message.Refresh)
     run reportWindow(&mut tree, &Event.Resized { window: window, size: size, scaleFactor: scale })
     run reportWindow(&mut tree, &Event.ScaleFactorChanged { window: window, scaleFactor: scale })
     return Option<OpenSession<'f>>.some(
@@ -470,6 +447,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
         consumedInputSeq: 0,
         tree: move tree,
         runtime: move runtime,
+        monoClock: move monoClock,
         numbering: Requests.make(),
         views: ViewHost.make(),
       },
@@ -503,22 +481,21 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     session: &mut OpenSession<'f>,
     input: Input,
   ) -> ()
-    ! TreeError | OutOfMemoryError
+    ! TreeError | OutOfMemoryError | TaskIdExhaustedError
     ? &mut Allocator {
-    let mut idle = IdleLink {}
     run session.tree.begin(&input)
     run session.views.intercept(&mut session.tree.events)
-    drop run pump(&mut session.runtime, &mut session.tree) |> Effect.provideMut<Link>(&mut idle)
+    run session.runtime.turn(&mut session.tree, &mut session.monoClock)
     run session.tree.finish(move input, false)
     run session.views.intercept(&mut session.tree.events)
-    drop run pump(&mut session.runtime, &mut session.tree) |> Effect.provideMut<Link>(&mut idle)
+    run session.runtime.turn(&mut session.tree, &mut session.monoClock)
     while let Option<Input>.Some { value: next } = session.tree.takeFollowUp() {
       run session.tree.begin(&next)
       run session.views.intercept(&mut session.tree.events)
-      drop run pump(&mut session.runtime, &mut session.tree) |> Effect.provideMut<Link>(&mut idle)
+      run session.runtime.turn(&mut session.tree, &mut session.monoClock)
       run session.tree.finish(move next, false)
       run session.views.intercept(&mut session.tree.events)
-      drop run pump(&mut session.runtime, &mut session.tree) |> Effect.provideMut<Link>(&mut idle)
+      run session.runtime.turn(&mut session.tree, &mut session.monoClock)
     }
   }
 
@@ -528,32 +505,28 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     appWake: &Nudge,
     session: &mut OpenSession<'f>,
   ) -> ()
-    ! TreeError | OutOfMemoryError
+    ! TreeError | OutOfMemoryError | TaskIdExhaustedError
     ? &mut Allocator {
-    let mut idle = IdleLink {}
     let mut rounds: u32 = 0
     while rounds < 8 && !ctx.stop.isStopped() {
-      drop run drain(&mut session.runtime, &mut session.tree)
-        |> Effect.provideMut<Link>(&mut idle)
-      if session.runtime.deferred() == 0 {
+      run session.runtime.turn(&mut session.tree, &mut session.monoClock)
+      if !hasPendingCommands(&session.runtime) {
         break
       }
-      while session.runtime.deferred() != 0 && !ctx.stop.isStopped() {
-        let command = session.runtime.takeDeferred()
-        let mut link = GroupLink<'_, 'f> {
-          tree: &mut session.tree,
-          client: &mut channel,
-          appWake: appWake,
-          numbering: &mut session.numbering,
-          views: &mut session.views,
-          waiter: &ctx.waiter,
-          stop: &ctx.stop,
+      while hasPendingCommands(&session.runtime) && !ctx.stop.isStopped() {
+        if let Option<Command>.Some { value: command } = takePendingCommand(&mut session.runtime) {
+          let mut link = GroupLink<'_, 'f> {
+            tree: &mut session.tree,
+            client: &mut channel,
+            appWake: appWake,
+            numbering: &mut session.numbering,
+            views: &mut session.views,
+            waiter: &ctx.waiter,
+            stop: &ctx.stop,
+          }
+          let message = run command.perform() |> Effect.provideMut<Link>(&mut link)
+          drop session.runtime.sendRoot<Devtools, Message>(move message)
         }
-        let message = run Perform<Message, OutOfMemoryError ? &mut Link | &mut Allocator>.perform(
-          move command,
-        )
-          |> Effect.provideMut<Link>(&mut link)
-        session.runtime.send(move message)
       }
       rounds = rounds + 1
     }
@@ -567,7 +540,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     openAtStart: bool,
     fonts: &'f FontCollection,
   ) -> i32
-    ! TreeError | OutOfMemoryError
+    ! TreeError | OutOfMemoryError | TaskIdExhaustedError
     ? &mut Allocator {
     let mut ctx = move ctx
     let mut channel = move channel
@@ -582,8 +555,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
       drop run ctx.rx.drain(&mut inbox, 0)
 
       if wantedOpen && session.isNone() {
-        let now = (run seconds(&mut clock)) - started
-        session = run openWindowSession(&ctx, fonts, now)
+        session = run openWindowSession(&ctx, fonts)
         if session.isNone() {
           wantedOpen = false
         }
@@ -691,8 +663,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
           run closeWindowSession(&ctx, &mut channel, &appWake, move closing)
         }
       } else if session.isNone() {
-        let now = (run seconds(&mut clock)) - started
-        session = run openWindowSession(&ctx, fonts, now)
+        session = run openWindowSession(&ctx, fonts)
         if session.isNone() {
           wantedOpen = false
         }
@@ -701,11 +672,9 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
       if let Option<OpenSession<'f>>.Some { value: cur } = &mut session {
         let now = (run seconds(&mut clock)) - started
         if channel.pending() {
-          cur.runtime.send(Message.Pull)
+          drop cur.runtime.sendRoot<Devtools, Message>(Message.Pull)
         }
-        let mut idle = IdleLink {}
-        drop run pump(&mut cur.runtime, &mut cur.tree) |> Effect.provideMut<Link>(&mut idle)
-        run tick(&mut cur.runtime, &mut cur.tree, now, false) |> Effect.provideMut<Link>(&mut idle)
+        run cur.runtime.turn(&mut cur.tree, &mut cur.monoClock)
         run settleSession(&ctx, &mut channel, &appWake, &mut cur)
         if cur.surfaceReady && (cur.tree.needsFrame() || cur.drawn == 0) {
           let w = f64.toF32(cur.width)
@@ -713,7 +682,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
           let s = f64.toF32(cur.scale)
           if w > 0.0 && h > 0.0 && s > 0.0 {
             let fi = FrameInput { width: w, height: h, scale: s, time: now }
-            run frame(&mut cur.runtime, &mut cur.tree, fi) |> Effect.provideMut<Link>(&mut idle)
+            run frame<OsMonotonicClock>(&mut cur.runtime, &mut cur.tree, &mut cur.monoClock, fi)
             run settleSession(&ctx, &mut channel, &appWake, &mut cur)
             cur.commitEpoch = cur.commitEpoch + 1
             let immediate = cur.drawn == 0
@@ -750,18 +719,21 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
       if channel.pending() {
         continue
       }
-      match &session {
+      match &mut session {
         Option<OpenSession<'f>>.Some { value: cur } => {
           match cur.runtime.nextDeadline() {
-            Option<f64>.Some { value: due } => {
-              let now = (run seconds(&mut clock)) - started
-              let remaining = due - now
-              if remaining > 0.0 {
-                let nanos = f64.toU64(f64.floor(remaining * 1000000000.0))
-                drop ctx.waiter.waitTimeout(if nanos > 0 { nanos } else { 1000000 })
+            Option<u64>.Some { value: dueNanos } => {
+              let nowMark = run MonotonicClock.now()
+                |> Effect.provideMut<MonotonicClock>(&mut cur.monoClock)
+              let d = nowMark.sinceOrigin()
+              let nowNanos = i64.toU64(d.wholeSeconds()) * 1000000000
+                + u32.toU64(d.subsecondNanoseconds())
+              if dueNanos > nowNanos {
+                let remaining = dueNanos - nowNanos
+                drop ctx.waiter.waitTimeout(if remaining > 0 { remaining } else { 1000000 })
               }
             }
-            Option<f64>.None => {
+            Option<u64>.None => {
               ctx.waiter.wait()
             }
           }
@@ -788,7 +760,7 @@ static if Intrinsic.targetArchitecture() != "wasm32" {
     appWake: Nudge,
     openAtStart: bool,
   ) -> i32
-    ! TreeError | OutOfMemoryError
+    ! TreeError | OutOfMemoryError | TaskIdExhaustedError
     ? &mut Allocator {
     let fonts = run systemFonts()
     return run devtoolsRun(move ctx, move channel, move appWake, openAtStart, &fonts)

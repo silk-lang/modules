@@ -52,28 +52,29 @@ pub union Message {
   Output { bytes: Bytes },
 }
 
-// update
+// update (inside Component.update)
 match move message {
-  Message.Term { message } => run model.view.update(move message)
-  Message.Output { bytes } => run model.view.write(bytes.asSlice())
+  Message.Term { message } => run self.view.update(move message)
+  Message.Output { bytes } => run self.view.write(bytes.asSlice())
 }
-let mut out = model.view.take()
+let mut out = self.view.take()
 while out.length() > 0 {
   match out.remove(0) {
     Outgoing.Send { bytes } => ...      // to the program: keys, paste, mouse, replies
     Outgoing.Resize { columns, rows } => ...  // to the PTY
-    Outgoing.Copy { text } => ...       // to the clipboard (Shell.copy)
-    Outgoing.Title { text } => ...      // the program set its title
+    Outgoing.Copy { text } => ...       // to the clipboard (Shell.copy via cx.perform)
+    Outgoing.Title { text } => ...      // the program set its title (Shell.setTitle)
   }
 }
 
-// view
-h.map(|inner: &Document<TerminalMessage>| model.view.view(inner), |message| Message.Term { message: move message })
+// view (inside Component.view, using View<Message>)
+self.view.viewWith(h, |message| Message.Term { message: move message })
 ```
 
 The view fills its parent, measures a cell of the font you give it (`Options.font`, a
 monospace family id), and resizes the grid to fit. While a dragged selection scrolls past an
-edge, `autoscrolling()` is true: send `TerminalMessage.Ticked` about every 50 ms meanwhile.
+edge, `autoscrolling()` is true: declare `subs.every("autoscroll", 50000000, || ...)` in
+`Component.subscriptions` to send `TerminalMessage.Ticked` about every 50 ms meanwhile.
 
 What a person can do, as in a terminal on the web:
 

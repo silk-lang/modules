@@ -14,10 +14,10 @@ Click a plan, then move the pointer over the others. Use Tab and the focus ring 
 
 ## Declarations
 
-A style is a list of declarations. Each one is a function named after its CSS property.
+A style is a list of declarations passed to `.style(...)`. Each declaration is a function named after its CSS property.
 
 ```silk
-h.style(
+h.box().style(
   &[
     css.padding(px(14.0)),
     css.borderWidth(px(1.0)),
@@ -30,7 +30,7 @@ h.style(
 
 Lengths are built with `px(14.0)` and `percent(100.0)`. Keywords are enums, such as `BorderStyle.Solid` and `Align.Center`, so a misspelled value does not compile.
 
-A node may have several `h.style` attributes. They apply in order, and the last declaration of a property wins. That is how the card gets a base look first and its chosen look after.
+A node may chain several `.style(...)` calls. They apply in order, and the last declaration of a property wins. That is how the card gets a base look first and its chosen look after.
 
 ## Styles that depend on the model
 
@@ -44,16 +44,16 @@ There are no class names to toggle. A style that depends on the model is an `if`
 
 Hover, press and focus are not in your model, and should not be. Nobody wants a message for every pointer move.
 
-| Attribute | The look while |
+| Method | The look while |
 | --- | --- |
-| `h.hover` | The pointer is over the node |
-| `h.active` | The node is being pressed |
-| `h.focused` | The node has focus |
-| `h.focusVisible` | The node has focus from the keyboard |
+| `.hover(&[...])` | The pointer is over the node |
+| `.active(&[...])` | The node is being pressed |
+| `.focused(&[...])` | The node has focus |
+| `.focusVisible(&[...])` | The node has focus from the keyboard |
 
 The node switches between these looks by itself. The model never hears of it, and `view` is not called.
 
-`h.transition("border-color 150ms ease")` eases the change, with the syntax of the CSS `transition` property. A style can also set `transition` and `animation` as CSS does. `h.starting` is the look a node transitions from when it first shows, as CSS `@starting-style`, which is how a popup fades in.
+`.transition("border-color 150ms ease")` eases the change, with the syntax of the CSS `transition` property. A style can also set `transition` and `animation` as CSS does. `.starting(&[...])` is the look a node transitions from when it first shows, as CSS `@starting-style`, which is how a popup fades in.
 
 `transform`, `translate`, `rotate`, `scale` and `transform-origin` move, turn and scale a node as CSS does, in 2D or 3D with `perspective`. Layout does not change: the node draws, takes pointers and reports `getBoundingClientRect` where it shows. They transition and animate like any other property, and a `linear()` easing can take stops, such as `linear(0, 1.2 60%, 1)` for an overshoot.
 
@@ -79,15 +79,15 @@ A design system in Silk UI is a module of functions. This is the one the example
 
 ::source examples/src/core/look.silk
 
-`buttonLook` returns an `Attr`. `h.attrs` joins several attributes into one, so a look can be a base style plus its hover, press and focus variants, and still be one value to pass around.
+`buttonLook` and `fieldLook` take a `Node<M>`, chain base styles and interaction variants (`.hover`, `.active`, `.focused`, `.focusVisible`), and return the updated `Node<M>`. Callers apply a reusable transform with `.with(fieldLook<Message>)` or wrap `h.button(label).onClick(move message)` directly.
 
-The functions are generic over the message type `M`, which is why any program can use them.
+The functions are generic over the message type `M`, which is why any component can use them.
 
 ## Recap
 
-- Styles are CSS properties written as values, in `h.style`.
-- A style that depends on your data is an `if`. A style that depends on the pointer or focus is a variant: `h.hover`, `h.active`, `h.focusVisible`.
-- Share a look by writing a function that returns an `Attr`.
+- Styles are CSS properties written as values, in `.style(&[...])`.
+- A style that depends on your data is an `if`. A style that depends on the pointer or focus is a variant: `.hover`, `.active`, `.focusVisible`.
+- Share a look by writing a `fn(Node<M>) -> Node<M>` helper used with `.with(...)`.
 - `css.raw` passes any CSS through when there is no helper for it.
 
 Next: [Stylesheets](/core/stylesheets/).

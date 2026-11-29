@@ -1,0 +1,2067 @@
+//! L0(a): type-erased component instances behind `any Instance`, `Emit<O>` sinks, pending children,
+//! keyed reconciliation, single-move `propsChanged`, and `ContractTag` `sendTo` routing.
+
+import same { same }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.core.effect { Effect }
+import silk.collections.list { List }
+import silk.mem.layout { Layout }
+import silk.core.option { Option }
+import silk.core.ownership { Drop }
+import silk.mem.pointer { Pointer }
+import silk.mem.raw_buffer { RawBuffer }
+import silk.core.reflect { Reflect, TypeId }
+import silk.core.result { Result }
+import silk.mem.shared { Shared }
+import silk.text.string { String }
+import silk.testing.testing { AssertionError, Testing }
+import silk.num.usize
+
+// ---------------------------------------------------------------------------
+// Erased heap value box (`TypeId` guarded, Drop-safe, no `Box<any I>` needed)
+// ---------------------------------------------------------------------------
+
+fn staticAnchor() -> &'static [u8] {
+  return String.utf8Bytes("loom-l0-erased-anchor")
+}
+
+/// Type-erased owned heap storage slot guarded by `TypeId`.
+pub struct RawSlot {
+  storage: Intrinsic.RawBuffer<u8>,
+  ptr: ?*mut u8,
+  alive: bool,
+  typeId: TypeId,
+  dropFn: extern "C" fn(?*mut u8) -> (),
+}
+
+pub export "C" fn dropTypedC<T>(raw: ?*mut u8) -> () {
+  let present = unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(raw)
+  unsafe {
+    let typed = Pointer.castMut<u8, T>(present)
+    Pointer.dropInPlace<T>(typed)
+  }
+  return ()
+}
+
+impl Drop for RawSlot {
+  fn drop(self: &mut Self) -> () {
+    if self.alive {
+      self.alive = false
+      let f = self.dropFn
+      unsafe f(self.ptr)
+    }
+    return ()
+  }
+}
+
+pub effect fn makeRawSlot<T>(value: T) -> RawSlot ! OutOfMemoryError ? &mut Allocator {
+  let natural = Layout.of<T>()
+  let mut allocBytes = natural.bytes
+  if allocBytes == 0 {
+    allocBytes = 1
+  }
+  let layout = Layout { bytes: allocBytes, alignment: natural.alignment }
+  let allocation = run Allocator.allocate(move layout)
+  let mut buffer = unsafe RawBuffer.from<u8>(move allocation, allocBytes)
+  let sl = unsafe RawBuffer.viewMut<u8>(&mut buffer, 0, allocBytes)
+  let rawPtr = match move Pointer.nonNullManyMut<u8>(Pointer.fromMutSlice<u8>(move sl)) {
+    Option<[*]mut u8>.Some { value: first } => unsafe Pointer.atMut<u8>(first, 0)
+    Option<[*]mut u8>.None => Intrinsic.trap("RawSlot: allocator returned null slice")
+  }
+  unsafe {
+    let typed = Pointer.castMut<u8, T>(rawPtr)
+    Pointer.put<T>(typed, move value)
+  }
+  let nullablePtr = unsafe Intrinsic.pointerRequalify<*mut u8, ?*mut u8>(rawPtr)
+  let dropCallback: extern "C" fn(?*mut u8) -> () = dropTypedC<T>
+  return RawSlot {
+    storage: move buffer,
+    ptr: nullablePtr,
+    alive: true,
+    typeId: Reflect.typeId<T>(),
+    dropFn: dropCallback,
+  }
+}
+
+fn takeRawSlot<T>(mut slot: RawSlot) -> T {
+  let expected = Reflect.typeId<T>()
+  if &slot.typeId != &expected {
+    drop slot
+    return Intrinsic.trap("RawSlot.take: TypeId mismatch")
+  }
+  slot.alive = false
+  unsafe {
+    let present = Intrinsic.pointerRequalify<?*mut u8, *mut u8>(slot.ptr)
+    let typed = Pointer.castMut<u8, T>(present)
+    let out = Pointer.take<T>(typed)
+    drop slot
+    return move out
+  }
+  drop slot
+  return Intrinsic.trap("unreachable")
+}
+
+fn borrowRawSlot<'a, T>(slot: &'a RawSlot) -> &'a T {
+  let expected = Reflect.typeId<T>()
+  if &slot.typeId != &expected {
+    return Intrinsic.trap("RawSlot.borrow: TypeId mismatch")
+  }
+  unsafe {
+    let present = Intrinsic.pointerRequalify<?*mut u8, *mut u8>(slot.ptr)
+    let constPtr = Intrinsic.pointerRequalify<*mut u8, *const u8>(present)
+    let typed = Pointer.cast<u8, T>(constPtr)
+    return Pointer.borrow<'a, RawSlot, T>(slot, typed)
+  }
+  return Intrinsic.trap("unreachable")
+}
+
+pub fn borrowRawStatic<T>(slot: &RawSlot) -> &'static T {
+  let expected = Reflect.typeId<T>()
+  if &slot.typeId == &expected {
+    unsafe {
+      let present = Intrinsic.pointerRequalify<?*mut u8, *mut u8>(slot.ptr)
+      let constPtr = Intrinsic.pointerRequalify<*mut u8, *const u8>(present)
+      let typed = Pointer.cast<u8, T>(constPtr)
+      return Pointer.borrow(&staticAnchor()[0], typed)
+    }
+  }
+  return Intrinsic.trap("RawSlot.borrowStatic: TypeId mismatch")
+}
+
+// ---------------------------------------------------------------------------
+// Emit<O> sink + Instance inbox
+// ---------------------------------------------------------------------------
+
+/// Erased output sink interface stored on a child's `Record` without knowing parent message `PM`.
+pub interface Emit<O> {
+  fn emit(self: &Self, out: O) -> ()
+}
+
+struct InboxState<M> {
+  live: bool,
+  queue: List<M>,
+}
+
+/// Shared inbox handle owned by an instance record and cloned into `Emit<O>` sinks / `Cx`.
+pub struct Inbox<M> {
+  state: Shared<InboxState<M>>,
+}
+
+impl<M> Inbox<M> {
+  pub effect fn make() -> Inbox<M> ! OutOfMemoryError ? &mut Allocator {
+    return Inbox<M> {
+      state: run Shared<InboxState<M>>.make(InboxState<M> {
+        live: true,
+        queue: List<M>.make(),
+      }),
+    }
+  }
+
+  pub fn clone(self: &Self) -> Inbox<M> {
+    return Inbox<M> { state: Shared<InboxState<M>>.clone(&self.state) }
+  }
+
+  pub fn post(self: &Self, msg: M) -> () {
+    let takenOpt = Shared<InboxState<M>>.withMut<Option<List<M>>>(
+      &self.state,
+      |st: &mut InboxState<M>| -> Option<List<M>> {
+        if !st.live {
+          return Option<List<M>>.None
+        }
+        return Option<List<M>>.Some { value: Intrinsic.replace(st.queue, List<M>.make()) }
+      },
+    )
+    match move takenOpt {
+      Option<List<M>>.Some { value } => {
+        let mut q = move value
+        let mut allocator = Allocator.systemAllocatorProvider()
+        let res = run Effect.result(
+          List<M>.append(&mut q, move msg) |> Effect.provideMut<Allocator>(&mut allocator),
+        )
+        match move res {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { error } => {
+            drop error
+            Intrinsic.trap("Inbox.post: OutOfMemoryError")
+          }
+        }
+        Shared<InboxState<M>>.withMut<()>(
+          &self.state,
+          |st: &mut InboxState<M>| -> () {
+            if st.live {
+              st.queue = move q
+            }
+            return ()
+          },
+        )
+      }
+      Option<List<M>>.None => {}
+    }
+    return ()
+  }
+
+  pub fn close(self: &Self) -> () {
+    Shared.withMut(&self.state, |st: &mut InboxState<M>| -> () {
+      st.live = false
+      List<M>.clear(&mut st.queue)
+      return ()
+    })
+    return ()
+  }
+
+  pub fn drain(self: &Self) -> List<M> {
+    let mut taken = List<M>.make()
+    Shared.withMut(&self.state, |st: &mut InboxState<M>| -> () {
+      taken = Intrinsic.replace(st.queue, List<M>.make())
+      return ()
+    })
+    return move taken
+  }
+}
+
+struct Sink<O: 'static, PM: 'static, F: 'static> {
+  inbox: Inbox<PM>,
+  mapper: F,
+}
+
+impl<O, PM, F: fn<'static>(O) -> PM> Emit<O> for Sink<O, PM, F> {
+  fn emit(self: &Self, out: O) -> () {
+    let mapped = (self.mapper)(move out)
+    self.inbox.post(move mapped)
+    return ()
+  }
+}
+
+struct StateSink<S: 'static, O: 'static, PM: 'static, F: 'static> {
+  inbox: Inbox<PM>,
+  state: S,
+  mapper: F,
+}
+
+impl<S, O, PM, F: fn<'static>(&S, O) -> PM> Emit<O> for StateSink<S, O, PM, F> {
+  fn emit(self: &Self, out: O) -> () {
+    let mapped = (self.mapper)(&self.state, move out)
+    self.inbox.post(move mapped)
+    return ()
+  }
+}
+
+/// Owned erased `Emit<O>` stored inside `InstanceHandle`.
+pub struct OwnedEmit<O: 'static> {
+  slot: RawSlot,
+  emitRef: &'static any Emit<O>,
+}
+
+impl<O: 'static> OwnedEmit<O> {
+  pub effect fn make<PM: 'static, F: 'static + fn<'static>(O) -> PM>(inbox: Inbox<PM>, mapper: F) -> OwnedEmit<O>
+  ! OutOfMemoryError ? &mut Allocator {
+    let slot = run makeRawSlot<Sink<O, PM, F>>(Sink<O, PM, F> {
+      inbox: move inbox,
+      mapper: move mapper,
+    })
+    let typedRef: &'static Sink<O, PM, F> = borrowRawStatic<Sink<O, PM, F>>(&slot)
+    let emitRef: &'static any Emit<O> = typedRef
+    return OwnedEmit<O> {
+      slot: move slot,
+      emitRef: emitRef,
+    }
+  }
+
+  pub effect fn makeWith<S: 'static, PM: 'static, F: 'static + fn<'static>(&S, O) -> PM>(
+    inbox: Inbox<PM>,
+    state: S,
+    mapper: F,
+  ) -> OwnedEmit<O> ! OutOfMemoryError ? &mut Allocator {
+    let slot = run makeRawSlot<StateSink<S, O, PM, F>>(StateSink<S, O, PM, F> {
+      inbox: move inbox,
+      state: move state,
+      mapper: move mapper,
+    })
+    let typedRef: &'static StateSink<S, O, PM, F> = borrowRawStatic<StateSink<S, O, PM, F>>(&slot)
+    let emitRef: &'static any Emit<O> = typedRef
+    return OwnedEmit<O> {
+      slot: move slot,
+      emitRef: emitRef,
+    }
+  }
+
+  pub fn send(self: &Self, out: O) -> () {
+    self.emitRef.emit(move out)
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Component contract, AncestorChain, Cx, and ViewBuilder
+// ---------------------------------------------------------------------------
+
+/// Contract identity marker combining component type and all three associated contract types.
+pub struct ContractTag<C, P, M, O> {}
+
+/// Minimal L0 component contract.
+pub interface Component<P, M, O> {
+  effect fn init(props: &P, cx: &mut Cx<M, O>) -> Self ! OutOfMemoryError ? &mut Allocator
+  effect fn update(self: &mut Self, props: &P, message: M, cx: &mut Cx<M, O>) -> () ! OutOfMemoryError ? &mut Allocator
+  effect fn propsChanged(self: &mut Self, props: &P, cx: &mut Cx<M, O>) -> () ! OutOfMemoryError ? &mut Allocator
+  effect fn view(self: &Self, props: &P, view: &mut ViewBuilder) -> () ! OutOfMemoryError ? &mut Allocator
+}
+
+struct AncestorNode {
+  parent: Option<Shared<AncestorNode>>,
+  contractId: TypeId,
+  slot: RawSlot,
+}
+
+fn cloneOptNode(opt: &Option<Shared<AncestorNode>>) -> Option<Shared<AncestorNode>> {
+  return match &opt.* {
+    Option<Shared<AncestorNode>>.Some { value: node } => {
+      Option<Shared<AncestorNode>>.Some { value: Shared<AncestorNode>.clone(&node) }
+    }
+    Option<Shared<AncestorNode>>.None => Option<Shared<AncestorNode>>.None
+  }
+}
+
+struct AncestorStep<M> {
+  inbox: Option<Inbox<M>>,
+  parent: Option<Shared<AncestorNode>>,
+}
+
+/// Lifetime-free shared handle to ancestor component inboxes along the mount path.
+pub struct AncestorChain {
+  head: Option<Shared<AncestorNode>>,
+}
+
+impl AncestorChain {
+  pub fn empty() -> AncestorChain {
+    return AncestorChain { head: Option<Shared<AncestorNode>>.None }
+  }
+
+  pub fn clone(self: &Self) -> AncestorChain {
+    return AncestorChain { head: cloneOptNode(&self.head) }
+  }
+
+  pub effect fn extend<C, P, M, O>(self: &Self, selfInbox: &Inbox<M>) -> AncestorChain
+  ! OutOfMemoryError ? &mut Allocator {
+    let slot = run makeRawSlot<Inbox<M>>(selfInbox.clone())
+    let node = run Shared<AncestorNode>.make(AncestorNode {
+      parent: cloneOptNode(&self.head),
+      contractId: Reflect.typeId<ContractTag<C, P, M, O>>(),
+      slot: move slot,
+    })
+    return AncestorChain { head: Option<Shared<AncestorNode>>.Some { value: move node } }
+  }
+
+  fn findInbox<C, P, M, O>(self: &Self) -> Option<Inbox<M>> {
+    let targetId = Reflect.typeId<ContractTag<C, P, M, O>>()
+    let mut cur = cloneOptNode(&self.head)
+    while true {
+      match move cur {
+        Option<Shared<AncestorNode>>.None => {
+          return Option<Inbox<M>>.None
+        }
+        Option<Shared<AncestorNode>>.Some { value: node } => {
+          let step = Shared<AncestorNode>.with<AncestorStep<M>>(
+            &node,
+            |entry: &AncestorNode| -> AncestorStep<M> {
+              if &entry.contractId == &targetId {
+                return AncestorStep<M> {
+                  inbox: Option<Inbox<M>>.Some { value: borrowRawSlot<Inbox<M>>(&entry.slot).clone() },
+                  parent: Option<Shared<AncestorNode>>.None,
+                }
+              }
+              return AncestorStep<M> {
+                inbox: Option<Inbox<M>>.None,
+                parent: cloneOptNode(&entry.parent),
+              }
+            },
+          )
+          match move step.inbox {
+            Option<Inbox<M>>.Some { value: found } => {
+              return Option<Inbox<M>>.Some { value: move found }
+            }
+            Option<Inbox<M>>.None => {
+              cur = move step.parent
+            }
+          }
+        }
+      }
+    }
+    return Option<Inbox<M>>.None
+  }
+}
+
+/// Component execution context providing output emission, self-messaging, and ancestor routing.
+pub struct Cx<M: 'static, O: 'static> {
+  emitSlot: Shared<Option<OwnedEmit<O>>>,
+  pub inbox: Inbox<M>,
+  ancestors: AncestorChain,
+}
+
+impl<M: 'static, O: 'static> Cx<M, O> {
+  fn make(
+    inbox: Inbox<M>,
+    emitSlot: Shared<Option<OwnedEmit<O>>>,
+    ancestors: AncestorChain,
+  ) -> Cx<M, O> {
+    return Cx<M, O> {
+      emitSlot: move emitSlot,
+      inbox: move inbox,
+      ancestors: move ancestors,
+    }
+  }
+
+  pub fn emit(self: &Self, out: O) -> () {
+    let sinkOpt = Shared<Option<OwnedEmit<O>>>.withMut<Option<OwnedEmit<O>>>(
+      &self.emitSlot,
+      |opt: &mut Option<OwnedEmit<O>>| -> Option<OwnedEmit<O>> {
+        return Intrinsic.replace(opt.*, Option<OwnedEmit<O>>.None)
+      },
+    )
+    match move sinkOpt {
+      Option<OwnedEmit<O>>.Some { value: sink } => {
+        sink.send(move out)
+        Shared<Option<OwnedEmit<O>>>.withMut<()>(
+          &self.emitSlot,
+          |opt: &mut Option<OwnedEmit<O>>| -> () {
+            if let Option<OwnedEmit<O>>.None = &opt.* {
+              opt.* = Option<OwnedEmit<O>>.Some { value: move sink }
+            }
+            return ()
+          },
+        )
+      }
+      Option<OwnedEmit<O>>.None => {}
+    }
+    return ()
+  }
+
+  pub fn sendSelf(self: &Self, msg: M) -> () {
+    self.inbox.post(move msg)
+    return ()
+  }
+
+  pub fn sendTo<C: Component<P, TM, TO>, P, TM, TO>(self: &Self, msg: TM) -> bool {
+    return match self.ancestors.findInbox<C, P, TM, TO>() {
+      Option<Inbox<TM>>.Some { value: inbox } => {
+        inbox.post(move msg)
+        true
+      }
+      Option<Inbox<TM>>.None => false
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Type-erased Instance, ErasedInstance, ViewBuilder, and Reconciliation
+// ---------------------------------------------------------------------------
+
+/// Type-erased mounted component instance interface.
+pub interface Instance {
+  effect fn drain(self: &Self) -> usize ! OutOfMemoryError ? &mut Allocator
+  effect fn render(self: &Self) -> () ! OutOfMemoryError ? &mut Allocator
+  fn unmount(self: &Self) -> ()
+  fn isDirty(self: &Self) -> bool
+  fn markDirty(self: &Self) -> ()
+  fn key(self: &Self) -> string
+  fn childCount(self: &Self) -> usize
+  fn childKeyEquals(self: &Self, index: usize, expected: string) -> bool
+  fn statePtr(self: &Self) -> ?*const u8
+}
+
+/// Owned type-erased child/root instance held by `InstanceState` and hosts.
+pub struct ErasedInstance {
+  contractId: TypeId,
+  slot: RawSlot,
+  instanceRef: &'static any Instance,
+}
+
+impl ErasedInstance {
+  pub fn asRef<'a>(self: &'a Self) -> &'a any Instance {
+    return self.instanceRef
+  }
+
+  pub fn unmount(self: &mut Self) -> () {
+    self.instanceRef.unmount()
+    return ()
+  }
+
+  pub fn childCount(self: &Self) -> usize {
+    return self.instanceRef.childCount()
+  }
+
+  pub fn childKeyEquals(self: &Self, index: usize, expected: string) -> bool {
+    return self.instanceRef.childKeyEquals(index, expected)
+  }
+}
+
+interface PendingChildOps {
+  fn key(self: &Self) -> string
+  fn contractId(self: &Self) -> TypeId
+  effect fn mount(self: &Self, ancestors: AncestorChain) -> ErasedInstance ! OutOfMemoryError ? &mut Allocator
+  effect fn applyTo(self: &Self, target: &any Instance) -> () ! OutOfMemoryError ? &mut Allocator
+}
+
+struct PendingEntryState<P: 'static, O: 'static> {
+  props: Option<P>,
+  emitOpt: Option<OwnedEmit<O>>,
+}
+
+struct PendingEntry<C: 'static, P: 'static, M: 'static, O: 'static> {
+  key: String,
+  contractId: TypeId,
+  state: Shared<PendingEntryState<P, O>>,
+}
+
+struct PendingChild {
+  slot: RawSlot,
+  opsRef: &'static any PendingChildOps,
+}
+
+/// Builder passed to `Component.view` to declare keyed child components.
+pub struct ViewBuilder {
+  parentInboxSlot: RawSlot,
+  pending: List<PendingChild>,
+}
+
+impl ViewBuilder {
+  /// Allocates an `OwnedEmit<CO>` sink targeting the current component's inbox.
+  /// Call without explicit type arguments so `CO`, `PM`, and closure type `F` are inferred.
+  pub effect fn emit<CO: 'static, PM: 'static, F: 'static + fn<'static>(CO) -> PM>(self: &Self, mapper: F) -> OwnedEmit<CO>
+  ! OutOfMemoryError ? &mut Allocator {
+    let parentInbox = borrowRawSlot<Inbox<PM>>(&self.parentInboxSlot).clone()
+    return run OwnedEmit<CO>.make<PM, F>(move parentInbox, move mapper)
+  }
+
+  /// Allocates an `OwnedEmit<CO>` sink owning `state` and calling `mapper(&state, out)`.
+  pub effect fn emitWith<S: 'static, CO: 'static, PM: 'static, F: 'static + fn<'static>(&S, CO) -> PM>(
+    self: &Self,
+    state: S,
+    mapper: F,
+  ) -> OwnedEmit<CO> ! OutOfMemoryError ? &mut Allocator {
+    let parentInbox = borrowRawSlot<Inbox<PM>>(&self.parentInboxSlot).clone()
+    return run OwnedEmit<CO>.makeWith<S, PM, F>(move parentInbox, move state, move mapper)
+  }
+
+  pub effect fn child<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+    self: &mut Self,
+    key: string,
+    props: P,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let keyOwned = run String.copy(key)
+    let state = run Shared<PendingEntryState<P, O>>.make(PendingEntryState<P, O> {
+      props: Option<P>.Some { value: move props },
+      emitOpt: Option<OwnedEmit<O>>.None,
+    })
+    let entrySlot = run makeRawSlot<PendingEntry<C, P, M, O>>(PendingEntry<C, P, M, O> {
+      key: move keyOwned,
+      contractId: Reflect.typeId<ContractTag<C, P, M, O>>(),
+      state: move state,
+    })
+    let typedOps: &'static PendingEntry<C, P, M, O> = borrowRawStatic<PendingEntry<C, P, M, O>>(&entrySlot)
+    let opsRef: &'static any PendingChildOps = typedOps
+    run List<PendingChild>.append(
+      &mut self.pending,
+      PendingChild { slot: move entrySlot, opsRef: opsRef },
+    )
+    return ()
+  }
+
+  pub effect fn childWith<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+    self: &mut Self,
+    key: string,
+    props: P,
+    emitSink: OwnedEmit<O>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let keyOwned = run String.copy(key)
+    let state = run Shared<PendingEntryState<P, O>>.make(PendingEntryState<P, O> {
+      props: Option<P>.Some { value: move props },
+      emitOpt: Option<OwnedEmit<O>>.Some { value: move emitSink },
+    })
+    let entrySlot = run makeRawSlot<PendingEntry<C, P, M, O>>(PendingEntry<C, P, M, O> {
+      key: move keyOwned,
+      contractId: Reflect.typeId<ContractTag<C, P, M, O>>(),
+      state: move state,
+    })
+    let typedOps: &'static PendingEntry<C, P, M, O> = borrowRawStatic<PendingEntry<C, P, M, O>>(&entrySlot)
+    let opsRef: &'static any PendingChildOps = typedOps
+    run List<PendingChild>.append(
+      &mut self.pending,
+      PendingChild { slot: move entrySlot, opsRef: opsRef },
+    )
+    return ()
+  }
+}
+
+struct InstanceState<C: 'static, P: 'static, M: 'static, O: 'static> {
+  props: P,
+  model: C,
+  cx: Cx<M, O>,
+  dirty: bool,
+  children: List<ErasedInstance>,
+}
+
+struct InstanceHandle<C: 'static, P: 'static, M: 'static, O: 'static> {
+  key: String,
+  contractId: TypeId,
+  state: Shared<Option<InstanceState<C, P, M, O>>>,
+}
+
+fn takeInstanceState<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  cell: &Shared<Option<InstanceState<C, P, M, O>>>,
+) -> InstanceState<C, P, M, O> {
+  let opt = Shared<Option<InstanceState<C, P, M, O>>>.withMut<Option<InstanceState<C, P, M, O>>>(
+    cell,
+    |slot: &mut Option<InstanceState<C, P, M, O>>| -> Option<InstanceState<C, P, M, O>> {
+      return Intrinsic.replace(slot.*, Option<InstanceState<C, P, M, O>>.None)
+    },
+  )
+  return match move opt {
+    Option<InstanceState<C, P, M, O>>.Some { value } => move value
+    Option<InstanceState<C, P, M, O>>.None => Intrinsic.trap("InstanceState re-entrant borrow")
+  }
+}
+
+fn putInstanceState<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  cell: &Shared<Option<InstanceState<C, P, M, O>>>,
+  st: InstanceState<C, P, M, O>,
+) -> () {
+  Shared<Option<InstanceState<C, P, M, O>>>.withMut<()>(
+    cell,
+    |slot: &mut Option<InstanceState<C, P, M, O>>| -> () {
+      slot.* = Option<InstanceState<C, P, M, O>>.Some { value: move st }
+      return ()
+    },
+  )
+  return ()
+}
+
+fn findMatchingChildIndex(
+  children: &List<ErasedInstance>,
+  key: string,
+  contractId: &TypeId,
+) -> Option<usize> {
+  let slice = List<ErasedInstance>.asSlice(children)
+  let count = List<ErasedInstance>.length(children)
+  let mut i: usize = 0
+  while i < count {
+    let child = &slice[i]
+    if child.asRef().key() == key && &child.contractId == contractId {
+      return Option<usize>.Some { value: i }
+    }
+    i = i + 1
+  }
+  return Option<usize>.None
+}
+
+effect fn reconcileChildList(
+  oldChildren: &mut List<ErasedInstance>,
+  pending: &mut List<PendingChild>,
+  childAncestors: &AncestorChain,
+) -> List<ErasedInstance> ! OutOfMemoryError ? &mut Allocator {
+  let mut nextChildren = List<ErasedInstance>.make()
+  while List<PendingChild>.length(&pending.*) > 0 {
+    let p = List<PendingChild>.remove(&mut pending.*, 0)
+    let pKey = p.opsRef.key()
+    let pContract = p.opsRef.contractId()
+    match findMatchingChildIndex(&oldChildren.*, pKey, &pContract) {
+      Option<usize>.Some { value: matchIdx } => {
+        let mut reused = List<ErasedInstance>.remove(&mut oldChildren.*, matchIdx)
+        run p.opsRef.applyTo(reused.asRef())
+        run Effect.suspend(reused.asRef().render())
+        run List<ErasedInstance>.append(&mut nextChildren, move reused)
+      }
+      Option<usize>.None => {
+        let mut mounted = run p.opsRef.mount(childAncestors.clone())
+        run Effect.suspend(mounted.asRef().render())
+        run List<ErasedInstance>.append(&mut nextChildren, move mounted)
+      }
+    }
+  }
+  while List<ErasedInstance>.length(&oldChildren.*) > 0 {
+    let mut removed = List<ErasedInstance>.remove(&mut oldChildren.*, 0)
+    removed.unmount()
+  }
+  return move nextChildren
+}
+
+effect fn renderState<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  stateCell: &Shared<Option<InstanceState<C, P, M, O>>>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut st = takeInstanceState(stateCell)
+  if st.dirty {
+    let parentInboxSlot = run makeRawSlot<Inbox<M>>(st.cx.inbox.clone())
+    let mut builder = ViewBuilder {
+      parentInboxSlot: move parentInboxSlot,
+      pending: List<PendingChild>.make(),
+    }
+    run Component<P, M, O>.view(&st.model, &st.props, &mut builder)
+    let childAncestors = run st.cx.ancestors.extend<C, P, M, O>(&st.cx.inbox)
+    let mut oldChildren = Intrinsic.replace(st.children, List<ErasedInstance>.make())
+    let nextChildren = run reconcileChildList(&mut oldChildren, &mut builder.pending, &childAncestors)
+    st.children = move nextChildren
+    st.dirty = false
+    putInstanceState(stateCell, move st)
+    return ()
+  }
+  let childCount = List<ErasedInstance>.length(&st.children)
+  let mut i: usize = 0
+  while i < childCount {
+    let childSlice = List<ErasedInstance>.asSlice(&st.children)
+    run Effect.suspend(ErasedInstance.asRef(&childSlice[i]).render())
+    i = i + 1
+  }
+  putInstanceState(stateCell, move st)
+  return ()
+}
+
+impl<C: Component<P, M, O>, P, M, O> Instance for InstanceHandle<C, P, M, O> {
+  effect fn drain(self: &Self) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let mut processed: usize = 0
+    let mut st = takeInstanceState(&self.state)
+    let mut msgs = st.cx.inbox.drain()
+    while List<M>.length(&msgs) > 0 {
+      let msg = List<M>.remove(&mut msgs, 0)
+      run Component<P, M, O>.update(&mut st.model, &st.props, move msg, &mut st.cx)
+      st.dirty = true
+      processed = processed + 1
+    }
+    if st.dirty {
+      putInstanceState(&self.state, move st)
+      run Effect.suspend(renderState(&self.state))
+      st = takeInstanceState(&self.state)
+    }
+    let childCount = List<ErasedInstance>.length(&st.children)
+    let mut i: usize = 0
+    while i < childCount {
+      let childSlice = List<ErasedInstance>.asSlice(&st.children)
+      processed = processed + run Effect.suspend(ErasedInstance.asRef(&childSlice[i]).drain())
+      i = i + 1
+    }
+    putInstanceState(&self.state, move st)
+    return processed
+  }
+
+  effect fn render(self: &Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    run renderState(&self.state)
+    return ()
+  }
+
+  fn unmount(self: &Self) -> () {
+    let mut st = takeInstanceState(&self.state)
+    let childCount = List<ErasedInstance>.length(&st.children)
+    let mut i: usize = 0
+    while i < childCount {
+      let childSlice = List<ErasedInstance>.asSlice(&st.children)
+      ErasedInstance.asRef(&childSlice[i]).unmount()
+      i = i + 1
+    }
+    List<ErasedInstance>.clear(&mut st.children)
+    Shared<Option<OwnedEmit<O>>>.withMut<()>(
+      &st.cx.emitSlot,
+      |opt: &mut Option<OwnedEmit<O>>| -> () {
+        opt.* = Option<OwnedEmit<O>>.None
+        return ()
+      },
+    )
+    st.cx.inbox.close()
+    putInstanceState(&self.state, move st)
+    return ()
+  }
+
+  fn isDirty(self: &Self) -> bool {
+    return Shared<Option<InstanceState<C, P, M, O>>>.with<bool>(
+      &self.state,
+      |opt: &Option<InstanceState<C, P, M, O>>| -> bool {
+        return match &opt.* {
+          Option<InstanceState<C, P, M, O>>.Some { value: st } => st.dirty
+          Option<InstanceState<C, P, M, O>>.None => false
+        }
+      },
+    )
+  }
+
+  fn markDirty(self: &Self) -> () {
+    let mut st = takeInstanceState(&self.state)
+    st.dirty = true
+    putInstanceState(&self.state, move st)
+    return ()
+  }
+
+  fn key(self: &Self) -> string {
+    return String.view(&self.key)
+  }
+
+  fn childCount(self: &Self) -> usize {
+    return Shared<Option<InstanceState<C, P, M, O>>>.with<usize>(
+      &self.state,
+      |opt: &Option<InstanceState<C, P, M, O>>| -> usize {
+        return match &opt.* {
+          Option<InstanceState<C, P, M, O>>.Some { value: st } => List<ErasedInstance>.length(&st.children)
+          Option<InstanceState<C, P, M, O>>.None => 0
+        }
+      },
+    )
+  }
+
+  fn childKeyEquals(self: &Self, index: usize, expected: string) -> bool {
+    return Shared<Option<InstanceState<C, P, M, O>>>.with<bool>(
+      &self.state,
+      |opt: &Option<InstanceState<C, P, M, O>>| -> bool {
+        return match &opt.* {
+          Option<InstanceState<C, P, M, O>>.Some { value: st } => {
+            if index >= List<ErasedInstance>.length(&st.children) {
+              return false
+            }
+            let slice = List<ErasedInstance>.asSlice(&st.children)
+            slice[index].asRef().key() == expected
+          }
+          Option<InstanceState<C, P, M, O>>.None => false
+        }
+      },
+    )
+  }
+
+  fn statePtr(self: &Self) -> ?*const u8 {
+    let raw = Pointer.fromRef<Shared<Option<InstanceState<C, P, M, O>>>>(&self.state)
+    unsafe {
+      let bytePtr = Pointer.cast<Shared<Option<InstanceState<C, P, M, O>>>, u8>(raw)
+      return Intrinsic.pointerRequalify<*const u8, ?*const u8>(bytePtr)
+    }
+    return Intrinsic.trap("unreachable")
+  }
+}
+
+impl<C: Component<P, M, O>, P, M, O> PendingChildOps for PendingEntry<C, P, M, O> {
+  fn key(self: &Self) -> string {
+    return String.view(&self.key)
+  }
+
+  fn contractId(self: &Self) -> TypeId {
+    return self.contractId
+  }
+
+  effect fn mount(self: &Self, ancestors: AncestorChain) -> ErasedInstance ! OutOfMemoryError ? &mut Allocator {
+    let keyCopy = run String.copy(String.view(&self.key))
+    let taken = Shared<PendingEntryState<P, O>>.withMut<PendingEntryState<P, O>>(
+      &self.state,
+      |st: &mut PendingEntryState<P, O>| -> PendingEntryState<P, O> {
+        return PendingEntryState<P, O> {
+          props: Intrinsic.replace(st.props, Option<P>.None),
+          emitOpt: Intrinsic.replace(st.emitOpt, Option<OwnedEmit<O>>.None),
+        }
+      },
+    )
+    let props = match move taken.props {
+      Option<P>.Some { value } => move value
+      Option<P>.None => Intrinsic.trap("PendingEntry.mount: props already taken")
+    }
+    let mounted = run mountInstanceWithInbox<C, P, M, O>(
+      move keyCopy,
+      move props,
+      move taken.emitOpt,
+      move ancestors,
+    )
+    return move mounted.instance
+  }
+
+  effect fn applyTo(self: &Self, target: &any Instance) -> () ! OutOfMemoryError ? &mut Allocator {
+    let ptr = target.statePtr()
+    unsafe {
+      let present = Intrinsic.pointerRequalify<?*const u8, *const u8>(ptr)
+      let typed = Pointer.cast<u8, Shared<Option<InstanceState<C, P, M, O>>>>(present)
+      let mut anchor = ()
+      let stateCell = Shared<Option<InstanceState<C, P, M, O>>>.clone(Pointer.borrow(&anchor, typed))
+      let taken = Shared<PendingEntryState<P, O>>.withMut<PendingEntryState<P, O>>(
+        &self.state,
+        |st: &mut PendingEntryState<P, O>| -> PendingEntryState<P, O> {
+          return PendingEntryState<P, O> {
+            props: Intrinsic.replace(st.props, Option<P>.None),
+            emitOpt: Intrinsic.replace(st.emitOpt, Option<OwnedEmit<O>>.None),
+          }
+        },
+      )
+      let PendingEntryState<P, O> { props: propsOpt, emitOpt: newEmitOpt } = move taken
+      let newProps = match move propsOpt {
+        Option<P>.Some { value } => move value
+        Option<P>.None => Intrinsic.trap("PendingEntry.applyTo: props already taken")
+      }
+      let mut instState = takeInstanceState(&stateCell)
+      Shared<Option<OwnedEmit<O>>>.withMut<()>(
+        &instState.cx.emitSlot,
+        |opt: &mut Option<OwnedEmit<O>>| -> () {
+          opt.* = move newEmitOpt
+          return ()
+        },
+      )
+      if !same<P>(&instState.props, &newProps) {
+        instState.props = move newProps
+        run Component<P, M, O>.propsChanged(&mut instState.model, &instState.props, &mut instState.cx)
+        instState.dirty = true
+      }
+      putInstanceState(&stateCell, move instState)
+    }
+    return ()
+  }
+}
+
+/// Pair returned when mounting a root component with external inbox injection access.
+pub struct MountedRoot<M> {
+  pub instance: ErasedInstance,
+  pub inbox: Inbox<M>,
+}
+
+effect fn mountInstanceWithInbox<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  key: String,
+  props: P,
+  optEmit: Option<OwnedEmit<O>>,
+  ancestors: AncestorChain,
+) -> MountedRoot<M> ! OutOfMemoryError ? &mut Allocator {
+  let inbox = run Inbox<M>.make()
+  let rootInbox = inbox.clone()
+  let emitSlot = run Shared<Option<OwnedEmit<O>>>.make(move optEmit)
+  let mut cx = Cx<M, O>.make(move inbox, move emitSlot, move ancestors)
+  let model = run Component<P, M, O>.init(&props, &mut cx)
+  let state = run Shared<Option<InstanceState<C, P, M, O>>>.make(
+    Option<InstanceState<C, P, M, O>>.Some {
+      value: InstanceState<C, P, M, O> {
+        props: move props,
+        model: move model,
+        cx: move cx,
+        dirty: true,
+        children: List<ErasedInstance>.make(),
+      },
+    },
+  )
+  let contractId = Reflect.typeId<ContractTag<C, P, M, O>>()
+  let handleSlot = run makeRawSlot<InstanceHandle<C, P, M, O>>(InstanceHandle<C, P, M, O> {
+    key: move key,
+    contractId: contractId,
+    state: move state,
+  })
+  let typedInstance: &'static InstanceHandle<C, P, M, O> = borrowRawStatic<InstanceHandle<C, P, M, O>>(&handleSlot)
+  let instanceRef: &'static any Instance = typedInstance
+  let inst = ErasedInstance {
+    contractId: contractId,
+    slot: move handleSlot,
+    instanceRef: instanceRef,
+  }
+  return MountedRoot<M> {
+    instance: move inst,
+    inbox: move rootInbox,
+  }
+}
+
+/// Mounts a typed root component, performs its initial render, and settles synchronous init work.
+pub effect fn mountRoot<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  key: string,
+  props: P,
+) -> ErasedInstance ! OutOfMemoryError ? &mut Allocator {
+  let keyOwned = run String.copy(key)
+  let mut mounted = run mountInstanceWithInbox<C, P, M, O>(
+    move keyOwned,
+    move props,
+    Option<OwnedEmit<O>>.None,
+    AncestorChain.empty(),
+  )
+  run mounted.instance.asRef().render()
+  drop run settleTree(&mut mounted.instance)
+  return move mounted.instance
+}
+
+/// Mounts a typed root component wired to `emitSink` and exposes its typed root `Inbox<M>`.
+pub effect fn mountRootWithSink<C: 'static + Component<P, M, O>, P: 'static, M: 'static, O: 'static>(
+  key: string,
+  props: P,
+  emitSink: OwnedEmit<O>,
+) -> MountedRoot<M> ! OutOfMemoryError ? &mut Allocator {
+  let keyOwned = run String.copy(key)
+  let mut mounted = run mountInstanceWithInbox<C, P, M, O>(
+    move keyOwned,
+    move props,
+    Option<OwnedEmit<O>>.Some { value: move emitSink },
+    AncestorChain.empty(),
+  )
+  run mounted.instance.asRef().render()
+  drop run settleTree(&mut mounted.instance)
+  return move mounted
+}
+
+/// Drains all inboxes top-down once and returns total handled message count.
+pub effect fn drainTree(root: &mut ErasedInstance) -> usize ! OutOfMemoryError ? &mut Allocator {
+  return run root.asRef().drain()
+}
+
+/// Re-renders dirty nodes top-down.
+pub effect fn renderTree(root: &mut ErasedInstance) -> () ! OutOfMemoryError ? &mut Allocator {
+  run root.asRef().render()
+  return ()
+}
+
+/// Repeatedly drains inboxes and renders dirty nodes until quiescent (capped at 100 rounds).
+pub effect fn settleTree(root: &mut ErasedInstance) -> usize ! OutOfMemoryError ? &mut Allocator {
+  let mut total: usize = 0
+  let mut rounds: usize = 0
+  while true {
+    rounds = rounds + 1
+    if rounds > 100 {
+      return Intrinsic.trap("settleTree exceeded 100 rounds")
+    }
+    let drained = run drainTree(&mut root.*)
+    run renderTree(&mut root.*)
+    total = total + drained
+    if drained == 0 && !root.asRef().isDirty() {
+      return total
+    }
+  }
+  return total
+}
+
+// ---------------------------------------------------------------------------
+// L0(a) Tests
+// ---------------------------------------------------------------------------
+
+// --- Test 1: keyed reorder keeps child models without re-init ---
+
+struct ReorderItemProps {
+  pub id: u64,
+}
+
+enum ReorderItemMsg {
+  Bump,
+}
+
+union ReorderItemOut {
+  Initialized { id: u64, inbox: Inbox<ReorderItemMsg> },
+  Bumped { id: u64, count: usize },
+}
+
+struct ReorderChild {
+  ticks: usize,
+}
+
+impl Component<ReorderItemProps, ReorderItemMsg, ReorderItemOut> for ReorderChild {
+  effect fn init(props: &ReorderItemProps, cx: &mut Cx<ReorderItemMsg, ReorderItemOut>) -> ReorderChild
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.emit(ReorderItemOut.Initialized { id: props.id, inbox: cx.inbox.clone() })
+    return ReorderChild { ticks: 0 }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &ReorderItemProps,
+    message: ReorderItemMsg,
+    cx: &mut Cx<ReorderItemMsg, ReorderItemOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      ReorderItemMsg.Bump => {
+        self.ticks = self.ticks + 1
+        cx.emit(ReorderItemOut.Bumped { id: props.id, count: self.ticks })
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(
+    self: &mut Self,
+    props: &ReorderItemProps,
+    cx: &mut Cx<ReorderItemMsg, ReorderItemOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &ReorderItemProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+union ReorderParentMsg {
+  FlipOrder,
+  ChildInit { id: u64, inbox: Inbox<ReorderItemMsg> },
+  ChildBumped { id: u64, count: usize },
+}
+
+union ReorderParentEvent {
+  InitCount { count: usize },
+  ReadyA { inbox: Inbox<ReorderItemMsg> },
+  ObservedBump { id: u64, count: usize },
+}
+
+struct ReorderParent {
+  flipped: bool,
+  inits: usize,
+}
+
+impl Component<(), ReorderParentMsg, ReorderParentEvent> for ReorderParent {
+  effect fn init(props: &(), cx: &mut Cx<ReorderParentMsg, ReorderParentEvent>) -> ReorderParent
+  ! OutOfMemoryError ? &mut Allocator {
+    return ReorderParent { flipped: false, inits: 0 }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: ReorderParentMsg,
+    cx: &mut Cx<ReorderParentMsg, ReorderParentEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      ReorderParentMsg.FlipOrder => {
+        self.flipped = !self.flipped
+      }
+      ReorderParentMsg.ChildInit { id, inbox } => {
+        self.inits = self.inits + 1
+        cx.emit(ReorderParentEvent.InitCount { count: self.inits })
+        if id == 1 {
+          cx.emit(ReorderParentEvent.ReadyA { inbox: move inbox })
+        }
+      }
+      ReorderParentMsg.ChildBumped { id, count } => {
+        cx.emit(ReorderParentEvent.ObservedBump { id: id, count: count })
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<ReorderParentMsg, ReorderParentEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let sinkA = run view.emit(|ev: ReorderItemOut| -> ReorderParentMsg {
+      return match move ev {
+        ReorderItemOut.Initialized { id, inbox } => ReorderParentMsg.ChildInit { id: id, inbox: move inbox }
+        ReorderItemOut.Bumped { id, count } => ReorderParentMsg.ChildBumped { id: id, count: count }
+      }
+    })
+    let sinkB = run view.emit(|ev: ReorderItemOut| -> ReorderParentMsg {
+      return match move ev {
+        ReorderItemOut.Initialized { id, inbox } => ReorderParentMsg.ChildInit { id: id, inbox: move inbox }
+        ReorderItemOut.Bumped { id, count } => ReorderParentMsg.ChildBumped { id: id, count: count }
+      }
+    })
+    if self.flipped {
+      run view.childWith<ReorderChild, ReorderItemProps, ReorderItemMsg, ReorderItemOut>(
+        "b",
+        ReorderItemProps { id: 2 },
+        move sinkB,
+      )
+      run view.childWith<ReorderChild, ReorderItemProps, ReorderItemMsg, ReorderItemOut>(
+        "a",
+        ReorderItemProps { id: 1 },
+        move sinkA,
+      )
+    } else {
+      run view.childWith<ReorderChild, ReorderItemProps, ReorderItemMsg, ReorderItemOut>(
+        "a",
+        ReorderItemProps { id: 1 },
+        move sinkA,
+      )
+      run view.childWith<ReorderChild, ReorderItemProps, ReorderItemMsg, ReorderItemOut>(
+        "b",
+        ReorderItemProps { id: 2 },
+        move sinkB,
+      )
+    }
+    return ()
+  }
+}
+
+effect fn runL0aKeyedReorder() -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let events = run Inbox<ReorderParentEvent>.make()
+  let sink = run OwnedEmit<ReorderParentEvent>.make(events.clone(), |e: ReorderParentEvent| -> ReorderParentEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<ReorderParent, (), ReorderParentMsg, ReorderParentEvent>(
+    "root",
+    (),
+    move sink,
+  )
+  run Testing.expect(mounted.instance.asRef().childCount() == 2, "initial mount creates two keyed children")
+  run Testing.expect(mounted.instance.asRef().childKeyEquals(0, "a"), "first child key is a")
+  run Testing.expect(mounted.instance.asRef().childKeyEquals(1, "b"), "second child key is b")
+
+  let mut initCount: usize = 0
+  let mut inboxAOpt = Option<Inbox<ReorderItemMsg>>.None
+  let mut drained = events.drain()
+  while List<ReorderParentEvent>.length(&drained) > 0 {
+    match List<ReorderParentEvent>.remove(&mut drained, 0) {
+      ReorderParentEvent.InitCount { count } => { initCount = count }
+      ReorderParentEvent.ReadyA { inbox } => { inboxAOpt = Option<Inbox<ReorderItemMsg>>.Some { value: move inbox } }
+      ReorderParentEvent.ObservedBump { .. } => {}
+    }
+  }
+  run Testing.expect(initCount == 2, "initCount starts at 2")
+  let inboxA = match move inboxAOpt {
+    Option<Inbox<ReorderItemMsg>>.Some { value } => move value
+    Option<Inbox<ReorderItemMsg>>.None => Intrinsic.trap("missing child a inbox")
+  }
+
+  inboxA.post(ReorderItemMsg.Bump)
+  inboxA.post(ReorderItemMsg.Bump)
+  drop run settleTree(&mut mounted.instance)
+
+  mounted.inbox.post(ReorderParentMsg.FlipOrder)
+  drop run settleTree(&mut mounted.instance)
+
+  run Testing.expect(mounted.instance.asRef().childCount() == 2, "reorder preserves child count")
+  run Testing.expect(mounted.instance.asRef().childKeyEquals(0, "b"), "after flip child 0 is b")
+  run Testing.expect(mounted.instance.asRef().childKeyEquals(1, "a"), "after flip child 1 is a")
+
+  inboxA.post(ReorderItemMsg.Bump)
+  drop run settleTree(&mut mounted.instance)
+
+  let mut lastCountA: usize = 0
+  let mut postEvents = events.drain()
+  while List<ReorderParentEvent>.length(&postEvents) > 0 {
+    match List<ReorderParentEvent>.remove(&mut postEvents, 0) {
+      ReorderParentEvent.InitCount { count } => { initCount = count }
+      ReorderParentEvent.ReadyA { .. } => {}
+      ReorderParentEvent.ObservedBump { id, count } => {
+        if id == 1 {
+          lastCountA = count
+        }
+      }
+    }
+  }
+  run Testing.expect(initCount == 2, "keyed reorder must not re-init children")
+  run Testing.expect(lastCountA == 3, "reordered child keeps prior model ticks == 2 -> 3")
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0aKeyedReorderPreservesIdentityWithoutReinit() -> ()
+! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0aKeyedReorder() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 2: equal props skipped vs changed props moved once + propsChanged ---
+
+struct TextProps {
+  pub tag: u64,
+  pub label: String,
+}
+
+union PropsChildOut {
+  Changed { tag: u64, ptrAddr: usize },
+}
+
+struct PropsChild {}
+
+impl Component<TextProps, (), PropsChildOut> for PropsChild {
+  effect fn init(props: &TextProps, cx: &mut Cx<(), PropsChildOut>) -> PropsChild
+  ! OutOfMemoryError ? &mut Allocator {
+    return PropsChild {}
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &TextProps,
+    message: (),
+    cx: &mut Cx<(), PropsChildOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn propsChanged(
+    self: &mut Self,
+    props: &TextProps,
+    cx: &mut Cx<(), PropsChildOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let ptrAddr = Pointer.addressMany<u8>(Pointer.fromSlice<u8>(String.ownedUtf8Bytes(&props.label)))
+    cx.emit(PropsChildOut.Changed { tag: props.tag, ptrAddr: ptrAddr })
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &TextProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+union PropsParentMsg {
+  RerenderSame,
+  PushMoved { tag: u64, text: String },
+  FromChild { tag: u64, ptrAddr: usize },
+}
+
+struct PropsParent {
+  tag: u64,
+  stagedText: Shared<Option<String>>,
+  fallbackLiteral: string<'static>,
+}
+
+impl Component<(), PropsParentMsg, PropsChildOut> for PropsParent {
+  effect fn init(props: &(), cx: &mut Cx<PropsParentMsg, PropsChildOut>) -> PropsParent
+  ! OutOfMemoryError ? &mut Allocator {
+    return PropsParent {
+      tag: 1,
+      stagedText: run Shared<Option<String>>.make(Option<String>.None),
+      fallbackLiteral: "initial-text",
+    }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: PropsParentMsg,
+    cx: &mut Cx<PropsParentMsg, PropsChildOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      PropsParentMsg.RerenderSame => {}
+      PropsParentMsg.PushMoved { tag, text } => {
+        self.tag = tag
+        Shared<Option<String>>.withMut<()>(
+          &self.stagedText,
+          |opt: &mut Option<String>| -> () {
+            opt.* = Option<String>.Some { value: move text }
+            return ()
+          },
+        )
+      }
+      PropsParentMsg.FromChild { tag, ptrAddr } => {
+        cx.emit(PropsChildOut.Changed { tag: tag, ptrAddr: ptrAddr })
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<PropsParentMsg, PropsChildOut>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let sink = run view.emit(|ev: PropsChildOut| -> PropsParentMsg {
+      return match move ev {
+        PropsChildOut.Changed { tag, ptrAddr } => PropsParentMsg.FromChild { tag: tag, ptrAddr: ptrAddr }
+      }
+    })
+    let staged = Shared<Option<String>>.withMut<Option<String>>(
+      &self.stagedText,
+      |opt: &mut Option<String>| -> Option<String> {
+        return Intrinsic.replace(opt.*, Option<String>.None)
+      },
+    )
+    let label = match move staged {
+      Option<String>.Some { value } => move value
+      Option<String>.None => {
+        if self.tag == 2 {
+          run String.copy("single-move-payload-1234567890")
+        } else {
+          run String.copy(self.fallbackLiteral)
+        }
+      }
+    }
+    run view.childWith<PropsChild, TextProps, (), PropsChildOut>(
+      "text-child",
+      TextProps { tag: self.tag, label: move label },
+      move sink,
+    )
+    return ()
+  }
+}
+
+effect fn runL0aEqualPropsMovedOnce() -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let events = run Inbox<PropsChildOut>.make()
+  let sink = run OwnedEmit<PropsChildOut>.make(events.clone(), |e: PropsChildOut| -> PropsChildOut {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<PropsParent, (), PropsParentMsg, PropsChildOut>(
+    "root",
+    (),
+    move sink,
+  )
+
+  // Equal re-render must skip `propsChanged`.
+  mounted.inbox.post(PropsParentMsg.RerenderSame)
+  drop run settleTree(&mut mounted.instance)
+  let sameEvents = events.drain()
+  run Testing.expect(List<PropsChildOut>.length(&sameEvents) == 0, "equal props must skip propsChanged")
+
+  // Changed props moves heap buffer once without cloning.
+  let payload = run String.copy("single-move-payload-1234567890")
+  let origPtr = Pointer.addressMany<u8>(Pointer.fromSlice<u8>(String.ownedUtf8Bytes(&payload)))
+  mounted.inbox.post(PropsParentMsg.PushMoved { tag: 2, text: move payload })
+  drop run settleTree(&mut mounted.instance)
+
+  let mut changedEvents = events.drain()
+  run Testing.expect(List<PropsChildOut>.length(&changedEvents) == 1, "changed props must invoke propsChanged once")
+  match List<PropsChildOut>.remove(&mut changedEvents, 0) {
+    PropsChildOut.Changed { tag, ptrAddr } => {
+      run Testing.expect(tag == 2, "changed props passes new tag")
+      run Testing.expect(ptrAddr == origPtr, "changed props moves String buffer once without cloning")
+    }
+  }
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0aEqualPropsSkippedAndChangedPropsMovedOnce() -> ()
+! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0aEqualPropsMovedOnce() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 3: lambda switch frees old sink & activates new lambda after view returned ---
+
+struct DropProbe {
+  count: Shared<usize>,
+  offset: u32,
+}
+
+impl Drop for DropProbe {
+  fn drop(self: &mut Self) -> () {
+    Shared<usize>.withMut<()>(
+      &self.count,
+      |n: &mut usize| -> () {
+        n.* = n.* + 1
+        return ()
+      },
+    )
+    return ()
+  }
+}
+
+struct DropProbe2 {
+  count: Shared<usize>,
+  bias: u32,
+  extraTag: u64,
+}
+
+impl Drop for DropProbe2 {
+  fn drop(self: &mut Self) -> () {
+    Shared<usize>.withMut<()>(
+      &self.count,
+      |n: &mut usize| -> () {
+        n.* = n.* + 1
+        return ()
+      },
+    )
+    return ()
+  }
+}
+
+union LambdaChildMsg {
+  EmitValue { val: u32 },
+}
+
+union LambdaChildOut {
+  Ready { inbox: Inbox<LambdaChildMsg> },
+  Emitted { val: u32 },
+}
+
+struct LambdaChild {}
+
+impl Component<(), LambdaChildMsg, LambdaChildOut> for LambdaChild {
+  effect fn init(props: &(), cx: &mut Cx<LambdaChildMsg, LambdaChildOut>) -> LambdaChild
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.emit(LambdaChildOut.Ready { inbox: cx.inbox.clone() })
+    return LambdaChild {}
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: LambdaChildMsg,
+    cx: &mut Cx<LambdaChildMsg, LambdaChildOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      LambdaChildMsg.EmitValue { val } => {
+        cx.emit(LambdaChildOut.Emitted { val: val })
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<LambdaChildMsg, LambdaChildOut>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+union LambdaParentMsg {
+  SwitchToSecond,
+  FromFirst { ev: LambdaChildOut },
+  FromSecond { ev: LambdaChildOut },
+}
+
+union LambdaParentEvent {
+  DropCounters { drop1: Shared<usize>, drop2: Shared<usize>, childInbox: Inbox<LambdaChildMsg> },
+  Received { val: u32 },
+}
+
+struct LambdaParent {
+  useSecond: bool,
+  drop1: Shared<usize>,
+  drop2: Shared<usize>,
+}
+
+impl Component<(), LambdaParentMsg, LambdaParentEvent> for LambdaParent {
+  effect fn init(props: &(), cx: &mut Cx<LambdaParentMsg, LambdaParentEvent>) -> LambdaParent
+  ! OutOfMemoryError ? &mut Allocator {
+    return LambdaParent {
+      useSecond: false,
+      drop1: run Shared<usize>.make(0),
+      drop2: run Shared<usize>.make(0),
+    }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: LambdaParentMsg,
+    cx: &mut Cx<LambdaParentMsg, LambdaParentEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      LambdaParentMsg.SwitchToSecond => {
+        self.useSecond = true
+      }
+      LambdaParentMsg.FromFirst { ev } => {
+        match move ev {
+          LambdaChildOut.Ready { inbox } => {
+            cx.emit(LambdaParentEvent.DropCounters {
+              drop1: Shared<usize>.clone(&self.drop1),
+              drop2: Shared<usize>.clone(&self.drop2),
+              childInbox: move inbox,
+            })
+          }
+          LambdaChildOut.Emitted { val } => {
+            cx.emit(LambdaParentEvent.Received { val: 10 + val })
+          }
+        }
+      }
+      LambdaParentMsg.FromSecond { ev } => {
+        match move ev {
+          LambdaChildOut.Ready { .. } => {}
+          LambdaChildOut.Emitted { val } => {
+            cx.emit(LambdaParentEvent.Received { val: 200 + val })
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<LambdaParentMsg, LambdaParentEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    if !self.useSecond {
+      let probe1 = DropProbe { count: Shared<usize>.clone(&self.drop1), offset: 10 }
+      let sink1 = run view.emitWith(
+        move probe1,
+        |_p: &DropProbe, ev: LambdaChildOut| -> LambdaParentMsg {
+          return LambdaParentMsg.FromFirst { ev: move ev }
+        },
+      )
+      run view.childWith<LambdaChild, (), LambdaChildMsg, LambdaChildOut>("item", (), move sink1)
+    } else {
+      let probe2 = DropProbe2 { count: Shared<usize>.clone(&self.drop2), bias: 200, extraTag: 99 }
+      let sink2 = run view.emitWith(
+        move probe2,
+        |_p: &DropProbe2, ev: LambdaChildOut| -> LambdaParentMsg {
+          return LambdaParentMsg.FromSecond { ev: move ev }
+        },
+      )
+      run view.childWith<LambdaChild, (), LambdaChildMsg, LambdaChildOut>("item", (), move sink2)
+    }
+    return ()
+  }
+}
+
+fn readSharedUsize(s: &Shared<usize>) -> usize {
+  return Shared<usize>.with<usize>(s, |n: &usize| -> usize { return n.* })
+}
+
+effect fn runL0aLambdaSwitch() -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let events = run Inbox<LambdaParentEvent>.make()
+  let sink = run OwnedEmit<LambdaParentEvent>.make(events.clone(), |e: LambdaParentEvent| -> LambdaParentEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<LambdaParent, (), LambdaParentMsg, LambdaParentEvent>(
+    "root",
+    (),
+    move sink,
+  )
+
+  let mut drop1Opt = Option<Shared<usize>>.None
+  let mut drop2Opt = Option<Shared<usize>>.None
+  let mut childInboxOpt = Option<Inbox<LambdaChildMsg>>.None
+  let mut initEvents = events.drain()
+  while List<LambdaParentEvent>.length(&initEvents) > 0 {
+    match List<LambdaParentEvent>.remove(&mut initEvents, 0) {
+      LambdaParentEvent.DropCounters { drop1, drop2, childInbox } => {
+        drop1Opt = Option<Shared<usize>>.Some { value: move drop1 }
+        drop2Opt = Option<Shared<usize>>.Some { value: move drop2 }
+        childInboxOpt = Option<Inbox<LambdaChildMsg>>.Some { value: move childInbox }
+      }
+      LambdaParentEvent.Received { .. } => {}
+    }
+  }
+  let drop1 = match move drop1Opt {
+    Option<Shared<usize>>.Some { value } => move value
+    Option<Shared<usize>>.None => Intrinsic.trap("missing drop1")
+  }
+  let drop2 = match move drop2Opt {
+    Option<Shared<usize>>.Some { value } => move value
+    Option<Shared<usize>>.None => Intrinsic.trap("missing drop2")
+  }
+  let childInbox = match move childInboxOpt {
+    Option<Inbox<LambdaChildMsg>>.Some { value } => move value
+    Option<Inbox<LambdaChildMsg>>.None => Intrinsic.trap("missing childInbox")
+  }
+
+  // First sink was active during initial settle; record count before emitting & switching.
+  let dropsBeforeSwitch = readSharedUsize(&drop1)
+  run Testing.expect(readSharedUsize(&drop2) == 0, "second sink has not been created yet")
+
+  // Emit through first lambda.
+  childInbox.post(LambdaChildMsg.EmitValue { val: 5 })
+  drop run settleTree(&mut mounted.instance)
+  let dropsRightBeforeSwitch = readSharedUsize(&drop1)
+  let mut firstEvs = events.drain()
+  run Testing.expect(List<LambdaParentEvent>.length(&firstEvs) == 1, "first emit arrives")
+  match List<LambdaParentEvent>.remove(&mut firstEvs, 0) {
+    LambdaParentEvent.Received { val } => { run Testing.expect(val == 15, "first lambda maps 5 -> 15") }
+    LambdaParentEvent.DropCounters { .. } => { run Testing.expect(false, "unexpected init event") }
+  }
+  run Testing.expect(dropsBeforeSwitch <= dropsRightBeforeSwitch, "first sink drop count monotonic")
+
+  // Switch lambda site; old sink must drop immediately.
+  mounted.inbox.post(LambdaParentMsg.SwitchToSecond)
+  drop run settleTree(&mut mounted.instance)
+  run Testing.expect(
+    readSharedUsize(&drop1) == dropsRightBeforeSwitch + 1,
+    "switching lambda drops old sink immediately",
+  )
+
+  // Emit AFTER Parent.view has already returned.
+  let dropsBeforeSecondEmit = readSharedUsize(&drop2)
+  childInbox.post(LambdaChildMsg.EmitValue { val: 5 })
+  drop run settleTree(&mut mounted.instance)
+  let dropsBeforeUnmount = readSharedUsize(&drop2)
+  run Testing.expect(dropsBeforeSecondEmit <= dropsBeforeUnmount, "second sink drop count monotonic")
+  let mut secondEvs = events.drain()
+  run Testing.expect(List<LambdaParentEvent>.length(&secondEvs) == 1, "second emit arrives after view return")
+  match List<LambdaParentEvent>.remove(&mut secondEvs, 0) {
+    LambdaParentEvent.Received { val } => { run Testing.expect(val == 205, "new lambda maps 5 -> 205") }
+    LambdaParentEvent.DropCounters { .. } => { run Testing.expect(false, "unexpected init event") }
+  }
+
+  mounted.instance.unmount()
+  run Testing.expect(readSharedUsize(&drop2) == dropsBeforeUnmount + 1, "unmount frees active sink")
+  return ()
+}
+
+test effect fn l0aLambdaSwitchFreesOldSinkAndActivatesNewLambda() -> ()
+! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0aLambdaSwitch() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 4: unmount with pending inbox message delivers nothing & frees sink ---
+
+enum VictimMsg {
+  DoWork,
+}
+
+union VictimOut {
+  Ready { inbox: Inbox<VictimMsg> },
+  Worked,
+}
+
+struct VictimChild {
+  ranUpdate: Shared<usize>,
+}
+
+impl Component<(), VictimMsg, VictimOut> for VictimChild {
+  effect fn init(props: &(), cx: &mut Cx<VictimMsg, VictimOut>) -> VictimChild
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.emit(VictimOut.Ready { inbox: cx.inbox.clone() })
+    return VictimChild { ranUpdate: run Shared<usize>.make(0) }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: VictimMsg,
+    cx: &mut Cx<VictimMsg, VictimOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    Shared<usize>.withMut<()>(
+      &self.ranUpdate,
+      |n: &mut usize| -> () {
+        n.* = n.* + 1
+        return ()
+      },
+    )
+    cx.emit(VictimOut.Worked)
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<VictimMsg, VictimOut>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+union UnmountParentMsg {
+  Hide,
+  FromVictim { ev: VictimOut },
+}
+
+union UnmountParentEvent {
+  Mounted { sinkDropped: Shared<usize>, victimInbox: Inbox<VictimMsg> },
+  VictimWorked,
+}
+
+struct UnmountParent {
+  show: bool,
+  sinkDropped: Shared<usize>,
+}
+
+impl Component<(), UnmountParentMsg, UnmountParentEvent> for UnmountParent {
+  effect fn init(props: &(), cx: &mut Cx<UnmountParentMsg, UnmountParentEvent>) -> UnmountParent
+  ! OutOfMemoryError ? &mut Allocator {
+    return UnmountParent {
+      show: true,
+      sinkDropped: run Shared<usize>.make(0),
+    }
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: UnmountParentMsg,
+    cx: &mut Cx<UnmountParentMsg, UnmountParentEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      UnmountParentMsg.Hide => {
+        self.show = false
+      }
+      UnmountParentMsg.FromVictim { ev } => {
+        match move ev {
+          VictimOut.Ready { inbox } => {
+            cx.emit(UnmountParentEvent.Mounted {
+              sinkDropped: Shared<usize>.clone(&self.sinkDropped),
+              victimInbox: move inbox,
+            })
+          }
+          VictimOut.Worked => {
+            cx.emit(UnmountParentEvent.VictimWorked)
+          }
+        }
+      }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<UnmountParentMsg, UnmountParentEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    if self.show {
+      let probe = DropProbe { count: Shared<usize>.clone(&self.sinkDropped), offset: 0 }
+      let sink = run view.emitWith(
+        move probe,
+        |_p: &DropProbe, ev: VictimOut| -> UnmountParentMsg {
+          return UnmountParentMsg.FromVictim { ev: move ev }
+        },
+      )
+      run view.childWith<VictimChild, (), VictimMsg, VictimOut>("victim", (), move sink)
+    }
+    return ()
+  }
+}
+
+effect fn runL0aUnmountPending() -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let events = run Inbox<UnmountParentEvent>.make()
+  let sink = run OwnedEmit<UnmountParentEvent>.make(
+    events.clone(),
+    |e: UnmountParentEvent| -> UnmountParentEvent { return move e },
+  )
+  let mut mounted = run mountRootWithSink<UnmountParent, (), UnmountParentMsg, UnmountParentEvent>(
+    "root",
+    (),
+    move sink,
+  )
+
+  let mut sinkDroppedOpt = Option<Shared<usize>>.None
+  let mut victimInboxOpt = Option<Inbox<VictimMsg>>.None
+  let mut initEvs = events.drain()
+  while List<UnmountParentEvent>.length(&initEvs) > 0 {
+    match List<UnmountParentEvent>.remove(&mut initEvs, 0) {
+      UnmountParentEvent.Mounted { sinkDropped, victimInbox } => {
+        sinkDroppedOpt = Option<Shared<usize>>.Some { value: move sinkDropped }
+        victimInboxOpt = Option<Inbox<VictimMsg>>.Some { value: move victimInbox }
+      }
+      UnmountParentEvent.VictimWorked => {}
+    }
+  }
+  let sinkDropped = match move sinkDroppedOpt {
+    Option<Shared<usize>>.Some { value } => move value
+    Option<Shared<usize>>.None => Intrinsic.trap("missing sinkDropped")
+  }
+  let victimInbox = match move victimInboxOpt {
+    Option<Inbox<VictimMsg>>.Some { value } => move value
+    Option<Inbox<VictimMsg>>.None => Intrinsic.trap("missing victimInbox")
+  }
+
+  // Enqueue pending child message BEFORE parent hides and unmounts child.
+  let dropsBeforeHide = readSharedUsize(&sinkDropped)
+  victimInbox.post(VictimMsg.DoWork)
+  mounted.inbox.post(UnmountParentMsg.Hide)
+  drop run settleTree(&mut mounted.instance)
+
+  run Testing.expect(mounted.instance.asRef().childCount() == 0, "victim child unmounted")
+  run Testing.expect(readSharedUsize(&sinkDropped) == dropsBeforeHide + 1, "unmounting child frees its sink")
+
+  // Late message after unmount must also deliver nothing.
+  victimInbox.post(VictimMsg.DoWork)
+  drop run settleTree(&mut mounted.instance)
+
+  let mut afterEvs = events.drain()
+  run Testing.expect(
+    List<UnmountParentEvent>.length(&afterEvs) == 0,
+    "pending and late messages to unmounted child deliver nothing",
+  )
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0aUnmountWithPendingInboxMessageDeliversNothingAndFreesSink() -> ()
+! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0aUnmountPending() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+// --- Test 5: dual Component impls on DualComp route sendTo by full ContractTag ---
+
+struct AlphaProps {}
+union AlphaMsg {
+  FromLeaf { val: i32 },
+  ForwardedBeta { val: i32 },
+  MissConfirmed { ok: bool },
+}
+union DualEvent {
+  AlphaGot { val: i32 },
+  BetaGot { val: i32 },
+  MissConfirmed { ok: bool },
+}
+
+struct BetaProps {}
+union BetaMsg {
+  FromLeaf { val: i32 },
+  LeafChecked { ok: bool },
+}
+union BetaOut {
+  Got { val: i32 },
+  Checked { ok: bool },
+}
+
+struct GammaProps {}
+enum GammaMsg {
+  Ping,
+}
+
+enum LeafMsg {
+  TriggerRoutes,
+}
+union LeafOut {
+  MissResult { ok: bool },
+}
+
+struct UnmountedComp {}
+
+impl Component<GammaProps, GammaMsg, ()> for UnmountedComp {
+  effect fn init(props: &GammaProps, cx: &mut Cx<GammaMsg, ()>) -> UnmountedComp
+  ! OutOfMemoryError ? &mut Allocator {
+    return UnmountedComp {}
+  }
+
+  effect fn update(self: &mut Self, props: &GammaProps, message: GammaMsg, cx: &mut Cx<GammaMsg, ()>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &GammaProps, cx: &mut Cx<GammaMsg, ()>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &GammaProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+struct DualComp {}
+struct LeafRouter {}
+
+impl Component<(), LeafMsg, LeafOut> for LeafRouter {
+  effect fn init(props: &(), cx: &mut Cx<LeafMsg, LeafOut>) -> LeafRouter
+  ! OutOfMemoryError ? &mut Allocator {
+    cx.sendSelf(LeafMsg.TriggerRoutes)
+    return LeafRouter {}
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &(),
+    message: LeafMsg,
+    cx: &mut Cx<LeafMsg, LeafOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let hitA = cx.sendTo<DualComp, AlphaProps, AlphaMsg, DualEvent>(AlphaMsg.FromLeaf { val: 11 })
+    let hitB = cx.sendTo<DualComp, BetaProps, BetaMsg, BetaOut>(BetaMsg.FromLeaf { val: 22 })
+    let hitMiss = cx.sendTo<UnmountedComp, GammaProps, GammaMsg, ()>(GammaMsg.Ping)
+    cx.emit(LeafOut.MissResult { ok: hitA && hitB && !hitMiss })
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &(), cx: &mut Cx<LeafMsg, LeafOut>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &(), view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+}
+
+impl Component<BetaProps, BetaMsg, BetaOut> for DualComp {
+  effect fn init(props: &BetaProps, cx: &mut Cx<BetaMsg, BetaOut>) -> DualComp
+  ! OutOfMemoryError ? &mut Allocator {
+    return DualComp {}
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &BetaProps,
+    message: BetaMsg,
+    cx: &mut Cx<BetaMsg, BetaOut>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      BetaMsg.FromLeaf { val } => { cx.emit(BetaOut.Got { val: val }) }
+      BetaMsg.LeafChecked { ok } => { cx.emit(BetaOut.Checked { ok: ok }) }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &BetaProps, cx: &mut Cx<BetaMsg, BetaOut>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &BetaProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let sink = run view.emit(|ev: LeafOut| -> BetaMsg {
+      return match move ev {
+        LeafOut.MissResult { ok } => BetaMsg.LeafChecked { ok: ok }
+      }
+    })
+    run view.childWith<LeafRouter, (), LeafMsg, LeafOut>("leaf", (), move sink)
+    return ()
+  }
+}
+
+impl Component<AlphaProps, AlphaMsg, DualEvent> for DualComp {
+  effect fn init(props: &AlphaProps, cx: &mut Cx<AlphaMsg, DualEvent>) -> DualComp
+  ! OutOfMemoryError ? &mut Allocator {
+    return DualComp {}
+  }
+
+  effect fn update(
+    self: &mut Self,
+    props: &AlphaProps,
+    message: AlphaMsg,
+    cx: &mut Cx<AlphaMsg, DualEvent>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      AlphaMsg.FromLeaf { val } => { cx.emit(DualEvent.AlphaGot { val: val }) }
+      AlphaMsg.ForwardedBeta { val } => { cx.emit(DualEvent.BetaGot { val: val }) }
+      AlphaMsg.MissConfirmed { ok } => { cx.emit(DualEvent.MissConfirmed { ok: ok }) }
+    }
+    return ()
+  }
+
+  effect fn propsChanged(self: &mut Self, props: &AlphaProps, cx: &mut Cx<AlphaMsg, DualEvent>) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    return ()
+  }
+
+  effect fn view(self: &Self, props: &AlphaProps, view: &mut ViewBuilder) -> ()
+  ! OutOfMemoryError ? &mut Allocator {
+    let sink = run view.emit(|ev: BetaOut| -> AlphaMsg {
+      return match move ev {
+        BetaOut.Got { val } => AlphaMsg.ForwardedBeta { val: val }
+        BetaOut.Checked { ok } => AlphaMsg.MissConfirmed { ok: ok }
+      }
+    })
+    run view.childWith<DualComp, BetaProps, BetaMsg, BetaOut>("mid-beta", BetaProps {}, move sink)
+    return ()
+  }
+}
+
+effect fn runL0aDualComponentRouting() -> ()
+! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let events = run Inbox<DualEvent>.make()
+  let sink = run OwnedEmit<DualEvent>.make(events.clone(), |e: DualEvent| -> DualEvent {
+    return move e
+  })
+  let mut mounted = run mountRootWithSink<DualComp, AlphaProps, AlphaMsg, DualEvent>(
+    "root-alpha",
+    AlphaProps {},
+    move sink,
+  )
+  run Testing.expect(mounted.instance.asRef().childCount() == 1, "alpha mounts beta")
+  run Testing.expect(mounted.instance.asRef().childKeyEquals(0, "mid-beta"), "alpha child key is mid-beta")
+
+  let mut gotAlpha = false
+  let mut gotBeta = false
+  let mut missOk = false
+  let mut evs = events.drain()
+  while List<DualEvent>.length(&evs) > 0 {
+    match List<DualEvent>.remove(&mut evs, 0) {
+      DualEvent.AlphaGot { val } => { gotAlpha = val == 11 }
+      DualEvent.BetaGot { val } => { gotBeta = val == 22 }
+      DualEvent.MissConfirmed { ok } => { missOk = ok }
+    }
+  }
+  run Testing.expect(gotAlpha, "sendTo routed AlphaMsg strictly to DualComp<AlphaProps, AlphaMsg, DualEvent>")
+  run Testing.expect(gotBeta, "sendTo routed BetaMsg strictly to DualComp<BetaProps, BetaMsg, BetaOut>")
+  run Testing.expect(missOk, "sendTo matched both active contracts and rejected unmounted Gamma contract")
+  mounted.instance.unmount()
+  return ()
+}
+
+test effect fn l0aDualComponentRoutingUsesFullContractTag() -> ()
+! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run runL0aDualComponentRouting() |> Effect.provideMut<Allocator>(&mut allocator)
+}
+
+

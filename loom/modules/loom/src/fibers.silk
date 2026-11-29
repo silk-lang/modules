@@ -1,88 +1,1885 @@
-//! [`Tasks`]: commands that run on fibers, so a slow command (a sleep, a fetch) does not hold
-//! up input and frames.
+//! Loom App-thread fiber runtime, message inboxes, thread ports, and service registry.
 //!
-//! A runtime normally performs each command as soon as `update` returns it. After
-//! `runtime.deferCommands()` the runtime keeps the commands instead, and the host loop moves
-//! them onto fibers with `launch` and picks up their messages with `collect`:
-//!
-//! ```silk
-//! runtime.deferCommands()
-//! while running {
-//!   run pump(&mut runtime, &mut tree) // input; new commands wait in the runtime
-//!   run tasks.launch(&mut runtime)    // each waiting command starts on its own fiber
-//!   run Fiber.yieldNow()              // the fibers run
-//!   if (run tasks.collect(&mut runtime)) != 0 {
-//!     run drain(&mut runtime, &mut tree) // their messages update the model
-//!   }
-//! }
-//! ```
-//!
-//! The loop runs inside a scheduler (`LocalScheduler.execute`). A fiber can only use the
-//! Scheduler and the clock, so a command that runs here owns what it needs: its row is
-//! `&mut Scheduler | &mut MonotonicClock`. A command that borrows a service from the host has to
-//! run synchronously, through a runtime that does not defer.
-//!
-//! Messages come back in the order their commands finish, not the order they started.
-import app { App, Perform }
-import runtime { Runtime }
+//! `FiberScheduler` owns a `LocalDriver`, `Waiter`, `PoolCoordinator`, `IoCoordinator`,
+//! `ShellCoordinator`, component `Services`, and per-slot `SlotPhase` state machines (`Idle`,
+//! `Running`, `DeliveringFinal`, `Draining`). Each spawned fiber executes inside `LocalDriver`
+//! with `Allocator`, `Shell`, and `Pool` bound for that fiber's `OpRecord` while `Scheduler` and
+//! `MonotonicClock` come from the driver.
+import handle { Handle }
+import io { Io, IoCoordinator }
+import op_record {
+  OpRecord,
+  activePoolJobsCount,
+  closeOp,
+  invalidateOp,
+  isOpInvalidated,
+  isOpOpen,
+  makeOpRecord,
+  opRunId,
+}
+import pool { Pool, PoolClient, PoolCoordinator }
+import raw_slot { RawSlot, borrowRawSlot, borrowRawStatic, makeRawSlot, runAlloc }
+import shell { BridgeShellProvider, Shell, ShellCoordinator }
 import silk.collections.list { List }
-import silk.concurrency.fiber { Cancelled, Fiber }
-import silk.concurrency.scheduler { Scheduler, TaskIdExhaustedError }
+import silk.concurrency.fiber { Cancelled, Fiber, Outcome, Success }
+import silk.concurrency.local_scheduler { LocalDriver, LocalScheduler, StepResult }
+import silk.concurrency.scheduler { Scheduler, TaskId, TaskIdExhaustedError }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread { Concurrent, Transferable }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.reflect { Reflect, TypeId }
+import silk.core.result { Result }
+import silk.core.static_text { StaticText }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
-import silk.system.monotonic_clock { MonotonicClock }
+import silk.mem.shared { Shared }
+import silk.num.i64
+import silk.num.u64
+import silk.num.usize
+import silk.system.monotonic_clock { MonotonicClock, ReadyWatch }
+import silk.text.string { String }
+import silk.time.mark { Mark }
+import ui_transport.pool { WorkPoolHandle }
+import ui_transport.wake { Waiter, WakeHandle }
 
-/// The commands running on fibers, with message type `M` and error type `E`.
-pub struct Tasks<M, E> {
-  running: List<Fiber<M, E>>,
+/// Standard failure union allowed inside spawned Loom component fibers.
+pub type FiberErr = OutOfMemoryError | TaskIdExhaustedError | Cancelled
+
+/// Deterministic `MonotonicClock` test implementation that advances explicitly without sleeping.
+pub struct VirtualClock {
+  pub mark: Mark,
 }
 
-impl<M: 'static, E: 'static> Tasks<M, E> {
-  pub fn make() -> Tasks<M, E> {
-    return Tasks<M, E> { running: List<Fiber<M, E>>.make() }
+impl VirtualClock {
+  /// Starts a virtual clock at origin (`Mark.origin()`).
+  pub fn make() -> VirtualClock {
+    return VirtualClock { mark: Mark.origin() }
   }
 
-  /// How many commands are still running (or finished and not collected yet).
-  pub fn length(self: &Self) -> usize {
-    return self.running.length()
+  /// Starts a virtual clock at `mark`.
+  pub fn at(mark: Mark) -> VirtualClock {
+    return VirtualClock { mark: move mark }
   }
 
-  /// Starts each command the runtime is holding on its own fiber. Returns how many started.
-  pub effect fn launch<
-    A: App<M, C>,
-    C: Perform<M, E ? &mut Scheduler | &mut MonotonicClock> + 'static
-  >(self: &mut Self, runtime: &mut Runtime<A, M, C>) -> usize
-    ! OutOfMemoryError | TaskIdExhaustedError
-    ? &mut Scheduler | &mut Allocator {
-    let mut started: usize = 0
-    while runtime.deferred() != 0 {
-      let command = runtime.takeDeferred()
-      let fiber = run Fiber<M, E>.forkChild(command.perform())
-      run self.running.append(move fiber)
-      started = started + 1
-    }
-    return started
+  /// Advances the clock forward by `nanos` nanoseconds.
+  pub fn advanceNanos(self: &mut Self, nanos: u64) -> () {
+    self.mark = MonotonicClock.deadlineAfter(&self.mark, nanos)
+    return ()
+  }
+}
+
+impl MonotonicClock for VirtualClock {
+  effect fn now(self: &mut Self) -> Mark {
+    return self.mark
   }
 
-  /// Queues the messages of the commands that have finished on the runtime (`drain` handles
-  /// them), without waiting for the others. Returns how many it queued. A command's error, or
-  /// its cancellation, comes back as this effect's error.
-  pub effect fn collect<A: App<M, C>, C>(self: &mut Self, runtime: &mut Runtime<A, M, C>) -> usize
-    ! E | Cancelled
-    ? &mut Scheduler {
-    let mut collected: usize = 0
-    let mut i: usize = 0
-    while i < self.running.length() {
-      if self.running.asSlice()[i].isFinished() {
-        let fiber = self.running.remove(i)
+  effect fn getResolution(self: &mut Self) -> u64 {
+    return 1
+  }
 
-        // A finished fiber's join does not park.
-        let message = run fiber.join()
-        runtime.send(move message)
-        collected = collected + 1
-      } else {
-        i = i + 1
+  effect fn waitUntil(self: &mut Self, when: Mark) -> () {
+    self.mark = move when
+    return ()
+  }
+
+  effect fn waitFor(self: &mut Self, howLong: u64) -> () {
+    self.mark = MonotonicClock.deadlineAfter(&self.mark, howLong)
+    return ()
+  }
+
+  effect fn waitReady(self: &mut Self, watch: &mut [ReadyWatch], until: Option<Mark>) -> usize {
+    drop watch
+    match move until {
+      Option<Mark>.Some { value } => {
+        self.mark = move value
+      }
+      Option<Mark>.None => {
+        return Intrinsic.trap("VirtualClock: no handle ready")
       }
     }
-    return collected
+    return 0
   }
+}
+
+/// Sleeps `waiter` indefinitely when `deadline` is `None`, or until the earliest timer `deadline`
+/// elapses relative to `now`. Returns `true` if a `WakeHandle` unparked the waiter before timeout.
+pub fn waitUntilWakeOrDeadline(waiter: &Waiter, now: Mark, deadline: Option<Mark>) -> bool {
+  return match move deadline {
+    Option<Mark>.None => {
+      waiter.wait()
+      true
+    }
+    Option<Mark>.Some { value: due } => {
+      let span = now.until(due)
+      if span.isZero() || span.isNegative() {
+        false
+      } else {
+        match span.toNanoseconds() {
+          Option<i64>.Some { value: ns } => {
+            if ns > 0 {
+              waiter.waitTimeout(i64.toU64(ns))
+            } else {
+              false
+            }
+          }
+          Option<i64>.None => waiter.waitTimeout(u64.MAX)
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// App Service Registry (`Services`)
+// ---------------------------------------------------------------------------
+
+struct ServiceEntry {
+  typeId: TypeId,
+  slot: RawSlot,
+}
+
+/// Registry of application service capabilities populated at launch (`services.provide`) and
+/// retrieved inside components (`cx.get<T>()`).
+pub struct Services {
+  entries: List<ServiceEntry>,
+  ioHandle: Io,
+}
+
+impl Services {
+  /// Constructs a service registry bound to `io`.
+  pub fn make(io: Io) -> Services {
+    return Services {
+      entries: List<ServiceEntry>.make(),
+      ioHandle: move io,
+    }
+  }
+
+  /// Registers or replaces `T`'s singleton capability in this registry.
+  pub fn provide<T: Handle + 'static>(self: &mut Self, value: T) -> () {
+    let tid = Reflect.typeId<T>()
+    let raw = runAlloc(makeRawSlot<T>(move value))
+    let entry = ServiceEntry {
+      typeId: tid,
+      slot: move raw,
+    }
+    let slice = List<ServiceEntry>.asMutSlice(&mut self.entries)
+    let mut i: usize = 0
+    while i < slice.length {
+      if &slice[i].typeId == &tid {
+        drop Intrinsic.replace(slice[i], move entry)
+        return ()
+      }
+      i = i + 1
+    }
+    runAlloc(List<ServiceEntry>.append(&mut self.entries, move entry))
+    return ()
+  }
+
+  /// Returns a cloned capability of type `T`, trapping with `T`'s name if unregistered.
+  pub fn get<T: Handle + 'static>(self: &Self) -> T {
+    let tid = Reflect.typeId<T>()
+    let slice = List<ServiceEntry>.asSlice(&self.entries)
+    let mut i: usize = 0
+    while i < slice.length {
+      if &slice[i].typeId == &tid {
+        let borrowed = borrowRawSlot<T>(&slice[i].slot)
+        return Handle.clone(borrowed)
+      }
+      i = i + 1
+    }
+    let static errMsg = StaticText.concat(
+      "Services.get: missing registered provider for ",
+      Reflect.typeName<T>(),
+    )
+    return Intrinsic.trap(errMsg)
+  }
+
+  /// Returns a cloned capability of registered singleton type `T`, or `None` if unregistered.
+  pub fn tryGet<T: Handle + 'static>(self: &Self) -> Option<T> {
+    let tid = Reflect.typeId<T>()
+    let slice = List<ServiceEntry>.asSlice(&self.entries)
+    let mut i: usize = 0
+    while i < slice.length {
+      if &slice[i].typeId == &tid {
+        let borrowed = borrowRawSlot<T>(&slice[i].slot)
+        return Option<T>.Some { value: Handle.clone(borrowed) }
+      }
+      i = i + 1
+    }
+    return Option<T>.None
+  }
+
+  /// Returns the [`Io`] capability attached to this registry.
+  pub fn io(self: &Self) -> Io {
+    return self.ioHandle.clone()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Component Inboxes, Senders, and Cross-Thread Ports
+// ---------------------------------------------------------------------------
+
+/// Message buffered in a component's [`Inbox`] along with optional operation & slot metadata.
+pub struct DeliveredMessage<M> {
+  pub message: M,
+  pub op: Option<Shared<OpRecord>>,
+  pub finalSlot: Option<String>,
+}
+
+struct InboxState<M> {
+  live: bool,
+  ownerId: u64,
+  notifyQueue: Option<Shared<List<u64>>>,
+  queue: List<DeliveredMessage<M>>,
+}
+
+struct InboxPushCtx<M> {
+  queue: Option<List<DeliveredMessage<M>>>,
+  ownerId: u64,
+  notifyQueue: Option<Shared<List<u64>>>,
+}
+
+/// Shared per-component FIFO message inbox owned by an instance record and cloned into `Cx`.
+pub struct Inbox<M> {
+  state: Shared<InboxState<M>>,
+}
+
+impl<M> Inbox<M> {
+  /// Allocates a new live inbox without an external notification queue.
+  pub fn make() -> Inbox<M> {
+    let st = runAlloc(Shared<InboxState<M>>.make(InboxState<M> {
+      live: true,
+      ownerId: 0,
+      notifyQueue: Option<Shared<List<u64>>>.None,
+      queue: List<DeliveredMessage<M>>.make(),
+    }))
+    return Inbox<M> { state: move st }
+  }
+
+  /// Allocates a live inbox that appends `ownerId` to `notifyQueue` whenever a live message
+  /// is pushed.
+  pub fn makeNotifying(ownerId: u64, notifyQueue: Shared<List<u64>>) -> Inbox<M> {
+    let st = runAlloc(Shared<InboxState<M>>.make(InboxState<M> {
+      live: true,
+      ownerId: ownerId,
+      notifyQueue: Option<Shared<List<u64>>>.Some { value: move notifyQueue },
+      queue: List<DeliveredMessage<M>>.make(),
+    }))
+    return Inbox<M> { state: move st }
+  }
+
+  /// Clones this inbox handle.
+  pub fn clone(self: &Self) -> Inbox<M> {
+    return Inbox<M> { state: Shared<InboxState<M>>.clone(&self.state) }
+  }
+
+  /// Returns whether the owning component instance is still mounted.
+  pub fn isLive(self: &Self) -> bool {
+    return Shared<InboxState<M>>.with<bool>(&self.state, |st: &InboxState<M>| -> bool {
+      return st.live
+    })
+  }
+
+  /// Returns whether at least one non-invalidated entry is currently buffered.
+  pub fn hasLive(self: &Self) -> bool {
+    return Shared<InboxState<M>>.with<bool>(&self.state, |st: &InboxState<M>| -> bool {
+      let mut i: usize = 0
+      let slice = List<DeliveredMessage<M>>.asSlice(&st.queue)
+      while i < slice.length {
+        let keep = match &slice[i].op {
+          Option<Shared<OpRecord>>.Some { value: op } => !isOpInvalidated(&op)
+          Option<Shared<OpRecord>>.None => true
+        }
+        if keep {
+          return true
+        }
+        i = i + 1
+      }
+      return false
+    })
+  }
+
+  /// Marks this inbox closed and drops any unconsumed queued messages (used on unmount).
+  pub fn close(self: &Self) -> () {
+    Shared<InboxState<M>>.withMut<()>(
+      &self.state,
+      |st: &mut InboxState<M>| -> () {
+        st.live = false
+        st.notifyQueue = Option<Shared<List<u64>>>.None
+        List<DeliveredMessage<M>>.clear(&mut st.queue)
+        return ()
+      },
+    )
+    return ()
+  }
+
+  /// Appends an entry when the inbox is live and `op` (if present) is not invalidated.
+  pub fn pushEntry(self: &Self, entry: DeliveredMessage<M>) -> () {
+    if let Option<Shared<OpRecord>>.Some { value: op } = &entry.op {
+      if isOpInvalidated(&op) {
+        drop entry
+        return ()
+      }
+    }
+    let ctx = Shared<InboxState<M>>.withMut<InboxPushCtx<M>>(
+      &self.state,
+      |st: &mut InboxState<M>| -> InboxPushCtx<M> {
+        if !st.live {
+          return InboxPushCtx<M> {
+            queue: Option<List<DeliveredMessage<M>>>.None,
+            ownerId: 0,
+            notifyQueue: Option<Shared<List<u64>>>.None,
+          }
+        }
+        let nq = match &st.notifyQueue {
+          Option<Shared<List<u64>>>.Some { value } => Option<Shared<List<u64>>>.Some {
+            value: Shared<List<u64>>.clone(&value),
+          }
+          Option<Shared<List<u64>>>.None => Option<Shared<List<u64>>>.None
+        }
+        return InboxPushCtx<M> {
+          queue: Option<List<DeliveredMessage<M>>>.Some {
+            value: Intrinsic.replace(st.queue, List<DeliveredMessage<M>>.make()),
+          },
+          ownerId: st.ownerId,
+          notifyQueue: move nq,
+        }
+      },
+    )
+    let InboxPushCtx<M> { queue: taken, ownerId, notifyQueue } = move ctx
+    match move taken {
+      Option<List<DeliveredMessage<M>>>.Some { value: qVal } => {
+        let mut q = move qVal
+        runAlloc(List<DeliveredMessage<M>>.append(&mut q, move entry))
+        let pushed = Shared<InboxState<M>>.withMut<bool>(
+          &self.state,
+          |st: &mut InboxState<M>| -> bool {
+            if st.live {
+              drop Intrinsic.replace(st.queue, move q)
+              return true
+            }
+            drop q
+            return false
+          },
+        )
+        if pushed {
+          if let Option<Shared<List<u64>>>.Some { value: nq } = move notifyQueue {
+            let mut nqList = Shared<List<u64>>.withMut<List<u64>>(
+              &nq,
+              |list: &mut List<u64>| -> List<u64> {
+                return Intrinsic.replace(list.*, List<u64>.make())
+              },
+            )
+            runAlloc(List<u64>.append(&mut nqList, ownerId))
+            Shared<List<u64>>.withMut<()>(
+              &nq,
+              |list: &mut List<u64>| -> () {
+                drop Intrinsic.replace(list.*, move nqList)
+                return ()
+              },
+            )
+          }
+        } else {
+          drop notifyQueue
+        }
+      }
+      Option<List<DeliveredMessage<M>>>.None => {
+        drop notifyQueue
+        drop entry
+      }
+    }
+    return ()
+  }
+
+  /// Pushes a plain message not bound to a slot completion.
+  pub fn pushPlain(self: &Self, message: M) -> () {
+    self.pushEntry(DeliveredMessage<M> {
+      message: move message,
+      op: Option<Shared<OpRecord>>.None,
+      finalSlot: Option<String>.None,
+    })
+  }
+
+  /// Removes and returns the next non-invalidated queued entry, skipping cancelled runs.
+  pub fn takeNextLive(self: &Self) -> Option<DeliveredMessage<M>> {
+    return Shared<InboxState<M>>.withMut<Option<DeliveredMessage<M>>>(
+      &self.state,
+      |st: &mut InboxState<M>| -> Option<DeliveredMessage<M>> {
+        while List<DeliveredMessage<M>>.length(&st.queue) > 0 {
+          let entry = List<DeliveredMessage<M>>.remove(&mut st.queue, 0)
+          let keep = match &entry.op {
+            Option<Shared<OpRecord>>.Some { value: op } => !isOpInvalidated(&op)
+            Option<Shared<OpRecord>>.None => true
+          }
+          if keep {
+            return Option<DeliveredMessage<M>>.Some { value: move entry }
+          }
+          drop entry
+        }
+        return Option<DeliveredMessage<M>>.None
+      },
+    )
+  }
+
+  /// Drains all non-invalidated queued messages (discarding invalidated ones).
+  pub fn drainLive(self: &Self) -> List<DeliveredMessage<M>> {
+    let mut out = List<DeliveredMessage<M>>.make()
+    let mut raw = Shared<InboxState<M>>.withMut<List<DeliveredMessage<M>>>(
+      &self.state,
+      |st: &mut InboxState<M>| -> List<DeliveredMessage<M>> {
+        return Intrinsic.replace(st.queue, List<DeliveredMessage<M>>.make())
+      },
+    )
+    while List<DeliveredMessage<M>>.length(&raw) > 0 {
+      let entry = List<DeliveredMessage<M>>.remove(&mut raw, 0)
+      let keep = match &entry.op {
+        Option<Shared<OpRecord>>.Some { value: op } => !isOpInvalidated(&op)
+        Option<Shared<OpRecord>>.None => true
+      }
+      if keep {
+        runAlloc(List<DeliveredMessage<M>>.append(&mut out, move entry))
+      } else {
+        drop entry
+      }
+    }
+    return move out
+  }
+}
+
+/// App-thread sender handle bound to a component run (`cx.sender(slot)`).
+///
+/// Messages sent after the run is replaced, cancelled, or finished are discarded.
+pub struct Sender<M> {
+  op: Shared<OpRecord>,
+  inbox: Inbox<M>,
+}
+
+impl<M> Sender<M> {
+  /// Constructs a `Sender` gated by `op`.
+  pub fn make(op: Shared<OpRecord>, inbox: Inbox<M>) -> Sender<M> {
+    return Sender<M> { op: move op, inbox: move inbox }
+  }
+
+  /// Clones this sender for another task on the App thread.
+  pub fn clone(self: &Self) -> Sender<M> {
+    return Sender<M> {
+      op: Shared<OpRecord>.clone(&self.op),
+      inbox: self.inbox.clone(),
+    }
+  }
+
+  /// Sends `message` to the owning component if its run is still active.
+  pub fn send(self: &Self, message: M) -> () {
+    if !isOpOpen(&self.op) {
+      drop message
+      return ()
+    }
+    self.inbox.pushEntry(DeliveredMessage<M> {
+      message: move message,
+      op: Option<Shared<OpRecord>>.Some { value: Shared<OpRecord>.clone(&self.op) },
+      finalSlot: Option<String>.None,
+    })
+    return ()
+  }
+}
+
+/// Cross-thread message envelope carrying its originating `runId` (`0` = component `inbox`).
+pub struct PortEnvelope<M> {
+  pub runId: u64,
+  pub message: M,
+}
+
+impl<M: Transferable> Transferable for PortEnvelope<M> {}
+
+struct PortQueueState<M> {
+  closed: bool,
+  messages: List<PortEnvelope<M>>,
+  wake: WakeHandle,
+}
+
+impl<M: Transferable> Transferable for PortQueueState<M> {}
+
+/// Shared thread-safe MPSC queue backing both `cx.port(slot)` and `cx.inbox()`.
+pub struct PortQueue<M> {
+  state: Arc<Mutex<PortQueueState<M>>>,
+}
+
+impl<M: Transferable> Transferable for PortQueue<M> {}
+impl<M: Transferable> Concurrent for PortQueue<M> {}
+
+impl<M> PortQueue<M> {
+  /// Allocates a cross-thread `PortQueue` waking `wake` whenever an envelope is pushed.
+  pub fn make(wake: WakeHandle) -> PortQueue<M> {
+    let mu = runAlloc(Mutex<PortQueueState<M>>.make(PortQueueState<M> {
+      closed: false,
+      messages: List<PortEnvelope<M>>.make(),
+      wake: move wake,
+    }))
+    let shared = runAlloc(Arc<Mutex<PortQueueState<M>>>.make(move mu))
+    return PortQueue<M> { state: move shared }
+  }
+
+  /// Clones a handle to this port queue.
+  pub fn clone(self: &Self) -> PortQueue<M> {
+    return PortQueue<M> { state: self.state.clone() }
+  }
+
+  /// Pushes `message` tagged with `runId` and wakes the App thread without holding locks.
+  pub fn push(self: &Self, runId: u64, message: M) -> () {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    if st.closed {
+      drop guard
+      drop message
+      return ()
+    }
+    let wake = st.wake.clone()
+    runAlloc(List<PortEnvelope<M>>.append(&mut st.messages, PortEnvelope<M> {
+      runId: runId,
+      message: move message,
+    }))
+    drop guard
+    wake.wake()
+    return ()
+  }
+
+  /// Closes this port queue and clears buffered envelopes.
+  pub fn close(self: &Self) -> () {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    st.closed = true
+    List<PortEnvelope<M>>.clear(&mut st.messages)
+    drop guard
+    return ()
+  }
+
+  /// Drains all buffered envelopes out of the mutex.
+  pub fn takeAll(self: &Self) -> List<PortEnvelope<M>> {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    let out = Intrinsic.replace(st.messages, List<PortEnvelope<M>>.make())
+    drop guard
+    return move out
+  }
+}
+
+/// Cross-thread send port created via `cx.port(slot)` (scoped to that run) or `cx.inbox()`
+/// (component lifetime).
+pub struct Port<M> {
+  runId: u64,
+  queue: PortQueue<M>,
+}
+
+impl<M: Transferable> Transferable for Port<M> {}
+impl<M: Transferable> Concurrent for Port<M> {}
+
+impl<M> Port<M> {
+  /// Constructs a `Port` sending with `runId` into `queue`.
+  pub fn make(runId: u64, queue: PortQueue<M>) -> Port<M> {
+    return Port<M> { runId: runId, queue: move queue }
+  }
+
+  /// Clones this cross-thread port.
+  pub fn clone(self: &Self) -> Port<M> {
+    return Port<M> { runId: self.runId, queue: self.queue.clone() }
+  }
+
+  /// Sends `message` across threads toward the component's App-thread inbox.
+  pub fn send(self: &Self, message: M) -> () {
+    self.queue.push(self.runId, move message)
+    return ()
+  }
+}
+
+/// Drains buffered `PortQueue` envelopes for a typed `Inbox<M>`, filtering by open run records.
+pub fn drainPortQueueToInbox<M>(
+  queue: &PortQueue<M>,
+  inbox: &Inbox<M>,
+  runOps: &[Shared<OpRecord>],
+) -> usize {
+  let mut envelopes = queue.takeAll()
+  let mut delivered: usize = 0
+  while List<PortEnvelope<M>>.length(&envelopes) > 0 {
+    let env = List<PortEnvelope<M>>.remove(&mut envelopes, 0)
+    if env.runId == 0 {
+      inbox.pushPlain(move env.message)
+      delivered = delivered + 1
+    } else {
+      let mut foundOp = Option<Shared<OpRecord>>.None
+      let mut i: usize = 0
+      while i < runOps.length {
+        if opRunId(&runOps[i]) == env.runId {
+          if isOpOpen(&runOps[i]) {
+            foundOp = Option<Shared<OpRecord>>.Some {
+              value: Shared<OpRecord>.clone(&runOps[i]),
+            }
+          }
+          break
+        }
+        i = i + 1
+      }
+      if let Option<Shared<OpRecord>>.Some { value: op } = move foundOp {
+        inbox.pushEntry(DeliveredMessage<M> {
+          message: move env.message,
+          op: Option<Shared<OpRecord>>.Some { value: move op },
+          finalSlot: Option<String>.None,
+        })
+        delivered = delivered + 1
+      } else {
+        drop env.message
+      }
+    }
+  }
+  return delivered
+}
+
+fn snapshotRunOps(runOpsShared: &Shared<List<Shared<OpRecord>>>) -> List<Shared<OpRecord>> {
+  let mut taken = Shared<List<Shared<OpRecord>>>.withMut<List<Shared<OpRecord>>>(
+    runOpsShared,
+    |list: &mut List<Shared<OpRecord>>| -> List<Shared<OpRecord>> {
+      return Intrinsic.replace(list.*, List<Shared<OpRecord>>.make())
+    },
+  )
+  let mut copy = List<Shared<OpRecord>>.make()
+  let sl = List<Shared<OpRecord>>.asSlice(&taken)
+  let mut i: usize = 0
+  while i < sl.length {
+    runAlloc(List<Shared<OpRecord>>.append(&mut copy, Shared<OpRecord>.clone(&sl[i])))
+    i = i + 1
+  }
+  Shared<List<Shared<OpRecord>>>.withMut<()>(
+    runOpsShared,
+    |list: &mut List<Shared<OpRecord>>| -> () {
+      drop Intrinsic.replace(list.*, move taken)
+      return ()
+    },
+  )
+  return move copy
+}
+
+/// Drains buffered `PortQueue` envelopes for `inbox` against the scheduler's shared `runOps`.
+pub fn drainPortQueueWithSharedOps<M>(
+  queue: &PortQueue<M>,
+  inbox: &Inbox<M>,
+  runOpsShared: &Shared<List<Shared<OpRecord>>>,
+) -> usize {
+  let snapshot = snapshotRunOps(runOpsShared)
+  return drainPortQueueToInbox(queue, inbox, snapshot.asSlice())
+}
+
+// ---------------------------------------------------------------------------
+// Erased Port Draining & Queued Runs inside `FiberScheduler`
+// ---------------------------------------------------------------------------
+
+interface PortDrainOps {
+  fn drainInstancePorts(self: &Self, live: bool, runOps: &[Shared<OpRecord>]) -> usize
+  fn closePort(self: &Self) -> ()
+}
+
+struct TypedPortDrain<M: 'static> {
+  inbox: Inbox<M>,
+  queue: PortQueue<M>,
+}
+
+impl<M> PortDrainOps for TypedPortDrain<M> {
+  fn drainInstancePorts(self: &Self, live: bool, runOps: &[Shared<OpRecord>]) -> usize {
+    if !live {
+      drop self.queue.takeAll()
+      return 0
+    }
+    return drainPortQueueToInbox(&self.queue, &self.inbox, runOps)
+  }
+
+  fn closePort(self: &Self) -> () {
+    self.inbox.close()
+    self.queue.close()
+    return ()
+  }
+}
+
+struct ErasedPortDrain {
+  slot: RawSlot,
+  opsRef: &'static any PortDrainOps,
+}
+
+effect fn makeErasedPortDrain<M: 'static>(
+  inbox: Inbox<M>,
+  queue: PortQueue<M>,
+) -> ErasedPortDrain ! OutOfMemoryError ? &mut Allocator {
+  let boxed = run makeRawSlot<TypedPortDrain<M>>(TypedPortDrain<M> {
+    inbox: move inbox,
+    queue: move queue,
+  })
+  let typedRef: &'static TypedPortDrain<M> = borrowRawStatic<TypedPortDrain<M>>(&boxed)
+  let opsRef: &'static any PortDrainOps = typedRef
+  return ErasedPortDrain { slot: move boxed, opsRef: opsRef }
+}
+
+/// Lifecycle phase of a named `latest` / `queue` slot for a component instance.
+pub enum SlotPhase {
+  Idle,
+  Running,
+  DeliveringFinal,
+  Draining,
+}
+
+struct ActiveRun {
+  runId: u64,
+  ownerId: u64,
+  op: Shared<OpRecord>,
+  taskId: TaskId,
+  fiber: Fiber<(), FiberErr>,
+}
+
+/// Erased fiber thunk paired with its reserved `OpRecord`.
+interface QueuedRunOps {
+  effect fn launch(
+    self: &Self,
+    driver: &mut LocalDriver,
+    shell: &ShellCoordinator,
+    pool: &PoolCoordinator,
+  ) -> ActiveRun ! OutOfMemoryError | TaskIdExhaustedError
+}
+
+struct QueuedRunBox<W: 'static> {
+  ownerId: u64,
+  op: Shared<OpRecord>,
+  work: Shared<Option<W>>,
+}
+
+effect fn runFiberBody<
+  W: 'static
+    + once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool
+    >,
+>(
+  work: W,
+  shellClient: BridgeShellProvider,
+  poolClient: PoolClient,
+) -> () ! FiberErr ? &mut Scheduler | &mut MonotonicClock {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut shell = move shellClient
+  let mut pool = move poolClient
+  return run move work
+    |> Effect.provideMut<Allocator>(&mut allocator)
+    |> Effect.provideMut<Shell>(&mut shell)
+    |> Effect.provideMut<Pool>(&mut pool)
+}
+
+impl<
+  W: once Effect<'static;
+    ()
+    ! FiberErr
+    ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool
+  >,
+> QueuedRunOps for QueuedRunBox<W> {
+  effect fn launch(
+    self: &Self,
+    driver: &mut LocalDriver,
+    shell: &ShellCoordinator,
+    pool: &PoolCoordinator,
+  ) -> ActiveRun ! OutOfMemoryError | TaskIdExhaustedError {
+    let taken = Shared<Option<W>>.withMut<Option<W>>(
+      &self.work,
+      |slot: &mut Option<W>| -> Option<W> {
+        return Intrinsic.replace(slot.*, Option<W>.None)
+      },
+    )
+    let work = match move taken {
+      Option<W>.Some { value } => move value
+      Option<W>.None => {
+        return Intrinsic.trap("QueuedRunBox.launch: work already launched")
+      }
+    }
+    let opClone = Shared<OpRecord>.clone(&self.op)
+    let wrapped = runFiberBody<W>(
+      move work,
+      shell.client(),
+      pool.clientForRun(Option<Shared<OpRecord>>.Some { value: Shared<OpRecord>.clone(&opClone) }),
+    )
+    let handle = run driver.spawn<(), FiberErr>(move wrapped)
+    let taskId = handle.id()
+    let fiber = handle.intoFiber()
+    return ActiveRun {
+      runId: opRunId(&opClone),
+      ownerId: self.ownerId,
+      op: move opClone,
+      taskId: taskId,
+      fiber: move fiber,
+    }
+  }
+}
+
+/// Type-erased pending fiber run created by [`FiberScheduler`] / [`Cx`].
+pub struct ErasedRun {
+  slot: RawSlot,
+  opsRef: &'static any QueuedRunOps,
+}
+
+effect fn makeErasedRunEffect<
+  W: 'static
+    + once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool
+    >,
+>(
+  ownerId: u64,
+  op: Shared<OpRecord>,
+  work: W,
+) -> ErasedRun ! OutOfMemoryError ? &mut Allocator {
+  let workShared = run Shared<Option<W>>.make(Option<W>.Some { value: move work })
+  let raw = run makeRawSlot<QueuedRunBox<W>>(QueuedRunBox<W> {
+    ownerId: ownerId,
+    op: move op,
+    work: move workShared,
+  })
+  let typedRef: &'static QueuedRunBox<W> = borrowRawStatic<QueuedRunBox<W>>(&raw)
+  let opsRef: &'static any QueuedRunOps = typedRef
+  return ErasedRun { slot: move raw, opsRef: opsRef }
+}
+
+/// Boxes a component fiber body `work` bound to `(ownerId, op)` into an [`ErasedRun`].
+pub fn makeErasedRun<
+  W: 'static
+    + once Effect<'static;
+      ()
+      ! FiberErr
+      ? &mut Scheduler | &mut MonotonicClock | &mut Allocator | &mut Shell | &mut Pool
+    >,
+>(
+  ownerId: u64,
+  op: Shared<OpRecord>,
+  work: W,
+) -> ErasedRun {
+  return runAlloc(makeErasedRunEffect<W>(ownerId, move op, move work))
+}
+
+struct SlotEntry {
+  ownerId: u64,
+  name: String,
+  phase: SlotPhase,
+  active: Option<ActiveRun>,
+  drainingOp: Option<Shared<OpRecord>>,
+  waitingLatest: Option<ErasedRun>,
+  queuedRuns: List<ErasedRun>,
+  pendingFinalCount: usize,
+  cancelledVisible: bool,
+}
+
+struct InstanceEntry {
+  ownerId: u64,
+  live: bool,
+  drains: List<ErasedPortDrain>,
+}
+
+/// App-thread scheduler managing `LocalDriver` fibers, keyed slots, `Services`, and external queues.
+pub struct FiberScheduler {
+  driver: LocalDriver,
+  loopWaiter: Waiter,
+  pool: PoolCoordinator,
+  io: IoCoordinator,
+  shell: ShellCoordinator,
+  registry: Shared<Services>,
+  instances: List<InstanceEntry>,
+  slots: List<SlotEntry>,
+  unkeyed: List<ActiveRun>,
+  runOps: Shared<List<Shared<OpRecord>>>,
+  warnings: List<String>,
+  slotDirty: bool,
+  dirtySlotOwners: List<u64>,
+  nextRunId: Shared<u64>,
+}
+
+fn recordSlotOwnerDirty(slotDirty: &mut bool, owners: &mut List<u64>, ownerId: u64) -> () {
+  slotDirty.* = true
+  if ownerId == 0 {
+    return ()
+  }
+  let slice = List<u64>.asSlice(&owners.*)
+  let mut i: usize = 0
+  while i < slice.length {
+    if slice[i] == ownerId {
+      return ()
+    }
+    i = i + 1
+  }
+  drop slice
+  runAlloc(List<u64>.append(&mut owners.*, ownerId))
+  return ()
+}
+
+fn dropQueuedOps(queued: &mut List<ErasedRun>) -> () {
+  List<ErasedRun>.clear(&mut queued.*)
+  return ()
+}
+
+fn findInstanceIndex(instances: &[InstanceEntry], ownerId: u64) -> Option<usize> {
+  let mut i: usize = 0
+  while i < instances.length {
+    if instances[i].ownerId == ownerId {
+      return Option<usize>.Some { value: i }
+    }
+    i = i + 1
+  }
+  return Option<usize>.None
+}
+
+fn findSlotIndex(slots: &[SlotEntry], ownerId: u64, name: string) -> Option<usize> {
+  let mut i: usize = 0
+  while i < slots.length {
+    if slots[i].ownerId == ownerId && String.view(&slots[i].name) == name {
+      return Option<usize>.Some { value: i }
+    }
+    i = i + 1
+  }
+  return Option<usize>.None
+}
+
+impl FiberScheduler {
+  /// Creates an inline scheduler using an arbitrary monotonic clock `C` (headless `TestShell`).
+  pub effect fn makeInlineForClock<C: MonotonicClock>(
+    clock: &mut C,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let waiter = run Waiter.make()
+    let wake = waiter.handle()
+    let driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    let ioCoord = IoCoordinator.inline()
+    let registry = run Shared<Services>.make(Services.make(ioCoord.handle()))
+    return FiberScheduler {
+      driver: move driver,
+      loopWaiter: move waiter,
+      pool: PoolCoordinator.inline(),
+      io: move ioCoord,
+      shell: run ShellCoordinator.headless(move wake),
+      registry: move registry,
+      instances: List<InstanceEntry>.make(),
+      slots: List<SlotEntry>.make(),
+      unkeyed: List<ActiveRun>.make(),
+      runOps: run Shared<List<Shared<OpRecord>>>.make(List<Shared<OpRecord>>.make()),
+      warnings: List<String>.make(),
+      slotDirty: false,
+      dirtySlotOwners: List<u64>.make(),
+      nextRunId: run Shared<u64>.make(1),
+    }
+  }
+
+  /// Creates an inline scheduler using `clock` and headless `TestShell` (zero background threads).
+  pub effect fn makeInline(
+    clock: &mut VirtualClock,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let waiter = run Waiter.make()
+    let wake = waiter.handle()
+    let driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    let ioCoord = IoCoordinator.inline()
+    let registry = run Shared<Services>.make(Services.make(ioCoord.handle()))
+    return FiberScheduler {
+      driver: move driver,
+      loopWaiter: move waiter,
+      pool: PoolCoordinator.inline(),
+      io: move ioCoord,
+      shell: run ShellCoordinator.headless(move wake),
+      registry: move registry,
+      instances: List<InstanceEntry>.make(),
+      slots: List<SlotEntry>.make(),
+      unkeyed: List<ActiveRun>.make(),
+      runOps: run Shared<List<Shared<OpRecord>>>.make(List<Shared<OpRecord>>.make()),
+      warnings: List<String>.make(),
+      slotDirty: false,
+      dirtySlotOwners: List<u64>.make(),
+      nextRunId: run Shared<u64>.make(1),
+    }
+  }
+
+  /// Creates a scheduler wired to real `appPool` and `ioPool` work pools and a headless shell.
+  pub effect fn makeWithPools<C: MonotonicClock>(
+    appPool: WorkPoolHandle,
+    ioPool: WorkPoolHandle,
+    clock: &mut C,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let waiter = run Waiter.make()
+    let wake = waiter.handle()
+    let shellCoord = run ShellCoordinator.headless(move wake)
+    return run FiberScheduler.makeWithWaiterPoolsAndShell<C>(
+      move waiter,
+      move appPool,
+      move ioPool,
+      move shellCoord,
+      &mut clock,
+    )
+  }
+
+  /// Creates an inline scheduler sharing caller's `waiter` and `shell` coordinator.
+  pub effect fn makeWithWaiterAndShell<C: MonotonicClock>(
+    waiter: Waiter,
+    shell: ShellCoordinator,
+    clock: &mut C,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    let ioCoord = IoCoordinator.inline()
+    let registry = run Shared<Services>.make(Services.make(ioCoord.handle()))
+    return FiberScheduler {
+      driver: move driver,
+      loopWaiter: move waiter,
+      pool: PoolCoordinator.inline(),
+      io: move ioCoord,
+      shell: move shell,
+      registry: move registry,
+      instances: List<InstanceEntry>.make(),
+      slots: List<SlotEntry>.make(),
+      unkeyed: List<ActiveRun>.make(),
+      runOps: run Shared<List<Shared<OpRecord>>>.make(List<Shared<OpRecord>>.make()),
+      warnings: List<String>.make(),
+      slotDirty: false,
+      dirtySlotOwners: List<u64>.make(),
+      nextRunId: run Shared<u64>.make(1),
+    }
+  }
+
+  /// Creates a scheduler wired to caller's `waiter`, real `appPool`/`ioPool`, and `shell`.
+  pub effect fn makeWithWaiterPoolsAndShell<C: MonotonicClock>(
+    waiter: Waiter,
+    appPool: WorkPoolHandle,
+    ioPool: WorkPoolHandle,
+    shell: ShellCoordinator,
+    clock: &mut C,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let wake = waiter.handle()
+    let driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    let poolCoord = run PoolCoordinator.pooled(move appPool, wake.clone())
+    let ioCoord = run IoCoordinator.pooled(move ioPool, move wake)
+    let registry = run Shared<Services>.make(Services.make(ioCoord.handle()))
+    return FiberScheduler {
+      driver: move driver,
+      loopWaiter: move waiter,
+      pool: move poolCoord,
+      io: move ioCoord,
+      shell: move shell,
+      registry: move registry,
+      instances: List<InstanceEntry>.make(),
+      slots: List<SlotEntry>.make(),
+      unkeyed: List<ActiveRun>.make(),
+      runOps: run Shared<List<Shared<OpRecord>>>.make(List<Shared<OpRecord>>.make()),
+      warnings: List<String>.make(),
+      slotDirty: false,
+      dirtySlotOwners: List<u64>.make(),
+      nextRunId: run Shared<u64>.make(1),
+    }
+  }
+
+  /// Upgrades `self.pool` and `self.io` from inline to host-supplied work pools.
+  pub effect fn attachPools(
+    self: &mut Self,
+    appPool: WorkPoolHandle,
+    ioPool: WorkPoolHandle,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let wake = self.loopWaiter.handle()
+    self.pool = run PoolCoordinator.pooled(move appPool, wake.clone())
+    self.io = run IoCoordinator.pooled(move ioPool, move wake)
+    let newIo = self.io.handle()
+    Shared<Services>.withMut<()>(
+      &self.registry,
+      |s: &mut Services| -> () {
+        s.ioHandle = move newIo
+        return ()
+      },
+    )
+    return ()
+  }
+
+  /// Returns a wake handle targeting this scheduler's `Waiter`.
+  pub fn wakeHandle(self: &Self) -> WakeHandle {
+    return self.loopWaiter.handle()
+  }
+
+  /// Borrows the scheduler's `Waiter`.
+  pub fn waiter(self: &Self) -> &Waiter {
+    return &self.loopWaiter
+  }
+
+  /// Borrows the shared run-id generator cell.
+  pub fn nextRunIdCell(self: &Self) -> &Shared<u64> {
+    return &self.nextRunId
+  }
+
+  /// Clones the scheduler's shared list of active `OpRecord`s.
+  pub fn sharedRunOps(self: &Self) -> Shared<List<Shared<OpRecord>>> {
+    return Shared<List<Shared<OpRecord>>>.clone(&self.runOps)
+  }
+
+  /// Borrows the shared [`Services`] registry.
+  pub fn services(self: &Self) -> &Shared<Services> {
+    return &self.registry
+  }
+
+  /// Registers a singleton app service capability on this scheduler.
+  pub fn provideService<T: Handle + 'static>(self: &mut Self, value: T) -> () {
+    let tid = Reflect.typeId<T>()
+    let raw = runAlloc(makeRawSlot<T>(move value))
+    let mut entry = ServiceEntry {
+      typeId: tid,
+      slot: move raw,
+    }
+    let mut taken = Shared<Services>.withMut<List<ServiceEntry>>(
+      &self.registry,
+      |s: &mut Services| -> List<ServiceEntry> {
+        return Intrinsic.replace(s.entries, List<ServiceEntry>.make())
+      },
+    )
+    let mut foundIdx = Option<usize>.None
+    let slice = List<ServiceEntry>.asSlice(&taken)
+    let mut i: usize = 0
+    while i < slice.length {
+      if &slice[i].typeId == &tid {
+        foundIdx = Option<usize>.Some { value: i }
+        break
+      }
+      i = i + 1
+    }
+    if let Option<usize>.Some { value: idx } = move foundIdx {
+      let mutSlice = List<ServiceEntry>.asMutSlice(&mut taken)
+      drop Intrinsic.replace(mutSlice[idx], move entry)
+    } else {
+      runAlloc(List<ServiceEntry>.append(&mut taken, move entry))
+    }
+    Shared<Services>.withMut<()>(
+      &self.registry,
+      |s: &mut Services| -> () {
+        s.entries = move taken
+        return ()
+      },
+    )
+    return ()
+  }
+
+  /// Returns a cloned singleton app service capability if registered on this scheduler.
+  pub fn tryGetService<T: Handle + 'static>(self: &Self) -> Option<T> {
+    return Shared<Services>.with<Option<T>>(
+      &self.registry,
+      |s: &Services| -> Option<T> { return s.tryGet<T>() },
+    )
+  }
+
+  /// Borrows the [`PoolCoordinator`].
+  pub fn poolCoordinator(self: &mut Self) -> &mut PoolCoordinator {
+    return &mut self.pool
+  }
+
+  /// Borrows the [`IoCoordinator`].
+  pub fn ioCoordinator(self: &Self) -> &IoCoordinator {
+    return &self.io
+  }
+
+  /// Borrows the [`ShellCoordinator`].
+  pub fn shellCoordinator(self: &mut Self) -> &mut ShellCoordinator {
+    return &mut self.shell
+  }
+
+  /// Reserves a fresh [`OpRecord`] for `ownerId`.
+  pub effect fn reserveOp(
+    self: &mut Self,
+    ownerId: u64,
+  ) -> Shared<OpRecord> ! OutOfMemoryError ? &mut Allocator {
+    let runId = Shared<u64>.withMut<u64>(
+      &self.nextRunId,
+      |cell: &mut u64| -> u64 {
+        let cur = cell.*
+        cell.* = cur + 1
+        return cur
+      },
+    )
+    let op = run makeOpRecord(runId, ownerId)
+    run self.ensureOpRegistered(&op)
+    return move op
+  }
+
+  /// Registers an `OpRecord` reserved outside (e.g., staged inside `Cx`).
+  pub effect fn registerOp(
+    self: &mut Self,
+    op: Shared<OpRecord>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.ensureOpRegistered(&op)
+    drop op
+    return ()
+  }
+
+  /// Registers a typed component instance inbox/port pair for scheduler port draining & unmount.
+  pub effect fn registerInbox<M: 'static>(
+    self: &mut Self,
+    ownerId: u64,
+    inbox: Inbox<M>,
+    queue: PortQueue<M>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let drain = run makeErasedPortDrain<M>(move inbox, move queue)
+    if let Option<usize>.Some { value: idx } = findInstanceIndex(self.instances.asSlice(), ownerId) {
+      let mut entry = self.instances.remove(idx)
+      entry.live = true
+      run entry.drains.append(move drain)
+      run self.instances.append(move entry)
+      return ()
+    }
+    let mut drains = List<ErasedPortDrain>.make()
+    run drains.append(move drain)
+    run self.instances.append(InstanceEntry {
+      ownerId: ownerId,
+      live: true,
+      drains: move drains,
+    })
+    return ()
+  }
+
+  /// Spawns an unkeyed background fiber owned by `ownerId` (cancelled on unmount).
+  pub effect fn spawnUnkeyed(
+    self: &mut Self,
+    ownerId: u64,
+    op: Shared<OpRecord>,
+    runnable: ErasedRun,
+  ) -> () ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    run self.ensureOpRegistered(&op)
+    let launched = run runnable.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+    run self.unkeyed.append(move launched)
+    drop ownerId
+    return ()
+  }
+
+  effect fn ensureOpRegistered(
+    self: &mut Self,
+    op: &Shared<OpRecord>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let id = opRunId(op)
+    let mut taken = Shared<List<Shared<OpRecord>>>.withMut<List<Shared<OpRecord>>>(
+      &self.runOps,
+      |list: &mut List<Shared<OpRecord>>| -> List<Shared<OpRecord>> {
+        return Intrinsic.replace(list.*, List<Shared<OpRecord>>.make())
+      },
+    )
+    let mut found = false
+    let slice = taken.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if opRunId(&slice[i]) == id {
+        found = true
+        break
+      }
+      i = i + 1
+    }
+    if !found {
+      run List<Shared<OpRecord>>.append(&mut taken, Shared<OpRecord>.clone(op))
+    }
+    Shared<List<Shared<OpRecord>>>.withMut<()>(
+      &self.runOps,
+      |list: &mut List<Shared<OpRecord>>| -> () {
+        list.* = move taken
+        return ()
+      },
+    )
+    return ()
+  }
+
+  effect fn getOrCreateSlotIndex(
+    self: &mut Self,
+    ownerId: u64,
+    name: string,
+  ) -> usize ! OutOfMemoryError ? &mut Allocator {
+    if let Option<usize>.Some { value } = findSlotIndex(self.slots.asSlice(), ownerId, name) {
+      return value
+    }
+    let nameOwned = run String.copy(name)
+    run List<SlotEntry>.append(
+      &mut self.slots,
+      SlotEntry {
+        ownerId: ownerId,
+        name: move nameOwned,
+        phase: SlotPhase.Idle,
+        active: Option<ActiveRun>.None,
+        drainingOp: Option<Shared<OpRecord>>.None,
+        waitingLatest: Option<ErasedRun>.None,
+        queuedRuns: List<ErasedRun>.make(),
+        pendingFinalCount: 0,
+        cancelledVisible: false,
+      },
+    )
+    return List<SlotEntry>.length(&self.slots) - 1
+  }
+
+  /// Starts `runnable` in `(ownerId, name)` with `latest` replacement semantics.
+  ///
+  /// Interrupts any active fiber in that slot; if pool compute jobs are still in flight on the
+  /// interrupted run, transitions to `Draining` and holds only this newest waiting run.
+  pub effect fn latestInSlot(
+    self: &mut Self,
+    ownerId: u64,
+    name: string,
+    op: Shared<OpRecord>,
+    runnable: ErasedRun,
+  ) -> () ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    run self.ensureOpRegistered(&op)
+    let idx = run self.getOrCreateSlotIndex(ownerId, name)
+    let slice = List<SlotEntry>.asMutSlice(&mut self.slots)
+    let slot = &mut slice[idx]
+    dropQueuedOps(&mut slot.queuedRuns)
+    slot.pendingFinalCount = 0
+    slot.cancelledVisible = false
+    let prevPhase = slot.phase
+    match prevPhase {
+      SlotPhase.Idle | SlotPhase.DeliveringFinal => {
+        let launched = run runnable.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+        slot.active = Option<ActiveRun>.Some { value: move launched }
+        slot.phase = SlotPhase.Running
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+      SlotPhase.Running => {
+        let oldActiveOpt = Intrinsic.replace(slot.active, Option<ActiveRun>.None)
+        if let Option<ActiveRun>.Some { value: oldActive } = move oldActiveOpt {
+          invalidateOp(&oldActive.op)
+          self.driver.cancel(oldActive.taskId)
+          drop oldActive.fiber
+          if activePoolJobsCount(&oldActive.op) == 0 {
+            let launched = run runnable.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+            slot.active = Option<ActiveRun>.Some { value: move launched }
+            slot.phase = SlotPhase.Running
+          } else {
+            slot.drainingOp = Option<Shared<OpRecord>>.Some { value: move oldActive.op }
+            slot.waitingLatest = Option<ErasedRun>.Some { value: move runnable }
+            slot.phase = SlotPhase.Draining
+          }
+        } else {
+          let launched = run runnable.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+          slot.active = Option<ActiveRun>.Some { value: move launched }
+          slot.phase = SlotPhase.Running
+        }
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+      SlotPhase.Draining => {
+        slot.waitingLatest = Option<ErasedRun>.Some { value: move runnable }
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+    }
+    return ()
+  }
+
+  /// Starts or queues `runnable` in `(ownerId, name)` in FIFO order (`queue` semantics).
+  pub effect fn queueInSlot(
+    self: &mut Self,
+    ownerId: u64,
+    name: string,
+    op: Shared<OpRecord>,
+    runnable: ErasedRun,
+  ) -> () ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    run self.ensureOpRegistered(&op)
+    let idx = run self.getOrCreateSlotIndex(ownerId, name)
+    let slice = List<SlotEntry>.asMutSlice(&mut self.slots)
+    let slot = &mut slice[idx]
+    slot.cancelledVisible = false
+    let prevPhase = slot.phase
+    match prevPhase {
+      SlotPhase.Idle | SlotPhase.DeliveringFinal => {
+        let launched = run runnable.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+        slot.active = Option<ActiveRun>.Some { value: move launched }
+        slot.phase = SlotPhase.Running
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+      SlotPhase.Running | SlotPhase.Draining => {
+        run List<ErasedRun>.append(&mut slot.queuedRuns, move runnable)
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+    }
+    return ()
+  }
+
+  /// Interrupts the active run in `(ownerId, name)`, clears waiting/queued runs, and hides `isRunning`.
+  pub fn cancelSlot(self: &mut Self, ownerId: u64, name: string) -> () {
+    if let Option<usize>.Some { value: idx } = findSlotIndex(self.slots.asSlice(), ownerId, name) {
+      let slice = List<SlotEntry>.asMutSlice(&mut self.slots)
+      let slot = &mut slice[idx]
+      slot.waitingLatest = Option<ErasedRun>.None
+      dropQueuedOps(&mut slot.queuedRuns)
+      slot.pendingFinalCount = 0
+      let oldActiveOpt = Intrinsic.replace(slot.active, Option<ActiveRun>.None)
+      if let Option<ActiveRun>.Some { value: oldActive } = move oldActiveOpt {
+        invalidateOp(&oldActive.op)
+        self.driver.cancel(oldActive.taskId)
+        drop oldActive.fiber
+        if activePoolJobsCount(&oldActive.op) == 0 {
+          slot.drainingOp = Option<Shared<OpRecord>>.None
+          slot.cancelledVisible = false
+          slot.phase = SlotPhase.Idle
+        } else {
+          slot.drainingOp = Option<Shared<OpRecord>>.Some { value: move oldActive.op }
+          slot.cancelledVisible = true
+          slot.phase = SlotPhase.Draining
+        }
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      } else {
+        if let SlotPhase.Draining = slot.phase {
+          slot.cancelledVisible = true
+          recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+        } else if let SlotPhase.DeliveringFinal = slot.phase {
+          slot.cancelledVisible = false
+          slot.phase = SlotPhase.Idle
+          recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Marks one final-message delivery for `(ownerId, name)` as having run `update`, moving
+  /// `DeliveringFinal` to `Idle` when no further final messages remain.
+  pub fn completeFinalDelivery(self: &mut Self, ownerId: u64, name: string) -> () {
+    if let Option<usize>.Some { value: idx } = findSlotIndex(self.slots.asSlice(), ownerId, name) {
+      let slice = List<SlotEntry>.asMutSlice(&mut self.slots)
+      let slot = &mut slice[idx]
+      if slot.pendingFinalCount > 0 {
+        slot.pendingFinalCount = slot.pendingFinalCount - 1
+      }
+      if slot.pendingFinalCount == 0 {
+        if let SlotPhase.DeliveringFinal = slot.phase {
+          slot.phase = SlotPhase.Idle
+          recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+        }
+      }
+    }
+    return ()
+  }
+
+  /// Returns whether `(ownerId, name)` is running from the UI's perspective (`isRunning`).
+  pub fn isRunning(self: &Self, ownerId: u64, name: string) -> bool {
+    return match findSlotIndex(self.slots.asSlice(), ownerId, name) {
+      Option<usize>.Some { value: idx } => {
+        let slot = &List<SlotEntry>.asSlice(&self.slots)[idx]
+        match slot.phase {
+          SlotPhase.Idle => false
+          SlotPhase.Running => true
+          SlotPhase.DeliveringFinal => true
+          SlotPhase.Draining => !slot.cancelledVisible
+        }
+      }
+      Option<usize>.None => false
+    }
+  }
+
+  /// Returns whether `(ownerId, name)` is currently draining active worker pool jobs in `Draining`.
+  pub fn isDraining(self: &Self, ownerId: u64, name: string) -> bool {
+    return match findSlotIndex(self.slots.asSlice(), ownerId, name) {
+      Option<usize>.Some { value: idx } => {
+        let slot = &List<SlotEntry>.asSlice(&self.slots)[idx]
+        match slot.phase {
+          SlotPhase.Draining => true
+          _ => false
+        }
+      }
+      Option<usize>.None => false
+    }
+  }
+
+  /// Returns and clears the dirty flag flipped whenever any slot changes visible running state.
+  pub fn takeSlotDirty(self: &mut Self) -> bool {
+    let was = self.slotDirty
+    self.slotDirty = false
+    return was
+  }
+
+  /// Returns and clears the list of component owner ids whose slot running state changed.
+  pub fn takeDirtySlotOwners(self: &mut Self) -> List<u64> {
+    return Intrinsic.replace(self.dirtySlotOwners, List<u64>.make())
+  }
+
+  /// Unmounts component `ownerId`, cancelling all unkeyed and slotted runs and closing its ports.
+  pub fn unmountInstance(self: &mut Self, ownerId: u64) -> () {
+    let mut instIdx: usize = 0
+    while instIdx < self.instances.length() {
+      let instSlice = self.instances.asMutSlice()
+      if instSlice[instIdx].ownerId == ownerId {
+        instSlice[instIdx].live = false
+        let drains = instSlice[instIdx].drains.asSlice()
+        let mut d: usize = 0
+        while d < drains.length {
+          drains[d].opsRef.closePort()
+          d = d + 1
+        }
+        drop self.instances.remove(instIdx)
+        break
+      }
+      instIdx = instIdx + 1
+    }
+
+    let mut uIdx: usize = 0
+    while uIdx < self.unkeyed.length() {
+      if self.unkeyed.asSlice()[uIdx].ownerId == ownerId {
+        let ar = self.unkeyed.remove(uIdx)
+        invalidateOp(&ar.op)
+        self.driver.cancel(ar.taskId)
+        drop ar.fiber
+      } else {
+        uIdx = uIdx + 1
+      }
+    }
+
+    let mut sIdx: usize = 0
+    while sIdx < self.slots.length() {
+      if self.slots.asSlice()[sIdx].ownerId == ownerId {
+        let slot = &mut self.slots.asMutSlice()[sIdx]
+        slot.waitingLatest = Option<ErasedRun>.None
+        dropQueuedOps(&mut slot.queuedRuns)
+        slot.pendingFinalCount = 0
+        let oldActiveOpt = Intrinsic.replace(slot.active, Option<ActiveRun>.None)
+        if let Option<ActiveRun>.Some { value: oldActive } = move oldActiveOpt {
+          invalidateOp(&oldActive.op)
+          self.driver.cancel(oldActive.taskId)
+          drop oldActive.fiber
+          if activePoolJobsCount(&oldActive.op) > 0 {
+            slot.drainingOp = Option<Shared<OpRecord>>.Some { value: move oldActive.op }
+            slot.cancelledVisible = true
+            slot.phase = SlotPhase.Draining
+          } else {
+            slot.phase = SlotPhase.Idle
+          }
+        } else {
+          if let SlotPhase.Draining = slot.phase {
+            slot.cancelledVisible = true
+          } else {
+            slot.phase = SlotPhase.Idle
+          }
+        }
+        recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+      }
+      sIdx = sIdx + 1
+    }
+    return ()
+  }
+
+  /// Records a diagnostic warning (e.g., dangling `cx.sender`/`cx.port` or missing `sendTo` target).
+  pub fn recordDanglingWarning(self: &mut Self, warning: string) -> () {
+    let owned = runAlloc(String.copy(warning))
+    runAlloc(List<String>.append(&mut self.warnings, move owned))
+    return ()
+  }
+
+  /// Records a general framework diagnostic warning.
+  pub fn recordWarning(self: &mut Self, warning: string) -> () {
+    self.recordDanglingWarning(warning)
+    return ()
+  }
+
+  /// Borrows recorded framework diagnostic warnings.
+  pub fn danglingWarnings(self: &Self) -> &[String] {
+    return self.warnings.asSlice()
+  }
+
+  /// Drains pool/I/O/shell/port completions, promotes finished `Draining` slots, and cleans dead ops.
+  pub effect fn drainExternalEvents(
+    self: &mut Self,
+  ) -> usize ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    let pCount = run self.pool.drainEvents()
+    let iCount = run self.io.drainEvents()
+    let sCount = run self.shell.drainEvents()
+
+    let mut qCount: usize = 0
+    let runSnapshot = snapshotRunOps(&self.runOps)
+    let runSlice = runSnapshot.asSlice()
+    let instSlice = self.instances.asSlice()
+    let mut ii: usize = 0
+    while ii < instSlice.length {
+      let drains = instSlice[ii].drains.asSlice()
+      let mut di: usize = 0
+      while di < drains.length {
+        qCount = qCount + drains[di].opsRef.drainInstancePorts(instSlice[ii].live, runSlice)
+        di = di + 1
+      }
+      ii = ii + 1
+    }
+    drop runSnapshot
+
+    let mut sIdx: usize = 0
+    while sIdx < List<SlotEntry>.length(&self.slots) {
+      let slotSlice = List<SlotEntry>.asMutSlice(&mut self.slots)
+      let slot = &mut slotSlice[sIdx]
+      let slotOwnerId = slot.ownerId
+      if let SlotPhase.Draining = slot.phase {
+        let stillBusy = match &slot.drainingOp {
+          Option<Shared<OpRecord>>.Some { value: dop } => activePoolJobsCount(&dop) > 0
+          Option<Shared<OpRecord>>.None => false
+        }
+        if !stillBusy {
+          slot.drainingOp = Option<Shared<OpRecord>>.None
+          slot.cancelledVisible = false
+          let nextLatest = Intrinsic.replace(slot.waitingLatest, Option<ErasedRun>.None)
+          if let Option<ErasedRun>.Some { value: latestWork } = move nextLatest {
+            let launched = run latestWork.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+            slot.active = Option<ActiveRun>.Some { value: move launched }
+            slot.phase = SlotPhase.Running
+            recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, slotOwnerId)
+          } else if List<ErasedRun>.length(&slot.queuedRuns) > 0 {
+            let queuedWork = List<ErasedRun>.remove(&mut slot.queuedRuns, 0)
+            let launched = run queuedWork.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+            slot.active = Option<ActiveRun>.Some { value: move launched }
+            slot.phase = SlotPhase.Running
+            recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, slotOwnerId)
+          } else {
+            slot.phase = if slot.pendingFinalCount > 0 {
+              SlotPhase.DeliveringFinal
+            } else {
+              SlotPhase.Idle
+            }
+            recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, slotOwnerId)
+          }
+        }
+      }
+      sIdx = sIdx + 1
+    }
+
+    // Retire closed/invalidated op records with zero active pool jobs (already-delivered inbox
+    // messages retain their own `OpRecord` clone until consumed or unmounted).
+    Shared<List<Shared<OpRecord>>>.withMut<()>(
+      &self.runOps,
+      |list: &mut List<Shared<OpRecord>>| -> () {
+        let mut rIdx: usize = 0
+        while rIdx < List<Shared<OpRecord>>.length(&list.*) {
+          let op = &List<Shared<OpRecord>>.asSlice(&list.*)[rIdx]
+          if !isOpOpen(&op) && activePoolJobsCount(&op) == 0 {
+            drop List<Shared<OpRecord>>.remove(&mut list.*, rIdx)
+          } else {
+            rIdx = rIdx + 1
+          }
+        }
+        return ()
+      },
+    )
+
+    return pCount + iCount + sCount + qCount
+  }
+
+  /// Collects finished unkeyed and slotted fibers via non-parking `tryAwait()`, promoting queued runs.
+  effect fn collectCompleted(
+    self: &mut Self,
+  ) -> () ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    let mut uIdx: usize = 0
+    while uIdx < List<ActiveRun>.length(&self.unkeyed) {
+      let ar = List<ActiveRun>.remove(&mut self.unkeyed, uIdx)
+      let ActiveRun { runId, ownerId, op, taskId, fiber } = move ar
+      match move fiber.tryAwait() {
+        Result<Outcome<(), FiberErr>, Fiber<(), FiberErr>>.Success { value: outcome } => {
+          let Outcome<(), FiberErr> { value } = move outcome
+          let succeeded = match move value {
+            Success<()> { .. } => !isOpInvalidated(&op)
+            _ => false
+          }
+          closeOp(&op)
+          if !succeeded {
+            invalidateOp(&op)
+          }
+        }
+        Result<Outcome<(), FiberErr>, Fiber<(), FiberErr>>.Failure { error: pendingFiber } => {
+          run List<ActiveRun>.insert(
+            &mut self.unkeyed,
+            uIdx,
+            ActiveRun {
+              runId: runId,
+              ownerId: ownerId,
+              op: move op,
+              taskId: taskId,
+              fiber: move pendingFiber,
+            },
+          )
+          uIdx = uIdx + 1
+        }
+      }
+    }
+
+    let mut sIdx: usize = 0
+    while sIdx < List<SlotEntry>.length(&self.slots) {
+      let slotSlice = List<SlotEntry>.asMutSlice(&mut self.slots)
+      let slot = &mut slotSlice[sIdx]
+      if let SlotPhase.Running = slot.phase {
+        let activeOpt = Intrinsic.replace(slot.active, Option<ActiveRun>.None)
+        if let Option<ActiveRun>.Some { value: ar } = move activeOpt {
+          let ActiveRun { runId, ownerId, op, taskId, fiber } = move ar
+          match move fiber.tryAwait() {
+            Result<Outcome<(), FiberErr>, Fiber<(), FiberErr>>.Success { value: outcome } => {
+              let Outcome<(), FiberErr> { value } = move outcome
+              let succeeded = match move value {
+                Success<()> { .. } => !isOpInvalidated(&op)
+                _ => false
+              }
+              closeOp(&op)
+              if succeeded {
+                slot.pendingFinalCount = slot.pendingFinalCount + 1
+              } else {
+                invalidateOp(&op)
+              }
+              if List<ErasedRun>.length(&slot.queuedRuns) > 0 {
+                let nextQueued = List<ErasedRun>.remove(&mut slot.queuedRuns, 0)
+                let launched = run nextQueued.opsRef.launch(&mut self.driver, &self.shell, &self.pool)
+                slot.active = Option<ActiveRun>.Some { value: move launched }
+                slot.phase = SlotPhase.Running
+                recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+              } else {
+                slot.phase = if slot.pendingFinalCount > 0 {
+                  SlotPhase.DeliveringFinal
+                } else {
+                  SlotPhase.Idle
+                }
+                recordSlotOwnerDirty(&mut self.slotDirty, &mut self.dirtySlotOwners, ownerId)
+              }
+            }
+            Result<Outcome<(), FiberErr>, Fiber<(), FiberErr>>.Failure { error: pendingFiber } => {
+              slot.active = Option<ActiveRun>.Some {
+                value: ActiveRun {
+                  runId: runId,
+                  ownerId: ownerId,
+                  op: move op,
+                  taskId: taskId,
+                  fiber: move pendingFiber,
+                },
+              }
+            }
+          }
+        }
+      }
+      sIdx = sIdx + 1
+    }
+    return ()
+  }
+
+  /// Drives ready tasks for up to `budget` activations against `clock`, drains external events,
+  /// and collects finished fibers without blocking.
+  pub effect fn step<C: MonotonicClock>(
+    self: &mut Self,
+    clock: &mut C,
+    budget: usize,
+  ) -> StepResult ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator {
+    drop run self.drainExternalEvents()
+    let result = run self.driver.step(budget) |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    run self.collectCompleted()
+    drop run self.drainExternalEvents()
+    return move result
+  }
+
+  /// Returns `LocalDriver.nextDeadline()`.
+  pub fn nextDeadline(self: &Self) -> Option<Mark> {
+    return self.driver.nextDeadline()
+  }
+
+  /// Returns `LocalDriver.hasReady()`.
+  pub fn hasReady(self: &Self) -> bool {
+    return self.driver.hasReady()
+  }
+
+  /// Returns `LocalDriver.liveTasks()`.
+  pub fn liveTasks(self: &Self) -> usize {
+    return self.driver.liveTasks()
+  }
+
+  /// Returns `true` if any unkeyed fiber, keyed slot, or driver task is still active or queued.
+  pub fn hasWork(self: &Self) -> bool {
+    if self.unkeyed.length() != 0 {
+      return true
+    }
+    let slots = self.slots.asSlice()
+    let mut i: usize = 0
+    while i < slots.length {
+      let slot = &slots[i]
+      let busy = match slot.phase {
+        SlotPhase.Idle => false
+        SlotPhase.Running => true
+        SlotPhase.DeliveringFinal => true
+        SlotPhase.Draining => true
+      }
+      if busy || slot.waitingLatest.isSome() || slot.queuedRuns.length() != 0 {
+        return true
+      }
+      i = i + 1
+    }
+    return self.driver.liveTasks() != 0
+  }
+
+  /// Total number of fiber runs reserved on this scheduler since mount.
+  pub fn spawnedCount(self: &Self) -> u64 {
+    let next = Shared<u64>.with<u64>(&self.nextRunId, |cell: &u64| -> u64 { return cell.* })
+    if next <= 1 {
+      return 0
+    }
+    return next - 1
+  }
+
+  /// Formats human-readable status lines for all active, draining, waiting, and queued work.
+  pub effect fn workLines(self: &Self) -> List<String>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut lines = List<String>.make()
+    let unkeyed = self.unkeyed.asSlice()
+    let mut i: usize = 0
+    while i < unkeyed.length {
+      let item = &unkeyed[i]
+      let prefix = if isOpInvalidated(&item.op) { "cancelled " } else { "running " }
+      run appendWorkLine(&mut lines, prefix, "fiber", item.ownerId)
+      i = i + 1
+    }
+    let slots = self.slots.asSlice()
+    let mut s: usize = 0
+    while s < slots.length {
+      let slot = &slots[s]
+      let slotName = String.view(&slot.name)
+      match slot.phase {
+        SlotPhase.Running => {
+          let prefix = if slot.cancelledVisible { "cancelled " } else { "running " }
+          run appendWorkLine(&mut lines, prefix, slotName, slot.ownerId)
+        }
+        SlotPhase.Draining => {
+          run appendWorkLine(&mut lines, "draining ", slotName, slot.ownerId)
+        }
+        SlotPhase.DeliveringFinal => {
+          run appendWorkLine(&mut lines, "running ", slotName, slot.ownerId)
+        }
+        SlotPhase.Idle => {}
+      }
+      if slot.waitingLatest.isSome() {
+        run appendWorkLine(&mut lines, "waiting ", slotName, slot.ownerId)
+      }
+      let mut q: usize = 0
+      while q < slot.queuedRuns.length() {
+        run appendWorkLine(&mut lines, "queued ", slotName, slot.ownerId)
+        q = q + 1
+      }
+      s = s + 1
+    }
+    return move lines
+  }
+}
+
+effect fn appendU64(out: &mut String, value: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value == 0 {
+    run out.append("0")
+    return ()
+  }
+  let mut digits: [usize; 24] = [0; 24]
+  let mut count: usize = 0
+  let mut n = value
+  while n > 0 {
+    digits[count] = u64.toUsize(n % 10)
+    n = n / 10
+    count = count + 1
+  }
+  while count > 0 {
+    count = count - 1
+    run out.append(String.slice("0123456789", digits[count], 1))
+  }
+}
+
+effect fn appendWorkLine(
+  lines: &mut List<String>,
+  prefix: string,
+  name: string,
+  ownerId: u64,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut line = run String.copy(prefix)
+  run line.append(name)
+  if ownerId > 1 {
+    run line.append(" for ")
+    run appendU64(&mut line, ownerId)
+  }
+  run lines.append(move line)
 }

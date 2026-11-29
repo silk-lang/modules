@@ -12,40 +12,37 @@ silk test --manifest-path docs/tests/silk.toml --root src/tests.silk
 
 ::source tests/src/native.silk "test effect fn aNativeAppWithoutAWindow"
 
-## A shell that takes notes
+## A shell that coordinates and logs
 
-`ShellLog` is a `Shell` for tests. It does nothing on a screen. It writes down what the program asked of it, one line for each request, and keeps a clipboard of its own.
+`FiberScheduler.makeInlineForClock` automatically provides a `ShellCoordinator`. It touches no real display: it records every shell request the component's fibers make (`setMenu`, `setTitle`, `saveFile`, `quit`), and holds open/save dialogs parked until the test answers them.
 
 ```silk
-let mut shell = ShellLog.make()
-run padBody() |> Effect.provideMut<Shell>(&mut shell)
-
-run Testing.expect(shell.has("setTitle Pad (edited)"), "the title was marked")
+run Testing.expect(rt.scheduler.shellCoordinator().has("setTitle Pad (edited)"), "the title was marked")
 ```
 
-After the program has run, the test reads the log. `shell.has(line)` asks whether a request was made.
+After the interactions settle, `rt.scheduler.shellCoordinator().has(needle)` checks whether a request was recorded.
 
 ## Saying what a window would say
 
-A real window tells the program things through subscriptions: a menu item was chosen, a dialog closed. In a test, the test says them, by posting to the ports those subscriptions listen on.
+A real window tells the component about external shell events through subscriptions and parked `Shell` replies. In a test, you deliver subscriptions directly with `rt.deliver` / `rt.setDark` and answer parked dialogs on `shellCoordinator()`:
 
-| Port | Posted text | Is heard by |
-| --- | --- | --- |
-| `PORT_MENU` | The action, as a number: `"3"` | `subs.menuAction` |
-| `PORT_FILES` | The request, then one path per line: `"2\n/tmp/note.txt"` | `subs.files` |
-| `PORT_APPEARANCE` | `"dark"` or `"light"` | `subs.appearance` |
-| `PORT_FOCUS` | `"1"` or `"0"` | `subs.windowFocus` |
-| `PORT_CLOSE` | Anything | `subs.closeRequested` |
+| Test call | Heard by |
+| --- | --- |
+| `rt.deliver(&mut page, &Delivery.menuAction(SAVE), "save")` | `subs.menuAction` |
+| `rt.setDark(&mut page, true)` | `subs.appearance` |
+| `rt.deliver(&mut page, &Delivery.windowFocus(true), "focus")` | `subs.windowFocus` |
+| `rt.deliver(&mut page, &Delivery.closeRequested(), "close")` | `subs.closeRequested` |
+| `rt.scheduler.shellCoordinator().answerDialog(reqId, paths)` | Parked `Shell.openFile` / `Shell.saveFile` fiber |
 
-So "the user chose Save As, picked a file, and it was written" is three lines:
+So "the user chose Save As, picked `/tmp/note.txt`, and the note became clean" is:
 
 ```silk
-run post(&mut app, &mut page, PORT_MENU, "3")
-run post(&mut app, &mut page, PORT_FILES, "2\n/tmp/note.txt")
-run Testing.expect(!app.model.value.dirty, "a save cleans the note")
+run rt.deliver(&mut page, &Delivery.menuAction(SAVE), "save")
+run answerParkedDialog(&mut rt, &mut page, &mut clock, Option<string>.Some { value: "/tmp/note.txt" })
+run Testing.expect(!padSummary(&rt).dirty, "a save cleans the note")
 ```
 
-A dialog that was cancelled is the request with no paths: `"2"`.
+Passing an empty `List<String>` (like `Option<string<'static>>.None` in `answerParkedDialog`) cancels the dialog.
 
 ## A disk in memory
 
@@ -53,7 +50,7 @@ A dialog that was cancelled is the request with no paths: `"2"`.
 
 ::source tests/src/native.silk "impl Disk for OneFile"
 
-The program's own service gets the same treatment. This disk holds one file, in memory. After the test, `disk.text` is what the app saved.
+`OneFileEnv` wraps `OneFile` as `ServiceEnv<&Disk>` so `sched.provideService<DiskEnv>(...)` installs an in-memory single-file disk for the test. After `padBody(&disk)` finishes, `disk.readText()` holds what the component saved.
 
 ## The whole app, with no display
 

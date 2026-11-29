@@ -1,91 +1,79 @@
 # Composition
 
-Most of the time, splitting a program means splitting its view into functions, as in [Views](/core/views/). Sometimes a part of the screen is a small program of its own, with its own model and messages, and you want to use it more than once. That is a **submodel**.
+Most of the time, splitting a UI means splitting its view into functions, as in [Views](/core/views/). When part of the screen needs private state of its own and you want to use it in more than one place, make it a **child component**.
 
-> **Note:** This is question 6 of [Thinking in Silk UI](/core/thinking/), and it comes last for a reason: most apps need few submodels or none.
+> **Note:** This is question 6 of [Thinking in Silk UI](/core/thinking/), and it comes last for a reason: most views need few child components or none.
 
 ## An order
 
 ::demo order
 
-The three lines are the same stepper, used three times. Each knows its own price and quantity. The count, the total, the delivery bar and the Clear button belong to the parent.
+The three lines are the same stepper component, mounted three times. Each owns its own quantity and knows nothing about its parent. The item count, total, delivery bar, and Clear button belong to the parent `Order`.
 
 ::source examples/src/core/order.silk
 
-## The child
+## The child component
 
-::source examples/src/core/order.silk "impl Submodel"
+::source examples/src/core/order.silk "pub struct StepperProps"
 
-A submodel looks like a program: a model, messages, `update` and `view`. It knows nothing about who uses it.
+::source examples/src/core/order.silk "pub struct Stepper {"
 
-`start` returns the commands a new child begins with. This one has none.
+A child component implements `Component<StepperProps, StepperMessage, StepperOutput>` just like a root component, except it accepts `Props` from its parent and can emit `Output` events back up.
 
-## Putting the child in the parent
+## Mounting children from the parent
 
-There are three places where the parent mentions its child. The model holds it:
+The parent does not store each child's model in `Order`:
 
 ::source examples/src/core/order.silk "pub struct Order"
 
-The parent's messages have a variant that carries the child's messages:
+The parent's messages handle what children emit and the parent's own actions:
 
 ::source examples/src/core/order.silk "pub union Message"
 
-And the parent's view embeds the child's view:
+In `view`, the parent mounts each child with `h.childOn<Stepper>(props, onOutput)` (or `h.child<C>(props)` when the child has `Output = never`):
 
 ```silk
-h.submodel(
-  &model.coffee,
-  |message: StepperMessage| Message.GotCoffeeMessage { message: move message },
+h.childOn<Stepper>(
+  StepperProps { label: "Flat white", price: 450, clearSeq: self.clearSeq },
+  |out: StepperOutput| Message.StepperChanged { out: move out },
 )
 ```
 
-The second argument wraps each of the child's messages as one of the parent's. That is how a click inside the coffee stepper arrives at the parent's `update` as `GotCoffeeMessage`.
+The runtime owns each mounted child instance by position (and `.key(...)` in lists), running `init` on first mount and preserving its internal state (`Stepper.quantity`) across parent re-renders.
 
-## Passing messages down
-
-::source examples/src/core/order.silk "effect fn update"
-
-When the parent gets one of those messages, it hands the inner message to the child with `fold`. `fold` runs the child's `update` on the child where it sits in the parent's model.
-
-Everything the child does goes through the parent this way. Nothing is hidden: when you read the parent's `update`, you see every way the order can change.
-
-## The child reports
+## Child outputs (`cx.emit`)
 
 ::source examples/src/core/order.silk "pub union StepperOutput"
 
-A child sometimes has news for its parent. It does not call the parent. It attaches a **report** to what its `update` returns:
+::source examples/src/core/order.silk "effect fn update"
 
-```silk
-return Step.of(move model).reporting(StepperOutput.Changed { by: 1, cost: cost })
-```
-
-`fold` gives the report to the parent, in `folded.out`, and the parent does what it likes with it:
+When the user clicks `+` or `-` on a stepper, `Stepper.update` mutates `self.quantity` and emits an output through `cx.emit(StepperOutput.Changed { by, cost })`. The mapper lambda in `h.childOn` wraps that output into `Message.StepperChanged { out }` for `Order.update`, which updates the order totals:
 
 ::source examples/src/core/order.silk "fn count"
 
-## The parent asks
+## Parent props (`propsChanged`)
 
-::source examples/src/core/order.silk "impl Receives"
+::source examples/src/core/order.silk "effect fn propsChanged"
 
-The other direction is a request. The child says which requests it takes, and the parent sends one with `foldInput`. That is how Clear empties every line.
+The other direction is props. When the parent clicks Clear, `Order.update` increments `self.clearSeq` and resets its totals. On the next view pass, each `Stepper` receives updated `StepperProps`; `propsChanged` compares `old.clearSeq != props.clearSeq` and resets `self.quantity = 0`.
 
-## Three channels
+## Two boundaries
 
-| Direction | What travels | How |
+| Direction | Mechanism | How |
 | --- | --- | --- |
-| Child to itself | The child's messages | `h.submodel` wraps them, `fold` delivers them |
-| Child to parent | Reports | `.reporting(...)`, read from `folded.out` |
-| Parent to child | Requests | `Receives`, sent with `foldInput` |
+| Child internal state | Component loop | Child's own `Message` -> `Stepper.update` |
+| Child to parent | `Output` | `cx.emit(out)` mapped by `h.childOn<C>(props, mapOut)` |
+| Parent to child | `Props` | Passed to `h.childOn` / `h.child`; observed in `propsChanged` |
 
-A child with commands or subscriptions passes those through its parent as well: `lift` wraps the child's commands as the parent's, and `subs.submodel` does the same for subscriptions.
+Each mounted child also keeps its own `subscriptions`, `windows`, `fonts`, and spawned fibers on `cx` — the parent does not manually plumb or wrap them. For data shared across several levels without passing props through every layer, `shares` and `cx.tryGet` / `cx.get` let ancestors expose values down the component tree.
 
-> **Note:** Reach for a submodel when a part has state of its own *and* is used in more than one place. For everything else, a view function and a few fields in the parent's model are simpler.
+> **Note:** Reach for a child component when a part has private state of its own *and* benefits from isolation or reuse. For everything else, a view function and fields in the parent's model are simpler.
 
 ## Recap
 
-- A submodel is a program used inside another: its own model, messages and view.
-- The parent holds the child's model and passes its messages through.
-- A child tells its parent something with an output, and the parent asks the child with an input.
+- A child component is an ordinary `Component<Props, Message, Output>` mounted with `h.child<C>` or `h.childOn<C>`.
+- The runtime keeps each child's model, fibers, and subscriptions automatically; the parent does not hold child state fields.
+- Parents send data down via `Props` (reacted to in `propsChanged`), and children notify parents via `cx.emit(out)`.
 - Prefer view functions until a part has private state and several uses.
 
 Next: [Testing](/core/testing/).

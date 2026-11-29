@@ -1,0 +1,574 @@
+//! Loom component contract, type-erased instances, output sinks, pending children, and tree state.
+import cx { AncestorChain, Cx }
+import view { Node, View }
+import fibers { FiberScheduler, Inbox }
+import font { Fonts }
+import journal { Journal }
+import keep { Restored }
+import raw_slot { RawSlot, borrowRawSlot, borrowRawStatic, makeRawSlot, runAlloc }
+import shares { AncestorShares, Shares }
+import subscriptions { Delivery, Subscriptions }
+import ui_protocol.backend { Backend }
+import ui_protocol.error { TreeError }
+import ui_protocol.mutation { FIRST_ROOT, Mutation }
+import ui_protocol.record { Event }
+import ui_protocol.root { RootEvent }
+import windows { Windows }
+import silk.collections.hash { Hash, Word }
+import silk.collections.hash_map { HashMap }
+import silk.collections.list { List }
+import silk.concurrency.scheduler { TaskIdExhaustedError }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.reflect { TypeId }
+import silk.json.value { Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.text.string { String }
+
+// ---------------------------------------------------------------------------
+// Component Contract & Type Identity
+// ---------------------------------------------------------------------------
+
+/// Contract identity marker combining a component type and all three associated types `(C, P, M, O)`.
+pub struct ContractTag<C, P, M, O> {}
+
+/// Component contract implemented by UI models (`Component<Props, Message, Output>`).
+///
+/// An application root component has no props and emits no parent output:
+/// `Component<(), Message, never>`.
+pub interface Component<P, M, O> {
+  /// Constructs initial component state on mount.
+  effect fn init(props: &P, cx: &mut Cx<M, O>) -> Self ! OutOfMemoryError ? &mut Allocator
+
+  /// Applies a message to the model; defaults to dropping `message` for view-only components.
+  effect fn update(self: &mut Self, props: &P, message: M, cx: &mut Cx<M, O>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    drop message
+    return ()
+  }
+
+  /// Renders the component's view for the current model and props.
+  fn view(self: &Self, props: &P, h: &View<M>) -> Node<M>
+
+  /// Declares per-instance subscriptions (timers, shortcuts, frames, resize, location, appearance).
+  fn subscriptions(self: &Self, props: &P, subs: &mut Subscriptions<M>) -> () {
+    return ()
+  }
+
+  /// Called before the next `view` when the parent passes props differing from `old` (`!same<P>`).
+  effect fn propsChanged(self: &mut Self, old: &P, props: &P, cx: &mut Cx<M, O>) -> ()
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    return ()
+  }
+
+  /// Derives values shared with descendant components (`h.shared<T>()`).
+  fn shares(self: &Self, props: &P, out: &mut Shares) -> () {
+    return ()
+  }
+
+  /// Secondary windows declared by a root component (`Component.windows`).
+  fn windows(self: &Self, props: &P, w: &mut Windows<M>) -> () {
+    return ()
+  }
+
+  /// Custom font families, faces, and stylesheets declared by a root component (`Component.fonts`).
+  fn fonts(self: &Self, props: &P, fonts: &mut Fonts) -> () {
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Output Sinks (`Emit<O>` & `OwnedEmit<O>`)
+// ---------------------------------------------------------------------------
+
+/// Erased output sink stored on a mounted child so `cx.emit(out)` queues into its parent's
+/// synchronous inbox without knowing the parent's message type `PM`.
+pub interface Emit<O> {
+  fn emit(self: &Self, out: O) -> ()
+}
+
+struct EmitSink<O: 'static, PM: 'static, F: 'static> {
+  inbox: Inbox<PM>,
+  mapper: F,
+}
+
+impl<O, PM, F: fn<'static>(O) -> PM> Emit<O> for EmitSink<O, PM, F> {
+  fn emit(self: &Self, out: O) -> () {
+    self.inbox.pushPlain((self.mapper)(move out))
+    return ()
+  }
+}
+
+/// Owned type-erased `Emit<O>` handle held on a mounted child's `Cx` and pending child records.
+pub struct OwnedEmit<O: 'static> {
+  slot: RawSlot,
+  emitRef: &'static any Emit<O>,
+}
+
+impl<O: 'static> OwnedEmit<O> {
+  /// Constructs an output sink forwarding mapped `O` values into `parentSyncInbox`.
+  pub fn make<PM: 'static, F: 'static + fn<'static>(O) -> PM>(
+    parentSyncInbox: Inbox<PM>,
+    mapper: F,
+  ) -> OwnedEmit<O> {
+    let slot = runAlloc(makeRawSlot<EmitSink<O, PM, F>>(EmitSink<O, PM, F> {
+      inbox: move parentSyncInbox,
+      mapper: move mapper,
+    }))
+    let typedRef: &'static EmitSink<O, PM, F> = borrowRawStatic<EmitSink<O, PM, F>>(&slot)
+    let emitRef: &'static any Emit<O> = typedRef
+    return OwnedEmit<O> {
+      slot: move slot,
+      emitRef: emitRef,
+    }
+  }
+
+  /// Sends `out` through this output sink into the owning parent's synchronous inbox.
+  pub fn send(self: &Self, out: O) -> () {
+    self.emitRef.emit(move out)
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tree-Wide Shared Bookkeeping (`TreeState`, `NodeOwner`, `CaptureOwner`)
+// ---------------------------------------------------------------------------
+
+/// Ownership record mapping a host tree node id back to its owning component instance and arena entry.
+pub struct NodeOwner {
+  pub instanceId: u64,
+  pub entryIndex: u32,
+  pub isInput: bool,
+}
+
+impl Copy for NodeOwner {}
+
+/// Currently captured host node and its owning component instance.
+pub struct CaptureOwner {
+  pub instanceId: u64,
+  pub nodeId: u32,
+}
+
+impl Copy for CaptureOwner {}
+
+/// Shared tree-wide state across all mounted instances in one `Runtime`.
+pub struct TreeState {
+  pub nextNodeId: u32,
+  pub nextInstanceId: u64,
+  pub rootId: u32,
+  pub nextRoot: u32,
+  pub rootNodeId: u32,
+  pub overlayHostId: u32,
+  pub nodeOwners: HashMap<Word, NodeOwner>,
+  pub syncQueue: Shared<List<u64>>,
+  pub asyncQueue: Shared<List<u64>>,
+  pub currentCaptureOwner: Option<CaptureOwner>,
+  pub pendingCaptureRelease: bool,
+  pub lastSubscribedGeometry: List<u32>,
+  pub navigatedPath: Option<String>,
+  pub went: bool,
+  pub location: String,
+  pub viewportWidth: f32,
+  pub viewportHeight: f32,
+  pub dark: bool,
+  pub nowNanos: u64,
+}
+
+impl TreeState {
+  /// Constructs fresh shared state anchored at `rootNodeId` (typically `ROOT_ID`).
+  pub fn make(rootNodeId: u32) -> TreeState {
+    return TreeState {
+      nextNodeId: rootNodeId + 1,
+      nextInstanceId: 1,
+      rootId: FIRST_ROOT,
+      nextRoot: FIRST_ROOT + 1,
+      rootNodeId: rootNodeId,
+      overlayHostId: 0,
+      nodeOwners: HashMap<Word, NodeOwner>.make(Hash.seed(0x4E4F4445)),
+      syncQueue: runAlloc(Shared<List<u64>>.make(List<u64>.make())),
+      asyncQueue: runAlloc(Shared<List<u64>>.make(List<u64>.make())),
+      currentCaptureOwner: Option<CaptureOwner>.None,
+      pendingCaptureRelease: false,
+      lastSubscribedGeometry: List<u32>.make(),
+      navigatedPath: Option<String>.None,
+      went: false,
+      location: runAlloc(String.copy("/")),
+      viewportWidth: 0.0,
+      viewportHeight: 0.0,
+      dark: false,
+      nowNanos: 0,
+    }
+  }
+
+  pub fn allocInstanceId(self: &mut Self) -> u64 {
+    let id = self.nextInstanceId
+    self.nextInstanceId = id + 1
+    return id
+  }
+
+  pub fn registerNode(
+    self: &mut Self,
+    nodeId: u32,
+    instanceId: u64,
+    entryIndex: u32,
+    isInput: bool,
+  ) -> () {
+    drop runAlloc(self.nodeOwners.insert(
+      Hash.word(u32.toU64(nodeId)),
+      NodeOwner { instanceId: instanceId, entryIndex: entryIndex, isInput: isInput },
+    ))
+    return ()
+  }
+
+  pub fn unregisterNode(self: &mut Self, nodeId: u32) -> () {
+    drop self.nodeOwners.remove(Hash.word(u32.toU64(nodeId)))
+    if let Option<CaptureOwner>.Some { value: owner } = &self.currentCaptureOwner {
+      if owner.nodeId == nodeId {
+        self.pendingCaptureRelease = true
+        self.currentCaptureOwner = Option<CaptureOwner>.None
+      }
+    }
+    return ()
+  }
+
+  pub fn ownerOfNode(self: &Self, nodeId: u32) -> Option<NodeOwner> {
+    return self.nodeOwners.get(Hash.word(u32.toU64(nodeId)))
+  }
+
+  pub fn enqueueSync(self: &Self, ownerId: u64) -> () {
+    let mut list = Shared<List<u64>>.withMut<List<u64>>(
+      &self.syncQueue,
+      |q: &mut List<u64>| -> List<u64> { return Intrinsic.replace(q.*, List<u64>.make()) },
+    )
+    runAlloc(list.append(ownerId))
+    Shared<List<u64>>.withMut<()>(
+      &self.syncQueue,
+      |q: &mut List<u64>| -> () {
+        drop Intrinsic.replace(q.*, move list)
+        return ()
+      },
+    )
+    return ()
+  }
+
+  pub fn takeSyncQueue(self: &Self) -> List<u64> {
+    return Shared<List<u64>>.withMut<List<u64>>(
+      &self.syncQueue,
+      |q: &mut List<u64>| -> List<u64> { return Intrinsic.replace(q.*, List<u64>.make()) },
+    )
+  }
+
+  pub fn takeAsyncQueue(self: &Self) -> List<u64> {
+    return Shared<List<u64>>.withMut<List<u64>>(
+      &self.asyncQueue,
+      |q: &mut List<u64>| -> List<u64> { return Intrinsic.replace(q.*, List<u64>.make()) },
+    )
+  }
+
+  pub fn hasPendingSync(self: &Self) -> bool {
+    return Shared<List<u64>>.with<bool>(
+      &self.syncQueue,
+      |q: &List<u64>| -> bool { return List<u64>.length(q) > 0 },
+    )
+  }
+
+  pub fn recordNavigate(self: &mut Self, path: string) -> () {
+    self.location = runAlloc(String.copy(path))
+    self.went = true
+    self.navigatedPath = Option<String>.Some { value: runAlloc(String.copy(path)) }
+    return ()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pending Children & Erased Mounted Instances
+// ---------------------------------------------------------------------------
+
+/// Type-erased operations implemented by `PendingEntry<C, P, M, O>` for reconciling child components.
+pub interface PendingChildOps {
+  fn contractId(self: &Self) -> TypeId
+
+  effect fn mount(
+    self: &Self,
+    parentId: u64,
+    placeholderEntry: u32,
+    hostParentId: u32,
+    ancestors: AncestorChain,
+    ancestorShares: AncestorShares,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    registry: &mut InstanceRegistry,
+  ) -> ErasedInstance ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+
+  effect fn applyTo(
+    self: &Self,
+    target: &any Instance,
+    placeholderEntry: u32,
+    hostParentId: u32,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+  ) -> () ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+}
+
+/// Owned type-erased child declaration captured during `Document.child` / `Document.childOn`.
+pub struct PendingChild {
+  slot: RawSlot,
+  opsRef: &'static any PendingChildOps,
+}
+
+impl PendingChild {
+  pub fn make(slot: RawSlot, opsRef: &'static any PendingChildOps) -> PendingChild {
+    return PendingChild { slot: move slot, opsRef: opsRef }
+  }
+
+  pub fn asOps(self: &Self) -> &'static any PendingChildOps {
+    return self.opsRef
+  }
+}
+
+/// Tree-wide aggregated commit marks gathered after flushing dirty instances.
+pub struct CollectedTreeMarks {
+  pub focusWinnerOwner: u64,
+  pub focusWinnerNode: u32,
+  pub captureWinnerOwner: u64,
+  pub captureWinnerNode: u32,
+  pub captureReleasedOwner: u64,
+  pub geometryIds: List<u32>,
+  pub hasShortcuts: bool,
+  pub hasAnimationFrames: bool,
+  pub hasCloseRequested: bool,
+  pub rootListenerFlags: u32,
+}
+
+impl CollectedTreeMarks {
+  pub fn make() -> CollectedTreeMarks {
+    return CollectedTreeMarks {
+      focusWinnerOwner: 0,
+      focusWinnerNode: 0,
+      captureWinnerOwner: 0,
+      captureWinnerNode: 0,
+      captureReleasedOwner: 0,
+      geometryIds: List<u32>.make(),
+      hasShortcuts: false,
+      hasAnimationFrames: false,
+      hasCloseRequested: false,
+      rootListenerFlags: 0,
+    }
+  }
+}
+
+/// Uniform interface implemented by every mounted component instance (`Mounted<C, P, M, O>`).
+pub interface Instance {
+  fn ownerId(self: &Self) -> u64
+  fn contractId(self: &Self) -> TypeId
+  fn isMounted(self: &Self) -> bool
+  fn isDirty(self: &Self) -> bool
+  fn markDirty(self: &Self) -> ()
+  fn hasDirtyInSubtree(self: &Self) -> bool
+  fn containsOwner(self: &Self, targetOwnerId: u64) -> bool
+  fn childCount(self: &Self) -> usize
+  fn statePtr(self: &Self) -> ?*const u8
+  fn setHostParentAndPlaceholder(self: &Self, hostParentId: u32, placeholderEntry: u32) -> ()
+  fn firstHostNode(self: &Self, overlayHostId: u32) -> Option<u32>
+  fn collectTopHostIds(self: &Self, overlayHostId: u32, out: &mut List<u32>) -> ()
+
+  effect fn renderAncestorsTo(
+    self: &Self,
+    targetOwnerId: u64,
+    tree: &mut any Backend,
+    trailingAnchor: Option<u32>,
+    out: &mut List<Mutation>,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    registry: &mut InstanceRegistry,
+  ) -> bool ! TreeError | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+
+  effect fn renderSubtree(
+    self: &Self,
+    tree: &mut any Backend,
+    trailingAnchor: Option<u32>,
+    forceReposition: bool,
+    out: &mut List<Mutation>,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    registry: &mut InstanceRegistry,
+  ) -> () ! TreeError | OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+
+  effect fn readAnchors(
+    self: &Self,
+    tree: &mut any Backend,
+    rootNodeId: u32,
+  ) -> () ! OutOfMemoryError ? &mut Allocator
+
+  effect fn deliverOneSync(
+    self: &Self,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    journal: &mut Journal,
+    nowSeconds: f64,
+    cause: string,
+  ) -> bool ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+
+  effect fn deliverOneFiber(
+    self: &Self,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    journal: &mut Journal,
+    nowSeconds: f64,
+    cause: string,
+  ) -> bool ! OutOfMemoryError | TaskIdExhaustedError ? &mut Allocator
+
+  fn collectEventAnswers(
+    self: &Self,
+    event: &Event,
+    pathIds: &[u32],
+    startDepth: usize,
+    endDepth: usize,
+    treeState: &TreeState,
+    scheduler: &FiberScheduler,
+  ) -> ()
+
+  fn commitEventAnswersAtDepth(self: &Self, globalDepth: usize, capture: bool) -> bool
+  fn clearEventAnswers(self: &Self) -> ()
+  fn internalLinkHrefForNode(self: &Self, nodeId: u32, treeState: &TreeState) -> Option<String>
+
+  fn collectDeadlines(self: &Self, minDeadline: &mut Option<u64>) -> ()
+  fn fireDueTimers(self: &Self, nowNanos: u64) -> ()
+  fn fireAnimationFrames(self: &Self, nowNanos: u64) -> ()
+  effect fn syncVirtual(self: &Self, tree: &any Backend) -> bool ! OutOfMemoryError ? &mut Allocator
+  fn deliverSubscription(self: &Self, delivery: &Delivery) -> ()
+  fn collectTreeMarks(self: &Self, out: &mut CollectedTreeMarks) -> ()
+  fn clearPendingMarks(self: &Self) -> ()
+  fn notifyShareChanges(self: &Self, changedTypes: &[TypeId]) -> ()
+  effect fn showModel(self: &Self) -> String ! OutOfMemoryError ? &mut Allocator
+  effect fn saveModel(self: &Self, maxBytes: usize) -> String ! OutOfMemoryError ? &mut Allocator
+  effect fn restoreModelValue(
+    self: &Self,
+    value: &Value,
+    treeState: &mut TreeState,
+  ) -> Restored ! OutOfMemoryError ? &mut Allocator
+  effect fn restoreModelBytes(
+    self: &Self,
+    bytes: &[u8],
+    treeState: &mut TreeState,
+  ) -> Restored ! OutOfMemoryError ? &mut Allocator
+  effect fn appendSubscriptionLines(
+    self: &Self,
+    out: &mut List<String>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator
+  fn collectRenderCounts(self: &Self, nodes: &mut usize, reused: &mut u32) -> ()
+  fn comparedCommands(self: &Self) -> u64
+  fn virtualListCount(self: &Self) -> usize
+  effect fn virtualListIndices(
+    self: &Self,
+    index: usize,
+  ) -> List<usize> ! OutOfMemoryError ? &mut Allocator
+  effect fn handleSecondaryRootEvent(
+    self: &Self,
+    event: &RootEvent,
+    tree: &mut any Backend,
+    treeState: &mut TreeState,
+  ) -> Option<string<'static>> ! TreeError | OutOfMemoryError ? &mut Allocator
+  effect fn dispatchSecondaryWindowEvent(
+    self: &Self,
+    event: &Event,
+    treeState: &mut TreeState,
+  ) -> bool ! OutOfMemoryError ? &mut Allocator
+
+  fn unmount(
+    self: &Self,
+    destroyTopHosts: bool,
+    overlayHostId: u32,
+    out: &mut List<Mutation>,
+    scheduler: &mut FiberScheduler,
+    treeState: &mut TreeState,
+    registry: &mut InstanceRegistry,
+  ) -> ()
+}
+
+/// Owned type-erased mounted component instance handle.
+pub struct ErasedInstance {
+  pub ownerId: u64,
+  pub contractId: TypeId,
+  slot: RawSlot,
+  instanceRef: &'static any Instance,
+}
+
+impl ErasedInstance {
+  pub fn make(
+    ownerId: u64,
+    contractId: TypeId,
+    slot: RawSlot,
+    instanceRef: &'static any Instance,
+  ) -> ErasedInstance {
+    return ErasedInstance {
+      ownerId: ownerId,
+      contractId: contractId,
+      slot: move slot,
+      instanceRef: instanceRef,
+    }
+  }
+
+  pub fn asRef<'a>(self: &'a Self) -> &'a any Instance {
+    return self.instanceRef
+  }
+}
+
+struct InstanceRefBox {
+  instRef: &'static any Instance,
+}
+
+/// O(1) map from live component `ownerId` to its `&'static any Instance`.
+///
+/// Stores each trait-object pointer inside an opaque `RawSlot` so `InstanceRegistry` carries no
+/// static field cycle back to `Instance` during `PhaseOnly` / `Signature` queries across
+/// downstream packages.
+pub struct InstanceRegistry {
+  slots: List<Option<RawSlot>>,
+  indexByOwner: HashMap<Word, usize>,
+}
+
+impl InstanceRegistry {
+  pub fn make() -> InstanceRegistry {
+    return InstanceRegistry {
+      slots: List<Option<RawSlot>>.make(),
+      indexByOwner: HashMap<Word, usize>.make(Hash.seed(0x494E5354)),
+    }
+  }
+
+  pub fn register(self: &mut Self, ownerId: u64, instRef: &'static any Instance) -> () {
+    let boxed = runAlloc(makeRawSlot<InstanceRefBox>(InstanceRefBox { instRef: instRef }))
+    let key = Hash.word(ownerId)
+    if let Option<usize>.Some { value: idx } = self.indexByOwner.get(key) {
+      self.slots.set(idx, Option<RawSlot>.Some { value: move boxed })
+    } else {
+      let idx = self.slots.length()
+      runAlloc(self.slots.append(Option<RawSlot>.Some { value: move boxed }))
+      drop runAlloc(self.indexByOwner.insert(key, idx))
+    }
+    return ()
+  }
+
+  pub fn unregister(self: &mut Self, ownerId: u64) -> () {
+    if let Option<usize>.Some { value: idx } = self.indexByOwner.remove(Hash.word(ownerId)) {
+      self.slots.set(idx, Option<RawSlot>.None)
+    }
+    return ()
+  }
+
+  pub fn get(self: &Self, ownerId: u64) -> Option<&'static any Instance> {
+    if let Option<usize>.Some { value: idx } = self.indexByOwner.get(Hash.word(ownerId)) {
+      if let Option<RawSlot>.Some { value: slot } = &self.slots.asSlice()[idx] {
+        let cell = borrowRawSlot<InstanceRefBox>(&slot)
+        return Option<&'static any Instance>.Some { value: cell.instRef }
+      }
+    }
+    return Option<&'static any Instance>.None
+  }
+}

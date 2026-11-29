@@ -1,0 +1,455 @@
+//! Cloneable blocking I/O capability (`Io`) backed by `WorkPool(PoolQos.Io)` or inline execution.
+//!
+//! App services built at launch obtain [`Io`] from `Services.io()` and clone it into fibers via
+//! [`Handle`]. Unlike compute [`Pool`] tasks, cancelled `Io.blocking` calls trigger cooperative
+//! `Cancel`, abort waiting via `IoParkGuard`, and detach from scheduler slots so stuck OS I/O does
+//! not stall `latest` replacements or component unmounts.
+import cancel { Cancel }
+import handle { Handle }
+import silk.collections.list { List }
+import silk.concurrency.execution { Execution, Wake }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread { Transferable }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Drop }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.shared { Shared }
+import silk.num.usize
+import ui_transport.cancel { CancellationToken }
+import ui_transport.channel { UnboundedChannel, UnboundedPair, UnboundedReceiver, UnboundedSender }
+import ui_transport.pool { WorkPoolHandle }
+import ui_transport.wake { WakeHandle }
+
+/// Cross-thread completion signal emitted by blocking `Io` workers.
+pub union IoEvent {
+  JobDone { pub jobId: u64 },
+}
+
+union IoJobPhase {
+  Pending,
+  Parked { wake: Wake },
+  Completed,
+  JobCancelled,
+}
+
+struct IoJobEntry {
+  jobId: u64,
+  phase: IoJobPhase,
+}
+
+struct IoParkGuard {
+  armed: bool,
+  jobId: u64,
+  cancel: CancellationToken,
+  jobs: Shared<List<IoJobEntry>>,
+}
+
+impl Drop for IoParkGuard {
+  fn drop(self: &mut Self) -> () {
+    if self.armed {
+      self.armed = false
+      self.cancel.request()
+      Shared<List<IoJobEntry>>.withMut<()>(
+        &self.jobs,
+        |entries: &mut List<IoJobEntry>| -> () {
+          let mut i: usize = 0
+          let count = List<IoJobEntry>.length(&entries.*)
+          while i < count {
+            let slice = List<IoJobEntry>.asMutSlice(&mut entries.*)
+            if slice[i].jobId == self.jobId {
+              let _old = Intrinsic.replace(slice[i].phase, IoJobPhase.JobCancelled)
+              return ()
+            }
+            i = i + 1
+          }
+          return ()
+        },
+      )
+    }
+    return ()
+  }
+}
+
+fn registerIoWake(wake: Wake, jobId: u64, jobs: Shared<List<IoJobEntry>>) -> () {
+  let immediateWake = Shared<List<IoJobEntry>>.withMut<Option<Wake>>(
+    &jobs,
+    |entries: &mut List<IoJobEntry>| -> Option<Wake> {
+      let mut i: usize = 0
+      let count = List<IoJobEntry>.length(&entries.*)
+      while i < count {
+        let slice = List<IoJobEntry>.asMutSlice(&mut entries.*)
+        if slice[i].jobId == jobId {
+          let prev = Intrinsic.replace(slice[i].phase, IoJobPhase.Pending)
+          match move prev {
+            IoJobPhase.Completed => {
+              slice[i].phase = IoJobPhase.Completed
+              return Option<Wake>.Some { value: move wake }
+            }
+            IoJobPhase.JobCancelled => {
+              slice[i].phase = IoJobPhase.JobCancelled
+              return Option<Wake>.Some { value: move wake }
+            }
+            IoJobPhase.Pending => {
+              slice[i].phase = IoJobPhase.Parked { wake: move wake }
+              return Option<Wake>.None
+            }
+            IoJobPhase.Parked { wake: oldWake } => {
+              drop oldWake
+              slice[i].phase = IoJobPhase.Parked { wake: move wake }
+              return Option<Wake>.None
+            }
+          }
+        }
+        i = i + 1
+      }
+      return Option<Wake>.Some { value: move wake }
+    },
+  )
+  if let Option<Wake>.Some { value: w } = move immediateWake {
+    Execution.wake(move w)
+  }
+  return ()
+}
+
+struct IoWorkerEnvelope<I: 'static + Transferable, T: 'static + Transferable, F: 'static> {
+  jobId: u64,
+  sender: UnboundedSender<IoEvent>,
+  resultCell: Arc<Mutex<Option<T>>>,
+  activeWorkers: Arc<Mutex<usize>>,
+  payload: I,
+  work: F,
+}
+
+fn ioWorkerTrampoline<
+  'a,
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'b> once fn(I, &'b Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  env: IoWorkerEnvelope<I, T, F>,
+  cancel: &'a CancellationToken,
+) -> () {
+  let IoWorkerEnvelope<I, T, F> { jobId, sender, resultCell, activeWorkers, payload, work } = move env
+  let wrappedCancel = Cancel.fromToken(cancel.clone())
+  let value = (move work)(move payload, &wrappedCancel)
+  let mut guard = resultCell.get().lock()
+  let slot = guard.getMut()
+  drop Intrinsic.replace(slot.*, Option<T>.Some { value: move value })
+  drop guard
+  let mut wGuard = activeWorkers.get().lock()
+  let countPtr = wGuard.getMut()
+  if countPtr.* > 0 {
+    countPtr.* = countPtr.* - 1
+  }
+  drop wGuard
+  drop run Effect.result(sender.send(IoEvent.JobDone { jobId: jobId }))
+  return ()
+}
+
+fn runInlineIoWorker<
+  I: 'static + Transferable,
+  T: 'static + Transferable,
+  F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+>(
+  input: I,
+  work: F,
+  cancel: &Cancel,
+) -> T {
+  return (move work)(move input, cancel)
+}
+
+union IoMode {
+  Inline,
+  Threaded {
+    pool: WorkPoolHandle,
+    wake: WakeHandle,
+    sender: UnboundedSender<IoEvent>,
+    jobs: Shared<List<IoJobEntry>>,
+    nextJobId: Shared<u64>,
+    activeWorkers: Arc<Mutex<usize>>,
+  },
+}
+
+impl IoMode {
+  fn clone(self: &Self) -> IoMode {
+    return match &self.* {
+      IoMode.Inline => IoMode.Inline
+      IoMode.Threaded { pool, wake, sender, jobs, nextJobId, activeWorkers } => IoMode.Threaded {
+        pool: pool.clone(),
+        wake: wake.clone(),
+        sender: sender.clone(),
+        jobs: Shared<List<IoJobEntry>>.clone(&jobs),
+        nextJobId: Shared<u64>.clone(&nextJobId),
+        activeWorkers: activeWorkers.clone(),
+      }
+    }
+  }
+}
+
+/// Cloneable capability used by app providers to offload blocking I/O and park fibers.
+pub struct Io {
+  mode: IoMode,
+}
+
+impl Handle for Io {
+  fn clone(self: &Self) -> Self {
+    return Io { mode: self.mode.clone() }
+  }
+}
+
+impl Io {
+  /// Clones this [`Io`] capability.
+  pub fn clone(self: &Self) -> Io {
+    return Io { mode: self.mode.clone() }
+  }
+
+  /// Runs `work(input, cancel)` on the I/O worker pool (or inline) and parks the calling fiber.
+  pub effect fn blocking<
+    I: 'static + Transferable,
+    T: 'static + Transferable,
+    F: 'static + for<'a> once fn(I, &'a Cancel) -> T + Intrinsic.Detached + Transferable,
+  >(
+    self: &Self,
+    input: I,
+    work: F,
+  ) -> T ! OutOfMemoryError {
+    return match &self.mode {
+      IoMode.Inline => {
+        let cancel = run Cancel.make()
+        runInlineIoWorker<I, T, F>(move input, move work, &cancel)
+      }
+      IoMode.Threaded { pool, wake, sender, jobs, nextJobId, activeWorkers } => {
+        let mut allocator = Allocator.systemAllocatorProvider()
+        let jobId = Shared<u64>.withMut<u64>(
+          &nextJobId,
+          |id: &mut u64| -> u64 {
+            let cur = id.*
+            id.* = cur + 1
+            return cur
+          },
+        )
+        let cancel = run CancellationToken.make()
+        let emptyCell = run Mutex<Option<T>>.make(Option<T>.None)
+          |> Effect.provideMut<Allocator>(&mut allocator)
+        let resultCell = run Arc<Mutex<Option<T>>>.make(move emptyCell)
+          |> Effect.provideMut<Allocator>(&mut allocator)
+        let entry = IoJobEntry {
+          jobId: jobId,
+          phase: IoJobPhase.Pending,
+        }
+        let mut takenJobs = Shared<List<IoJobEntry>>.withMut<List<IoJobEntry>>(
+          &jobs,
+          |entries: &mut List<IoJobEntry>| -> List<IoJobEntry> {
+            return Intrinsic.replace(entries.*, List<IoJobEntry>.make())
+          },
+        )
+        run List<IoJobEntry>.append(&mut takenJobs, move entry)
+          |> Effect.provideMut<Allocator>(&mut allocator)
+        Shared<List<IoJobEntry>>.withMut<()>(
+          &jobs,
+          |entries: &mut List<IoJobEntry>| -> () {
+            entries.* = move takenJobs
+            return ()
+          },
+        )
+        let mut wGuard = activeWorkers.get().lock()
+        let wPtr = wGuard.getMut()
+        wPtr.* = wPtr.* + 1
+        drop wGuard
+
+        let jobsClone = Shared<List<IoJobEntry>>.clone(&jobs)
+        let env = IoWorkerEnvelope<I, T, F> {
+          jobId: jobId,
+          sender: sender.clone(),
+          resultCell: resultCell.clone(),
+          activeWorkers: activeWorkers.clone(),
+          payload: move input,
+          work: move work,
+        }
+        drop run pool.submitWith(
+          0,
+          move env,
+          ioWorkerTrampoline,
+          cancel.clone(),
+          wake.clone(),
+        )
+        let mut guard = IoParkGuard {
+          armed: true,
+          jobId: jobId,
+          cancel: move cancel,
+          jobs: Shared<List<IoJobEntry>>.clone(&jobsClone),
+        }
+        run Execution.park(registerIoWake(jobId, Shared<List<IoJobEntry>>.clone(&jobsClone)))
+        guard.armed = false
+
+        let mut completedOk = false
+        Shared<List<IoJobEntry>>.withMut<()>(
+          &jobsClone,
+          |entries: &mut List<IoJobEntry>| -> () {
+            let mut idx: usize = 0
+            while idx < List<IoJobEntry>.length(&entries.*) {
+              let slice = List<IoJobEntry>.asSlice(&entries.*)
+              if slice[idx].jobId == jobId {
+                let removed = List<IoJobEntry>.remove(&mut entries.*, idx)
+                if let IoJobPhase.Completed = move removed.phase {
+                  completedOk = true
+                }
+                return ()
+              }
+              idx = idx + 1
+            }
+            return ()
+          },
+        )
+        if !completedOk {
+          return Intrinsic.trap("Io.blocking resumed without Completed IoJobEntry")
+        }
+        let mut cellGuard = resultCell.get().lock()
+        let taken = Intrinsic.replace(cellGuard.getMut().*, Option<T>.None)
+        drop cellGuard
+        match move taken {
+          Option<T>.Some { value } => move value
+          Option<T>.None => Intrinsic.trap("Io.blocking: worker completed without storing value")
+        }
+      }
+    }
+  }
+}
+
+/// App-thread coordinator owning the blocking I/O completion channel and worker count.
+pub struct IoCoordinator {
+  mode: IoMode,
+  receiver: Option<UnboundedReceiver<IoEvent>>,
+}
+
+impl IoCoordinator {
+  /// Creates a synchronous inline coordinator requiring no I/O threads.
+  pub fn inline() -> IoCoordinator {
+    return IoCoordinator {
+      mode: IoMode.Inline,
+      receiver: Option<UnboundedReceiver<IoEvent>>.None,
+    }
+  }
+
+  /// Creates an `Io` coordinator backed by `pool` (typically `PoolQos.Io`) waking `wake`.
+  pub effect fn pooled(
+    pool: WorkPoolHandle,
+    wake: WakeHandle,
+  ) -> IoCoordinator ! OutOfMemoryError ? &mut Allocator {
+    let pair = run UnboundedChannel.make<IoEvent>(wake.clone())
+    let UnboundedPair<IoEvent> { sender, receiver } = move pair
+    let jobs = run Shared<List<IoJobEntry>>.make(List<IoJobEntry>.make())
+    let nextJobId = run Shared<u64>.make(1)
+    let activeWorkers = run Arc<Mutex<usize>>.make(run Mutex<usize>.make(0))
+    return IoCoordinator {
+      mode: IoMode.Threaded {
+        pool: move pool,
+        wake: move wake,
+        sender: move sender,
+        jobs: move jobs,
+        nextJobId: move nextJobId,
+        activeWorkers: move activeWorkers,
+      },
+      receiver: Option<UnboundedReceiver<IoEvent>>.Some { value: move receiver },
+    }
+  }
+
+  /// Returns `true` when this coordinator dispatches blocking I/O to a worker pool.
+  pub fn isPooled(self: &Self) -> bool {
+    return match &self.mode {
+      IoMode.Inline => false
+      IoMode.Threaded { .. } => true
+    }
+  }
+
+  /// Returns how many blocking worker jobs are still executing (including detached cancelled ones).
+  pub fn activeWorkers(self: &Self) -> usize {
+    return match &self.mode {
+      IoMode.Inline => 0
+      IoMode.Threaded { activeWorkers, .. } => {
+        let guard = activeWorkers.get().lock()
+        let count = guard.get().*
+        drop guard
+        count
+      }
+    }
+  }
+
+  /// Returns a cloneable [`Io`] handle backed by this coordinator.
+  pub fn handle(self: &Self) -> Io {
+    return Io { mode: self.mode.clone() }
+  }
+
+  /// Drains completed `IoEvent`s, discarding cancelled detached jobs and waking live parked fibers.
+  pub effect fn drainEvents(self: &mut Self) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let jobsOpt = match &self.mode {
+      IoMode.Inline => Option<Shared<List<IoJobEntry>>>.None
+      IoMode.Threaded { jobs, .. } => Option<Shared<List<IoJobEntry>>>.Some {
+        value: Shared<List<IoJobEntry>>.clone(&jobs),
+      }
+    }
+    let mut rx = match move Intrinsic.replace(
+      self.receiver,
+      Option<UnboundedReceiver<IoEvent>>.None,
+    ) {
+      Option<UnboundedReceiver<IoEvent>>.Some { value } => move value
+      Option<UnboundedReceiver<IoEvent>>.None => {
+        drop jobsOpt
+        return 0
+      }
+    }
+    let jobs = match move jobsOpt {
+      Option<Shared<List<IoJobEntry>>>.Some { value } => move value
+      Option<Shared<List<IoJobEntry>>>.None => {
+        self.receiver = Option<UnboundedReceiver<IoEvent>>.Some { value: move rx }
+        return 0
+      }
+    }
+    let mut events = List<IoEvent>.make()
+    let count = run rx.drain(&mut events, 0)
+    self.receiver = Option<UnboundedReceiver<IoEvent>>.Some { value: move rx }
+    while List<IoEvent>.length(&events) > 0 {
+      let ev = List<IoEvent>.remove(&mut events, 0)
+      match move ev {
+        IoEvent.JobDone { jobId } => {
+          let mut wakeToSignal = Option<Wake>.None
+          Shared<List<IoJobEntry>>.withMut<()>(
+            &jobs,
+            |entries: &mut List<IoJobEntry>| -> () {
+              let mut i: usize = 0
+              while i < List<IoJobEntry>.length(&entries.*) {
+                let slice = List<IoJobEntry>.asMutSlice(&mut entries.*)
+                if slice[i].jobId == jobId {
+                  let oldPhase = Intrinsic.replace(slice[i].phase, IoJobPhase.Pending)
+                  match move oldPhase {
+                    IoJobPhase.Parked { wake } => {
+                      slice[i].phase = IoJobPhase.Completed
+                      wakeToSignal = Option<Wake>.Some { value: move wake }
+                    }
+                    IoJobPhase.Pending => {
+                      slice[i].phase = IoJobPhase.Completed
+                    }
+                    IoJobPhase.JobCancelled => {
+                      drop List<IoJobEntry>.remove(&mut entries.*, i)
+                    }
+                    IoJobPhase.Completed => {
+                      slice[i].phase = IoJobPhase.Completed
+                    }
+                  }
+                  return ()
+                }
+                i = i + 1
+              }
+              return ()
+            },
+          )
+          if let Option<Wake>.Some { value: w } = move wakeToSignal {
+            Execution.wake(move w)
+          }
+        }
+      }
+    }
+    return count
+  }
+}

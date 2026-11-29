@@ -12,11 +12,11 @@ Pad edits one note. It has a menu bar, opens and saves files through the system'
 
 ::source examples/src/native/pad.silk
 
-## Asking the shell: commands
+## Asking the shell: fibers
 
-The shell is a [service](/core/commands/), like any other thing a program needs from outside. A command asks it for something:
+`Shell` is a standard service (`? &mut Shell`) provided automatically inside Loom's native window fibers. A fiber asks the window for something without blocking the UI thread:
 
-::source examples/src/native/pad.silk "impl CommandSet"
+::source examples/src/native/pad.silk "effect fn setUpTask"
 
 | Call | Does |
 | --- | --- |
@@ -24,32 +24,29 @@ The shell is a [service](/core/commands/), like any other thing a program needs 
 | `Shell.setSize(width, height)` | Sets the size of the window's content |
 | `Shell.minimize()`, `Shell.toggleFullScreen()` | What they say |
 | `Shell.setMenu(menu)` | Installs the menu bar |
-| `Shell.openFile(request, dialog)` | Opens a dialog that chooses files to open |
-| `Shell.saveFile(request, dialog)` | Opens a dialog that chooses where to save |
+| `Shell.openFile(title, extensions)` | Opens a single-file dialog and returns `Option<String>` when it closes |
+| `Shell.saveFile(title, name)` | Opens a save dialog and returns `Option<String>` when it closes |
+| `Shell.openFileDialog(dialog)` / `Shell.saveFileDialog(dialog)` | Opens customized `FileDialog` variants |
 | `Shell.copy(text)`, `Shell.paste()` | Writes and reads the clipboard |
 | `Shell.dark()` | Whether the system asks for a dark appearance |
-| `Shell.quit()` | Closes the window and ends the program |
+| `Shell.quit()` | Closes the window and ends the app |
 | `Shell.setTray(tray)`, `Shell.removeTray()` | Shows an icon in the system tray, or takes it away |
-| `Shell.registerShortcut(id, code, modifiers)`, `Shell.unregisterShortcut(id)` | A shortcut that works whichever app has focus |
+| `Shell.registerShortcut(id, code, modifiers)`, `Shell.unregisterShortcut(id)` | Registers or removes a global shortcut |
 | `Shell.notify(id, title, body)` | Shows a desktop notification |
 
 ## Hearing from the shell: subscriptions
 
-What the window has to say comes back the way everything comes back: as messages, through [subscriptions](/core/subscriptions/).
+Events initiated outside a fiber come back through [subscriptions](/core/subscriptions/):
 
 ::source examples/src/native/pad.silk "fn subscriptions"
 
 | Subscription | Sends a message when |
 | --- | --- |
 | `subs.menuAction` | An item of the menu is chosen |
-| `subs.files` | A file dialog closes |
 | `subs.appearance` | The system switches between light and dark |
 | `subs.windowFocus` | The window becomes the one the user works in, or stops being it |
 | `subs.closeRequested` | The user asks to close the window or quit |
 | `subs.fileDrag` | Files dragged in from another app enter, move over, leave or drop on the window |
-| `subs.globalShortcut` | A shortcut `Shell.registerShortcut` gave is pressed |
-| `subs.trayClick` | The tray icon, set with no menu, is clicked |
-| `subs.notificationClick` | The user clicks a notification |
 
 ## The menu bar
 
@@ -65,21 +62,16 @@ On macOS the first menu is the app's own, and the system titles it with the app'
 
 ## File dialogs
 
-A dialog is open for as long as the user likes, so it cannot be a command that waits. It is a round trip in two halves.
-
-The command opens the dialog and ends:
+Because Loom runs shell requests inside fibers, opening a dialog looks like an ordinary sequential call: the fiber parks while the dialog is open (leaving the UI thread responsive) and resumes with the user's answer:
 
 ```silk
-run Shell.openFile(OPENING, FileDialog.file("Open a note", "txt,md"))
+effect fn askOpenTask() -> Message ! FiberErr ? &mut Shell | &mut Allocator {
+  let chosen = run Shell.openFile("Open a note", "txt,md")
+  return Message.PickedFile { request: OPENING, path: move chosen }
+}
 ```
 
-Later, when the dialog closes, `subs.files` sends the request number and the chosen paths:
-
-```silk
-subs.files(2, |request, paths| Message.ClosedDialog { request: request, paths: move paths })
-```
-
-`update` looks at the request to know which dialog it was, and at the paths to know what was chosen. No paths means the dialog was cancelled.
+When `chosen` is `Option<String>.None`, the user cancelled. For multi-file, directory, or custom dialogs, `FileDialog` offers typed builders passed to `Shell.openFileDialog` and `Shell.saveFileDialog`:
 
 | Dialog | Chooses |
 | --- | --- |
@@ -100,7 +92,7 @@ run tray.menu.standard(StandardItem.Quit)
 run Shell.setTray(move tray)
 ```
 
-On macOS a `template` icon is drawn from its alpha in the menu bar's colours, as the system's own are. With an empty menu, a click comes to `subs.trayClick` instead.
+On macOS a `template` icon is drawn from its alpha in the menu bar's colours, as the system's own are.
 
 A global shortcut names its key by its UI Events `code`, as `KeyboardEvent.code` does, and works while another app has focus:
 
@@ -108,19 +100,19 @@ A global shortcut names its key by its UI Events `code`, as `KeyboardEvent.code`
 run Shell.registerShortcut(QUICK_NOTE, "KeyN", commandKey() | MOD_SHIFT)
 ```
 
-Another app may already hold the keys, and Wayland has no global shortcuts, so treat one as a convenience. A notification is the web's `new Notification(title, { body })`, with an id you choose for `subs.notificationClick`:
+Another app may already hold the keys, and Wayland has no global shortcuts, so treat one as a convenience. A notification is the web's `new Notification(title, { body })`:
 
 ```silk
 run Shell.notify(SAVED, "Pad", "The note is saved")
 ```
 
-Files dragged in from another app come as the web's drag events on the page: `FileDrag.Enter`, `Over` and `Leave` with the position, then `FileDrag.Drop` with the paths.
+Files dragged in from another app come through `subs.fileDrag`: `FileDrag.Enter`, `Over` and `Leave` with the position, then `FileDrag.Drop` with the paths.
 
 ```silk
-subs.fileDrag(6, |drag| Message.Dragged { drag: move drag })
+subs.fileDrag(|drag| Message.Dragged { drag: move drag })
 ```
 
-JavaScript apps get the same through the web's names: `dragenter`, `dragover`, `dragleave` and `drop` on the node under the files, with `dataTransfer.files`, `new Notification(...)`, and `setTray` and `registerShortcut` from `@silkui/core`, which also has the menu bar, context menus, file dialogs and the window's state as direct calls shaped like Electron's (see its README).
+JavaScript apps get drag events through `@silkui/core` and the web's names: `dragenter`, `dragover`, `dragleave` and `drop` on the node under the files, with `dataTransfer.files`, `new Notification(...)`, and `setTray` and `registerShortcut` from `@silkui/core`, which also has the menu bar, context menus, file dialogs and the window's state as direct calls shaped like Electron's (see its README).
 
 | | macOS | Windows | Linux X11 | Linux Wayland | Browser |
 | --- | --- | --- | --- | --- | --- |
@@ -133,36 +125,35 @@ JavaScript apps get the same through the web's names: `dragenter`, `dragover`, `
 
 ::shot native-pad-closing "The close button was pressed while the note had unsaved work. Where the browser has WebGPU this is Pad again, with a title bar the page draws: type something, then press its close button."
 
-Without `subs.closeRequested`, the close button closes the window. With it, the program decides:
+Without `subs.closeRequested`, the close button closes the window. With it, the component decides:
 
 ```silk
 Message.RequestedClose => {
-  if !model.dirty {
-    return run Next.with(move model, Command.Quit)
+  if !self.dirty {
+    cx.spawn(quitTask())
+  } else {
+    self.asking = true
   }
-  model.asking = true
 }
 ```
 
-The window stays open until a command calls `Shell.quit()`. Pad quits at once when there is nothing to lose, and otherwise shows a bar that asks.
+The window stays open until a fiber calls `Shell.quit()`. Pad quits at once when there is nothing to lose, and otherwise shows a bar that asks.
 
 ## Files are a service too
 
-Pad reads and writes files, and `update` cannot. So the program declares what it needs:
+Pad reads and writes files, and `update` spawns fibers for disk work using `Disk`:
 
 ::source examples/src/native/pad.silk "pub service Disk"
 
-The app provides the real thing.
+The app provides the real thing via `DiskEnv`.
 
 ## The entry point
 
 ::source examples/apps/pad/src/main.silk
 
-Compare it with [the first window](/native/). Two things were added:
+Compare it with [the first window](/native/). `Shell` is built into Loom's native window runtime, and `setupPad` registers `DiskEnv` on the `FiberScheduler`:
 
-- `window.shell()` is the shell of this window. `Effect.provideMut<Shell>(&mut shell)` hands it to the program.
-- `Files` implements `Disk` with the machine's file system, and is handed over the same way.
+- `Files` implements `Disk` with `MachineFileSystem` and implements `ServiceEnv<&Disk>` so fibers can run against `&Disk`.
+- `showWith<Pad, Message, ()>` runs `setupPad` on the `FiberScheduler` before mounting `Pad`.
 
-The last type argument of `show` lists what the program's commands need: `&mut Shell | &mut Disk | &mut Allocator`.
-
-Because the program only ever sees the two services, it can be run with other ones. [Testing without a window](/native/testing/) does exactly that with this app.
+Because `Pad` only ever sees `Shell` and `Disk`, it runs unchanged in tests without a window: [Testing without a window](/native/testing/) does exactly that.

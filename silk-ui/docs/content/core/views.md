@@ -12,23 +12,23 @@ A view is a function from the model to a description of the screen. This page bu
 
 ## Elements
 
-Every element is a call on `h` that takes a list of attributes and a list of children.
+Every element starts from a call on `h: &View<Message>`, and you chain styles, attributes, event handlers, and `.children(&[...])` onto the `Node<Message>` it returns.
 
 ::source examples/src/core/menu.silk "fn badge"
 
 | Call | What it is |
 | --- | --- |
-| `h.box` | A box. Its children stack, like a `div` |
-| `h.row` | A box that lays its children out in a row |
-| `h.column` | A box that lays its children out in a column |
-| `h.span` | A run of text inside a sentence, to style part of it |
-| `h.button` | A box the keyboard can reach. Enter and Space click it |
-| `h.link` | A link to a path of the program. See [Routing](/core/routing/) |
-| `h.input` | A text field. See [Events and input](/core/events/) |
-| `h.grid` | A box laid out as a CSS grid |
-| `h.image`, `h.icon` | A picture, by URL |
+| `h.box()` | A box. Its children stack, like a `div` |
+| `h.row()` | A box that lays its children out in a row |
+| `h.column()` | A box that lays its children out in a column |
+| `h.span()` | A run of text inside a sentence, to style part of it |
+| `h.button(label)` | A box the keyboard can reach. Enter and Space click it |
+| `h.link(path)` | A link to a path of the program. See [Routing](/core/routing/) |
+| `h.input(value)` | A text field. See [Events and input](/core/events/) |
+| `h.grid(&template)` | A box laid out as a CSS grid |
+| `h.image(url)`, `h.icon(url)` | A picture, by URL |
 
-`h.row` and `h.column` are flex containers, so the layout properties you know from CSS apply: `css.alignItems`, `css.justifyContent`, `css.columnGap`, `css.flexGrow`.
+`h.row()` and `h.column()` are flex containers, so the layout properties you know from CSS apply: `css.alignItems`, `css.justifyContent`, `css.columnGap`, `css.flexGrow`.
 
 ## Text
 
@@ -46,9 +46,9 @@ The view never builds strings to show numbers. That keeps `view` free of allocat
 
 ::source examples/src/core/menu.silk "fn view"
 
-`h.each` calls a function for every item of a slice and puts the nodes it returns where the `h.each` is. The function is an ordinary lambda, so it can see `model` and `h`.
+`h.each` calls a function for every item of a slice and puts the nodes it returns where the `h.each` is. The function is an ordinary lambda, so it can see `self` and `h`.
 
-For a list whose items come and go, give each item a key, so that focus and scroll position stay with the right row: see [Events and input](/core/events/).
+For a list whose items come and go, chain `.key(id)` on each item so that focus and scroll position stay with the right row: see [Events and input](/core/events/).
 
 ## Showing something sometimes
 
@@ -58,31 +58,31 @@ There is no template language, so a condition is an `if`.
 if dish.vegetarian {
   badge(h, "vegetarian")
 } else {
-  h.empty()
+  h.none()
 }
 ```
 
-`h.empty()` is nothing at all. It leaves no node behind. The filter in the menu works the same way: a dish that should not show becomes `h.empty()`.
+`h.none()` is nothing at all. It leaves no node behind. The filter in the menu works the same way: a dish that should not show becomes `h.none()`.
 
 When a branch needs several nodes and you do not want a box around them, `h.fragment(&[a, b])` puts them directly in the parent.
 
 ## Splitting a view
 
-`row`, `price` and `badge` above are the whole technique. A view function takes `h`, takes what it needs to show, and returns a `Node`. It has no state of its own, so there is nothing to wire up and nothing to forget.
+`row`, `price` and `badge` above are the whole technique. A view function takes `h`, takes what it needs to show, and returns a `Node<Message>`. It has no state of its own, so there is nothing to wire up and nothing to forget.
 
-When a part of the screen needs its own model and messages, that is a different tool: [Composition](/core/composition/).
+When a part of the screen needs its own state and messages, that is a different tool: [Composition](/core/composition/).
 
 ## Naming nodes
 
-Three attributes give a node a name that is not its look.
+Three methods on `Node<Message>` give a node a name that is not its look.
 
-| Attribute | For whom |
+| Method | For whom |
 | --- | --- |
-| `h.label("Close")` | People using a screen reader. The accessible name |
-| `h.accessRole(Role.List)` | The same people. What kind of thing the node is |
-| `h.testId("dishes")` | Tests and the inspector |
+| `.label("Close")` | People using a screen reader. The accessible name |
+| `.accessRole(Role.List)` | The same people. What kind of thing the node is |
+| `.testId("dishes")` | Tests and the inspector |
 
-The menu gives its list `h.testId("dishes")`, and a test finds it by that name. [Testing](/core/testing/) shows how.
+The menu gives its list `.testId("dishes")`, and a test finds it by that name. [Testing](/core/testing/) shows how.
 
 ## Recap
 

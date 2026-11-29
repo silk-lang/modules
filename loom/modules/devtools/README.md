@@ -2,7 +2,7 @@
 
 A devtools window for a running Silk UI, in three columns under a top bar: the app's element
 tree on the left; in the middle a tab for each panel the app's extensions add (a silk-ui
-program's Program panel among them), the event log, the frame timeline with the frame stats and
+app's Program panel among them), the event log, the frame timeline with the frame stats and
 an accessibility audit; on the right the inspector of the selected node: its Design (fields for
 the common properties, edited in place), its Declarations (editable, with the box model) and the
 Edits (style edits and comments, for an agent to carry into the code). Pointing at an element
@@ -31,9 +31,10 @@ Packages:
   own process.
 - `modules/devtools/app` (`ui-devtools`): the window, with a `Link` over a
   `SocketChannel` session. The pump thread rings a bell that wakes the window, which sends the
-  devtools `Message.Pull`. View batches go from the session to the window's content, which
-  replays them and takes their nodes' records (`WindowContent.intercept`) before the devtools'
-  program does.
+  devtools `Message.Pull` and drains queued `Devtools` commands (`hasPendingCommands` /
+  `takePendingCommand`) across `WindowContent` passes (`prepare`, `update`, `poll`). View batches
+  go from the session to the window's content, which replays them and takes their nodes' records
+  (`WindowContent.intercept`) before the devtools' runtime does.
 - `modules/devtools/tests`: the devtools inspecting the todo example in the same process,
   and golden scenes.
 
@@ -84,9 +85,9 @@ How (`embedded.silk`, an `EmbeddedDevtools`):
   Their `Runtime` is placed there with `placeAt`, and their root is set aside in the tree, so
   the app's `takeEvents` never returns their records.
 - They talk to the app's inspector over a local session (`Inspector.openLocal`), served on the
-  spot: their commands are kept by the runtime (`deferCommands`) and performed between its
-  passes, with a `Link` that serves each request before it returns. The socket inspector
-  serves other clients at the same time.
+  spot: their commands are queued on `Devtools` (`pending`) and drained between runtime passes via
+  `hasPendingCommands` / `takePendingCommand`, with a `Link` that serves each request before it
+  returns. The socket inspector serves other clients at the same time.
 - Their root is hidden from the inspector (`Inspector.hide`): their nodes are in no reply and
   their changes and frames push nothing, so they never inspect themselves or wake themselves up.
 - Docked, they cover the bottom 45% of the window (160 to 420 points); the app is laid out above
@@ -169,12 +170,12 @@ second until it answers.
   only after a rule, each with its extension's id. A panel with data only shows it with a
   generic view: an object's members and an array's elements in rows, nested ones indented,
   read when the tab opens and again when the panel's topic says it changed. A panel with a view
-  shows what the app renders for it (below). A silk-ui program's **Program** panel is such a
+  shows what the app renders for it (below). A silk-ui app's **Program** panel is such a
   view: every message newest first, with what sent it (`click #12`, `port shell:menu`,
   `command Save`); beside them the model after the open message (the newest while none is), as
-  its diff with the model before (lines added in amber, removed in red) or in full, and the
-  commands `update` returned, each with the step it led to when one came of it; under the
-  messages the program's counters and subscriptions, and Clear.
+  its diff with the model before (lines added in amber, removed in red) or in full, and any
+  commands recorded for the step, each with the step it led to when one came of it; under the
+  messages the runtime's counters and subscriptions, and Clear.
 
 ### Remote views
 
@@ -188,7 +189,7 @@ brings no resources of its own, and names the devtools' two faces by `font-famil
 `VIEW_FONT_UI` (1) and `VIEW_FONT_MONO` (2), which the host maps to its families
 (`ViewHost.fonts`). Its colors are its own: the Program panel repeats the few it needs from the
 devtools' palette (`panel.silk`). The tree records events for those nodes as for any; the host
-takes them out before the devtools' program sees them, maps them back to the app's ids and
+takes them out before the devtools' runtime sees them, maps them back to the app's ids and
 sends them with `viewEvents`, and the app's panel answers them with another batch. A batch that
 does not follow what was replayed (another view, a box drawn anew) asks the app for the whole
 view again. Closing the tab unsubscribes: the app stops rendering it.
@@ -309,7 +310,7 @@ silk task native devtools check
   the css package has no table of each property's keywords. An edit of a longhand does not
   strike the app's shorthand it partly hides.
 - Models are read, not restored: no time travel yet.
-- No network or storage panels: a Silk app's effects are its commands, and those are in the
+- No network or storage panels: a Silk app's effects run as tasks and commands, tracked in the
   Program panel.
 - The window uses the tree fixtures' fonts: Geist and Geist Mono (Latin subsets), with Noto Sans
   behind them. Devtools in an app's process draw with the app's collection: an app whose

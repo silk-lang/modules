@@ -45,53 +45,46 @@ Read the list as a description of the app. A drag is `GrabbedCard`, some `MovedP
 
 Dragging is where UI code usually gets tangled: listeners added on press and removed on release, a ghost element, and state split between the DOM and your code. Here it is three branches of `update`.
 
-**The press.** A card reports where the pointer went down:
+**The press.** A card prevents text selection with `.preventRules(...)` and reports where the pointer went down:
 
 ```silk
-h.onPointerDown(
-  |event| Reply<Message>.Custom {
-    message: Option<Message>.Some {
-      value: Message.GrabbedCard { id: id, x: event.x, y: event.y },
-    },
-    stopPropagation: false,
-    preventDefault: true,
+.preventRules(heap.alloc(cardPreventRules()))
+.onPointerDownWith(
+  |event| Reply<Message>.Emit {
+    message: Message.GrabbedCard { id: id, x: event.x, y: event.y },
   },
-),
+)
 ```
 
-A handler that needs more than "send this message" returns a `Reply`. This one sends a message and also prevents the default action of a press, so the drag does not select the card's text.
+A handler that needs event coordinates returns a `Reply`. Here `Reply<Message>.Emit` sends `GrabbedCard` with `event.x` and `event.y`.
 
 `update` writes down where the drag started:
 
 ```silk
 Message.GrabbedCard { id, x, y } => {
-  model.fromIndex = place(&model, id, 0)
+  self.fromIndex = place(&self.*, id, 0)
   ...
-  model.dragging = id
-  model.fromX = x
-  model.fromY = y
-  aim(&mut model)
+  self.dragging = id
+  self.fromX = x
+  self.fromY = y
+  aim(&mut self)
 }
 ```
 
-**The moves.** The moves and the release have to arrive even when the pointer leaves the card, the board, or the window. So the board asks for the pointer while a card is being dragged:
+**The moves.** The moves and the release have to arrive even when the pointer leaves the card, the board, or the window. So the board asks for pointer capture while a card is being dragged:
 
 ```silk
-if dragging {
-  h.capturePointer()
-} else {
-  h.none()
-},
-h.onPointerMove(
+.capturePointer(dragging)
+.onPointerMoveWith(
   |event| if dragging {
     Reply<Message>.Emit { message: Message.MovedPointer { x: event.x, y: event.y } }
   } else {
     Reply<Message>.Pass
   },
-),
+)
 ```
 
-This is the same idea as a [subscription](/core/subscriptions/): nothing starts or stops the capture. The view asks for it while `model.dragging` is set, and the runtime makes it so.
+This is the same declarative idea as a [subscription](/core/subscriptions/): nothing imperatively starts or releases capture. The view sets `.capturePointer(dragging)` while `self.dragging != 0`, and the runtime makes it so.
 
 Each move updates how far the pointer has gone, and from that, where the card would land:
 
@@ -103,18 +96,18 @@ Each move updates how far the pointer has gone, and from that, where the card wo
 
 ```silk
 Message.DroppedCard => {
-  let id = model.dragging
-  model.dragging = 0
-  if id != 0 && (model.overColumn != model.fromColumn || model.overIndex != model.fromIndex) {
-    let column = model.overColumn
-    let index = model.overIndex
-    run remember(&mut model)
-    run put(&mut model, id, column, index)
+  let id = self.dragging
+  self.dragging = 0
+  if id != 0 && (self.overColumn != self.fromColumn || self.overIndex != self.fromIndex) {
+    let column = self.overColumn
+    let index = self.overIndex
+    run remember(&mut self)
+    run put(&mut self, id, column, index)
   }
 }
 ```
 
-If the press ends some other way, `LostPointer` sets `dragging` to zero and nothing else. The card is back where it was, because it never left the list.
+If the press ends some other way, `LostPointer` sets `self.dragging` to zero and nothing else. The card is back where it was, because it never left the list.
 
 ## The view follows
 
@@ -122,7 +115,7 @@ There is no code that animates cards out of the way. Each card in a column is pl
 
 ::source examples/src/showcase/board.silk "fn resting"
 
-While a card is dragged over a column, the cards from the landing place down are drawn one place lower. That is the whole "make room" effect. The `h.transition` line makes the change of `top` ease on the DOM. The dashed gap and the lifted card are two more view functions that read the same fields:
+While a card is dragged over a column, the cards from the landing place down are drawn one place lower. That is the whole "make room" effect. Chaining `.transition(...)` makes the change of `top` ease smoothly. The dashed gap and the lifted card are two more view functions that read the same fields:
 
 ::source examples/src/showcase/board.silk "fn lifted"
 
@@ -134,14 +127,10 @@ A focused card moves with the arrow keys. The handler turns a key into a message
 
 In `update`, a key move and a drop end in the same call, `put`. There is one way to move a card, and two ways to ask for it.
 
-A card that changes column is a new node in a new parent, so it would lose the focus. The model remembers which card the keyboard moved, and the view asks for focus on it:
+A card that changes column is a new node in a new parent, so it would lose the focus. The model remembers which card the keyboard moved, and the view asks for focus on it declaratively:
 
 ```silk
-if model.held == id {
-  h.takeFocus()
-} else {
-  h.none()
-},
+.takeFocusWhen(model.held == id)
 ```
 
 ## Undo
@@ -154,9 +143,9 @@ And to undo, take the last copy back:
 
 ```silk
 Message.ClickedUndo => {
-  if model.past.length() != 0 {
-    let last = model.past.length() - 1
-    model.cards = model.past.remove(last)
+  if self.past.length() != 0 {
+    let last = self.past.length() - 1
+    self.cards = self.past.remove(last)
   }
 }
 ```

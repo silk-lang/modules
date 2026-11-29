@@ -228,7 +228,7 @@ repository layout.
 
 A JavaScript project's entry point is `tasks.silk`. It lists `silkui`, the window hosts,
 `ui_tree`, `ui_inspect_server`, `silkjs` and `node_runtime`. A Loom project is a library
-with `main = "app.silk"` and `exports = ["app"]`; it also lists the Loom window and web hosts
+with `exports = ["app"]`; it also lists the Loom window and web hosts
 and their platform dependencies. The examples pin compatible Git revisions so each package
 has one identity throughout the graph.
 

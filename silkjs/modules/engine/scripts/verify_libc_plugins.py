@@ -2,8 +2,8 @@
 """Build genuine Silk plugins and exercise native qjs/qjsc, with a separate C oracle.
 
 No checks execute on import. --build-only produces fixture.so for other suites.
-The compiler currently rejects package.kind=shared-library. We use its supported
-object-form LLVM emission, then invoke the platform linker with PIC and an exact
+The compiler does not emit shared libraries directly. We compile to LLVM IR
+(`--emit llvm-ir`), then invoke the platform linker with PIC and an exact
 export list. The resulting Darwin dylib intentionally keeps the .so suffix used
 by the module loader. Only the optional oracle target includes QuickJS headers.
 The default compiler and standard library come from the pinned installed release.
@@ -63,8 +63,7 @@ def build_plugin(output, compiler, stdlib, clang, env, *, variant="valid",
     source = package / "src"
     source.mkdir(parents=True, exist_ok=True)
     (package / "silk.toml").write_text(
-        '[package]\nname = "native-plugin-fixture"\nversion = "0.1.0"\n'
-        'kind = "object"\nmain = "entry.silk"\n')
+        '[package]\nname = "native-plugin-fixture"\nversion = "0.1.0"\n')
     for source_module in ("js_libc_plugins_abi", module):
         shutil.copyfile(ROOT / "src" / (source_module + ".silk"), source / (source_module + ".silk"))
     symbol = "silkjs_plugin_v1" if variant != "missing-symbol" else "different_plugin_entry"

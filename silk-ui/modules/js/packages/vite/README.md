@@ -113,7 +113,7 @@ The package ships its types: `silk(options?: SilkOptions): Plugin[]`.
 ## Silk functions
 
 `import { add } from "../silk/math.silk"` imports the public functions of a module the
-project's `silk.toml` exports (`kind = "library"`, `exports = ["math"]`). silkui compiles the
+project's `silk.toml` exports (`exports = ["math"]`). silkui compiles the
 module into the app's host program, and the import becomes calls into it: `add(1, 2)` runs
 now, natively, and `add.async(1, 2)` runs on a thread and returns a promise. Numbers, `bool`,
 `string` and `String` cross; `i64` and `u64` are `bigint`. Before it runs Vite, silkui runs

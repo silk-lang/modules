@@ -1,6 +1,6 @@
 # Stylesheets
 
-A stylesheet is another way to give a tree its CSS. Keep using `h.style` for values computed from your model, and use classes when you want shared rules, themes, or a CSS processor such as Tailwind. Both paths feed the same property resolver.
+A stylesheet is another way to give a tree its CSS. Keep using `.style(...)` for values computed from your model, and use classes when you want shared rules, themes, or a CSS processor such as Tailwind. Both paths feed the same property resolver.
 
 ## The plan picker, with a sheet
 
@@ -34,10 +34,11 @@ The pipeline accepts ordinary CSS. It compiles and embeds sheets for native wind
 In the view, use a literal class string:
 
 ```silk
-h.box(
-  &[h.class("card"), h.id("summary"), h.attribute("data-state", "ready")],
-  &[h.text("Ready")],
-)
+h.box()
+  .class("card")
+  .id("summary")
+  .attribute("data-state", "ready")
+  .children(&[h.text("Ready")])
 ```
 
 ```css
@@ -59,7 +60,7 @@ h.box(
 
 Sheet declarations follow CSS specificity, source order, layers and `!important`. The node's style object has the place of an inline style: it overrides normal sheet declarations, while important sheet declarations override normal inline values. State looks and state selectors read the same interaction state.
 
-Custom properties inherit through the tree and can be written on either side. `h.customProperty("--card-gap", "16px")` sets an inline variable; a declaration using `var(--card-gap)` can read a value from a sheet or an ancestor. `@property` supplies registered defaults and inheritance behavior. Values such as `var()`, `calc()`, `oklch()` and `color-mix()` share the resolver used by style objects.
+Custom properties inherit through the tree and can be written on either side. `.customProperty("--card-gap", "16px")` sets an inline variable; a declaration using `var(--card-gap)` can read a value from a sheet or an ancestor. `@property` supplies registered defaults and inheritance behavior. Values such as `var()`, `calc()`, `oklch()` and `color-mix()` share the resolver used by style objects.
 
 Selectors read element tags, IDs, classes, named attributes and state. `data-*` and literal `aria-*` attributes can be matched. Literal ARIA relation values name element IDs within the same root; typed protocol relations continue to use node numbers. Numeric `aria-valuemin`, `aria-valuemax`, and `aria-valuenow` values also update native accessibility while retaining their literal spelling for selectors. Native `ValueRange` attributes expose the corresponding selector attributes. Explicit native roles and tab indices can be matched with `[role]` and `[tabindex]`; implicit defaults leave those attributes absent.
 
@@ -146,20 +147,20 @@ The [Tailwind step's page](https://github.com/silk-lang/SilkUI/tree/main/modules
 
 Tailwind finds classes by reading your source as text, so each class has to appear whole in a string. `"bg-" + color` is invisible to it; `if danger { "bg-red-600" } else { "bg-teal-600" }` works.
 
-Class attributes on one node add up, so a node can take its classes in pieces instead of in one long string:
+Class methods on one node add up, so a node can chain its classes in pieces instead of in one long string:
 
 ```silk
-h.box(&[
-  h.class("rounded-xl border p-4"),
-  h.classWhen(model.busy, "opacity-50"),
-  h.classSelect(chosen, "border-teal-700 bg-teal-50", "border-gray-300 bg-white"),
-  h.classes(&[CARD, SPACING]),
-], children)
+h.box()
+  .class("rounded-xl border p-4")
+  .classWhen(self.busy, "opacity-50")
+  .classSelect(chosen, "border-teal-700 bg-teal-50", "border-gray-300 bg-white")
+  .classes(&[CARD, SPACING])
+  .children(children)
 ```
 
-`classWhen` adds its classes while the condition holds. `classSelect` adds the first string while it holds and the second otherwise. `classes` adds every string in a list. `className` replaces what the node has so far.
+`.classWhen` adds its classes while the condition holds. `.classSelect` adds the first string while it holds and the second otherwise. `.classes` adds every string in a list. `.className` replaces what the node has so far.
 
-Here is the plan picker of this page again with Tailwind. A card's fixed classes are one attribute and the chosen look is another:
+Here is the plan picker of this page again with Tailwind. A card's fixed classes are one call and the chosen look is another:
 
 ::source examples/src/core/plans_tailwind.silk
 
@@ -171,7 +172,7 @@ The inbox above uses these, and the tests of the docs examples check each one on
 | --- | --- |
 | `hover:bg-teal-50`, `focus-visible:…`, `active:…` | The node's own pointer and focus state |
 | `group` on the row, `group-hover:opacity-100` inside it | A descendant follows the row's state |
-| `group-data-[state=read]:text-gray-500` | A descendant follows an attribute of the row, set with `h.attribute("data-state", …)` |
+| `group-data-[state=read]:text-gray-500` | A descendant follows an attribute of the row, set with `.attribute("data-state", …)` |
 | `peer` on the button, `peer-hover:opacity-100` after it | A later sibling follows the button's state |
 | `has-[.dot]:font-semibold` | The row follows what it contains |
 | `odd:bg-gray-50`, `last:rounded-b-xl` | Position among siblings |
@@ -181,7 +182,7 @@ The inbox above uses these, and the tests of the docs examples check each one on
 
 Hover variants are written inside `@media (hover: hover)`. Windows and pages report a pointer that can hover; a tree you build yourself in a test needs `tree.setStylePreferences(Preferences.desktop(false))` first.
 
-Without configuration, `dark:` follows the system's color scheme. To switch it from your model, declare the variant in the input file and put the class on a node around the themed part with `h.classWhen(model.dark, "dark")`:
+Without configuration, `dark:` follows the system's color scheme. To switch it from your model, declare the variant in the input file and put the class on a node around the themed part with `.classWhen(self.dark, "dark")`:
 
 ::source styles/inbox.tailwind.input.css
 

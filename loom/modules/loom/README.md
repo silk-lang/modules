@@ -1,25 +1,26 @@
 # Loom
 
-Loom is a Silk UI framework in the Elm style: a model, messages, a pure
-`view`, an `update`, and commands and subscriptions as plain data. The view is a function the
-runtime calls again; it diffs the new description against the last one and sends the retained
-tree the fewest `Mutation`s it can. The `loom` package depends only on
+Loom is a Silk UI framework built around composable components (`Component<Props, Message, Output>`),
+algebraic effects (`fibers`, `Cx<M, O>`), a declarative chainable `View<M>`/`Node<M>` builder, and
+a non-generic `Runtime`. The view is a pure function the runtime calls again; it diffs the new
+description against the last one and sends the retained tree the fewest `Mutation`s it can. The
+`loom` package depends only on
 [ui-protocol](https://github.com/silk-lang/silkui/tree/main/modules/protocol): it sends `Mutation`s to a `Backend` and reads `Event` records back, so
 [ui-tree](https://github.com/silk-lang/silkui/tree/main/modules/tree) (through `loom-tree`), a browser document (`loom-dom`) or any other protocol
 client can show it.
 
 Components (buttons, fields, lists, tabs, menus, dialogs and more) are in
-[loom-components](../loom-components), built on this package, and [examples/notes](https://github.com/silk-lang/nonstd/tree/7d6c3693a9ad1fec24127985626ab4224f9f1995/examples/notes) is a complete
-example app. [modules/README.md](https://github.com/silk-lang/silkui/blob/main/modules/README.md) is the overview of the whole UI stack.
+[loom-components](../loom-components), built on this package, and [examples/src/notes.silk](examples/src/notes.silk) is a complete
+example component. [modules/README.md](https://github.com/silk-lang/silkui/blob/main/modules/README.md) is the overview of the whole UI stack.
 
 Packages:
 
-- `modules/loom` (`loom`): the builder (`ui.silk`), the diff (`diff.silk`), the app contract
-  (`app.silk`), declared windows (`windows.silk`), the runtime (`runtime.silk`),
-  loop helpers (`seq.silk`), and commands on fibers (`tasks.silk`).
+- `modules/loom` (`loom`): the builder (`view.silk` & `ui.silk`), the diff (`diff.silk`), the component
+  contract (`component.silk`, `instances.silk`, `cx.silk`), declared windows (`windows.silk`), the
+  runtime (`runtime.silk`), loop helpers (`seq.silk`), and fibers (`fibers.silk`).
 - `modules/loom/tree` (`loom-tree`): Loom on ui-tree: `feed` (input the browser way), `frame`
   and `frameRoot`, and headless driving for tests (`harness.silk`).
-- `modules/loom/window` (`loom-window`): `runWindow`, the loop that runs an app in a native window
+- `modules/loom/window` (`loom-window`): `runWindow` and `loom_window.program.{open,show}`, running components in a native window
   through [modules/platform/window](https://github.com/silk-lang/lib-native/tree/main/modules/platform/window) and [ui_renderer](https://github.com/silk-lang/lib-graphics/tree/main/modules/ui_renderer).
   `runWindowWith` also serves an [inspector](https://github.com/silk-lang/silkui/tree/main/modules/inspect/server) (debug builds with
   `SILK_UI_INSPECT` set), so ui-inspect-cli, ui-inspect-mcp and the
@@ -33,67 +34,53 @@ Packages:
   with native controls and repeatable CPU benchmarks of the shared libraries.
 - `modules/loom/tests`: unit tests and the golden scenes.
 
-## An app
+## A component
 
 ```silk
 pub struct Counter { pub count: i64 }
 pub union Message { Increment, Decrement }
 
-impl App<Message, NoCommand> for Counter {
-  fn view(self: &Self, ui: &mut Ui<Message>) -> () {
-    ui.row(
-      |ui| {
-        ui.gap(8.0)
-        ui.button("-", || Message.Decrement)
-        ui.box(|ui| { ui.testId("count"); ui.number(self.count) })
-        ui.button("+", || Message.Increment)
-      },
-    )
+impl Component<(), Message, never> for Counter {
+  effect fn init(_props: &(), _cx: &mut Cx<Message, never>) -> Counter
+    ! OutOfMemoryError ? &mut Allocator {
+    return Counter { count: 0 }
   }
 
-  fn update(self: &mut Self, message: Message, cx: &mut Context<NoCommand>) -> () {
+  effect fn update(self: &mut Self, _props: &(), message: Message, _cx: &mut Cx<Message, never>) -> ()
+    ! OutOfMemoryError ? &mut Allocator {
     match move message {
       Message.Increment => { self.count = self.count + 1 }
       Message.Decrement => { self.count = self.count - 1 }
     }
   }
-}
 
-let mut runtime = Runtime<Counter, Message, NoCommand>.make(Counter { count: 0 })
-run runtime.start(&mut tree, 0.0)            // creates the root and the first render
-run pump(&mut runtime, &mut tree)            // after each tree.dispatch: events to messages
-run tick(&mut runtime, &mut tree, now, true) // timers and frames due at `now`
-```
-
-`App<M, C>` has `view`, `update`, and `subscriptions` and `windows` (both empty by default). The command type
-implements `Perform<M, E, ? R>`: `perform` is the only effectful code in an app, and its
-failures `E` and requirements `R` (a store, the network, a clock) are provided once where the app
-runs, so a test swaps them. `examples/src/todo.silk` saves through a `Store` service this way,
-and the tests give it a memory store. `perform` takes the command by value, so a command can
-move what it carries into the work.
-
-## Commands on fibers
-
-By default a command runs synchronously, right after the update that made it, and its message
-is handled next. A loop that runs inside a scheduler (`LocalScheduler.execute`) can run them on
-fibers instead, so a slow command does not hold up input and frames:
-
-```silk
-runtime.deferCommands()                // drain keeps commands instead of performing them
-let mut tasks = Tasks<Message, E>.make()
-while running {
-  run pump(&mut runtime, &mut tree)
-  run tasks.launch(&mut runtime)       // each waiting command starts on its own fiber
-  run Fiber.yieldNow()
-  if (run tasks.collect(&mut runtime)) != 0 { // finished commands' messages, in finish order
-    run drain(&mut runtime, &mut tree)
+  fn view(self: &Self, _props: &(), h: &View<Message>) -> Node<Message> {
+    return h.row().gap(8.0).children(&[
+      h.button("-").onClick(Message.Decrement),
+      h.box().testId("count").children(&[h.number(self.count)]),
+      h.button("+").onClick(Message.Increment),
+    ])
   }
 }
+
+let mut clock = VirtualClock.make()
+let mut runtime = run Runtime.mount<Counter, Message, VirtualClock>(&mut clock)
+run runtime.start(&mut tree)                 // creates the root and the first render
+run runtime.turn(&mut tree, &mut clock)      // pumps events, steps fibers, settles, and commits
 ```
 
-A fiber can only use the Scheduler and the clock, so these commands implement
-`Perform<M, E ? &mut Scheduler | &mut MonotonicClock>` and own what they need (a `Shared<Store>`,
-not a borrowed one). `tasks.collect` raises a command's error, or `Cancelled`.
+`Component<P, M, O>` has `init`, `update`, `view`, and optional `subscriptions`, `propsChanged`,
+`shares`, `windows`, and `fonts`. Effects run directly as typed fibers via `cx.spawn(...)` or
+`cx.require<S>(...)` for dynamic services registered on `FiberScheduler`, and child components emit
+typed outputs up to parents via `cx.emit(out)`. `examples/src/todo.silk` persists through a `Store`
+service provided in the scheduler, so tests swap in an in-memory store.
+
+## Fibers and async effects
+
+By default synchronous `cx.send` and child `cx.emit` cascade inside `settle()` until quiescent,
+while `cx.spawn(...)` starts async fibers managed by the runtime's `FiberScheduler`. Each `runtime.turn(&mut tree, &mut clock)`
+pumps events, advances timers and fibers, flushes parent updates, delivers bounded fiber messages, and
+commits one mutation batch.
 
 ## Views
 

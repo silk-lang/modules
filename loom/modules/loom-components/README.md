@@ -106,8 +106,12 @@ the stage. The toolbar sets the stage's width (fit, 360, 768 or 1200 points, wit
 dashed) and the light or dark theme.
 
 ```silk
+let mut clock = VirtualClock.make()
 let shown = run Showcase<ComponentExhibits>.make(ComponentExhibits {}, SANS)
-let mut app = Runtime<Showcase<ComponentExhibits>, Shown, NoCommand>.make(move shown)
+let mut rt = run Runtime.mountWithProps<Showcase<ComponentExhibits>, Shown, Showcase<ComponentExhibits>, never>(
+  move shown,
+  &mut FiberScheduler.makeInlineForClock<VirtualClock>(&mut clock),
+)
 ```
 
 `ComponentExhibits` (in `gallery`) has this package's components, and

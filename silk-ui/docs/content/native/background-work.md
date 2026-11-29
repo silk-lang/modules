@@ -1,8 +1,8 @@
 # Background work
 
-A command runs between two messages, and the window cannot draw until it ends. So a command must be quick. Work that takes a while, such as a large file, a network request or a long computation, belongs on another thread.
+Work that takes a while — a large file, a network request, or heavy CPU computation — belongs off the UI thread so the window stays responsive.
 
-The pattern has two halves, and you have seen both: a [command](/core/commands/) *starts* the work and returns at once, and the result comes back through a [port](/core/subscriptions/).
+In Loom, a component spawns a fiber in a named slot (`cx.latestWithEnv("search", ...)`), passes a `Port<Message>` for intermediate progress, and delegates CPU work onto Loom's worker pool with `compute(...)`. Cancelling the slot (`cx.cancel("search")`) sets a cooperative `Cancel` flag and drops stale work automatically.
 
 ## Search
 
@@ -10,45 +10,41 @@ The pattern has two halves, and you have seen both: a [command](/core/commands/)
 
 ::shot native-search-done "The worker posted its answer."
 
-The program counts the primes below five million. That takes a few seconds, and the window never stops responding.
+The component counts the primes below five million. That takes a few seconds, and the window never stops responding.
 
 ::source examples/src/native/search.silk
 
-## The program's side
+## The component's side
 
-The program knows nothing about threads. It has a service that starts work:
+The component knows nothing about threads. It declares a `Worker` service and `WorkerEnv` capability:
 
 ::source examples/src/native/search.silk "pub service Worker"
 
-And two ports where results arrive:
+And a task wrapper that invokes it:
 
-::source examples/src/native/search.silk "fn subscriptions"
+::source examples/src/native/search.silk "effect fn workerTask"
 
-Between the two, `update` is ordinary. `ClickedStart` returns a command. Some time later `GotProgress` messages arrive, and finally `GotAnswer`.
+In `update`, `ClickedStart` obtains `let port = cx.inbox()` and starts the fiber with `cx.latestWithEnv("search", &worker.env, workerTask(5000000, move port))`. `ClickedCancel` sets `self.running = false` and cancels the slot via `cx.cancel("search")`.
 
 ## Late answers
 
 ::source examples/src/native/search.silk "effect fn update"
 
-A worker that was told to stop may already have posted something. The program has to expect that, and it does so with plain state: progress and answers only count while `model.running` is true.
-
-This is worth copying. A message from the outside can always arrive later than you would like.
+A worker that was told to stop may already have posted something onto the port before noticing cancellation. The component guards against that in plain state: progress and answers only take effect while `self.running` is true.
 
 ## The app's side
 
 ::source examples/apps/search/src/main.silk
 
-This is where the thread is.
+This is where Loom's worker pool comes in.
 
-- `window.poster()` is a handle that posts to the program's ports **from any thread**. The window's loop wakes up and `subs.port` delivers the text as a message on the UI thread.
-- `Background<()>.start(work)` runs a function on a new thread.
-- `Cancellation` is a flag both threads can see. The worker checks it now and then and stops when it is set.
+- `Threads` implements `Worker` by calling `loom.pool.compute(SearchJob { limit, port: move port }, count)`.
+- `port.send(Message.GotProgress { ... })` pushes a typed `Message` from the pool thread directly to the component inbox and wakes the UI loop.
+- `cancel: &Cancel` lets `count` check `cancel.isCancelled()` periodically and exit early when cancelled.
 
 ::source examples/apps/search/src/main.silk "fn count"
 
-The work is a plain function. It owns everything it touches: the limit, its own copy of the poster, and the cancellation flag. It shares nothing with the UI thread except through the poster.
-
-Ports carry text, so the worker posts its numbers as text and the program shows them as they are.
+The worker owns everything it touches: `limit`, `port`, and `cancel`. It shares nothing with the UI thread except typed messages sent through `Port<Message>`.
 
 ```sh
 silk task native demo docs/examples/apps/search
@@ -56,10 +52,10 @@ silk task native demo docs/examples/apps/search
 
 ## Why it is built this way
 
-There is no shared state to lock, because the only way into the program is a message. The model is only ever touched by `update`, on one thread.
+There is no shared model state to lock, because `self` is only ever touched by `update` on the UI loop.
 
-And the program is still testable. A test provides a `Worker` that does nothing and posts to the ports itself:
+And the component stays fast to test deterministically. A test installs a `Counted` service via `WorkerEnv` that parks without spinning OS threads, captures `Port<SearchMessage>` via `SearchInboxSlot`, and verifies both cancellation cleanup (`CancelGuard`) and late-message filtering:
 
-::source tests/src/native.silk "struct Counted"
+::source tests/src/native.silk "struct Counted {"
 
 ::source tests/src/native.silk "effect fn searchBody"

@@ -30,7 +30,7 @@ its lead. Besides ordinary Markdown there are three directives, each on a line o
 
 ```
 ::demo counter
-::source examples/src/core/counter.silk "impl Program"
+::source examples/src/core/counter.silk "impl Component"
 ::shot native-pad "Pad, with its menu bar"
 ```
 

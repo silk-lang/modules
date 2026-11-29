@@ -1,8 +1,8 @@
-# Commands
+# Fibers and services
 
-`update` cannot touch the outside world. So how does a program read a file, ask a server, or roll a die? It returns a **command**: a value that says what it wants done. The runtime does it, and the result comes back as a message.
+`update` stays synchronous so the UI never freezes on disk, network, or slow work. So how does a component roll a die, read a file, or check the clock? It spawns a **fiber** on `cx: &mut Cx<Message, never>`. The runtime runs the fiber, and when it finishes, its result arrives back in `update` as a message.
 
-> **Note:** In the loop, commands are how `update` reaches the outside world, once, and gets an answer. For things that keep happening, see [Subscriptions](/core/subscriptions/). Step 4 of the [tutorial](/core/tutorial/) adds a command to a growing app.
+> **Note:** In the loop, fibers are how `update` (or `init`) reaches the outside world and gets an answer back. For things that keep happening over time, see [Subscriptions](/core/subscriptions/). Step 4 of the [tutorial](/core/tutorial/) adds a fiber and a service to a growing app.
 
 ## Dice
 
@@ -12,61 +12,52 @@ Press Roll a few times, then Roll 50. The bars count how often each face came up
 
 ::source examples/src/core/dice.silk
 
-## Asking
+## Spawning work from `update`
 
 ::source examples/src/core/dice.silk "effect fn update"
 
-When Roll is clicked, `update` does not roll anything. It counts one more roll it is waiting for, and returns the model with a command next to it:
+When Roll is clicked, `update` does not roll anything itself. It adds one to `self.waiting` and calls `spawnRoll(&mut cx)`.
 
-```silk
-return run Next.with(move model, Command.Roll { sides: 6 })
-```
-
-A command is plain data, like a message. `update` is still a function you can call with a model and a message and compare the answer.
-
-| To return | Write |
+| Method on `cx` | Behavior |
 | --- | --- |
-| A model and nothing else | `Next.of(model)` |
-| A model and one command | `run Next.with(model, command)` |
-| A model and several commands | `Next.batch(model, commands)` |
+| `cx.spawn(task)` | Runs an independent fiber; delivers its returned `Message` when finished |
+| `cx.latest(slot, task)` | Runs in named `slot`, cancelling any previous fiber in that slot |
+| `cx.queue(slot, task)` | Runs sequentially after earlier fibers in named `slot` |
+| `*WithEnv(&env, task)` | Runs any of the above with a registered capability (`ErasedEnv`) |
 
-Roll 50 is the last row: one update returns fifty commands, and fifty `Rolled` messages come back, one at a time. Nothing else in the program changes for it.
+Roll 50 is the last branch: one update spawns fifty fibers in a loop, and fifty `Rolled` messages come back into `update` as they complete. Nothing else in the component changes for it.
 
-`init` returns the same thing, so a program can start with commands: load the saved state, ask for the first page of data.
+`init` also receives `cx`, so a component can start fibers right at mount: load saved state, ask for initial data.
 
-## Doing
+## Tasks and slots
 
-::source examples/src/core/dice.silk "impl CommandSet"
+::source examples/src/core/dice.silk "effect fn rollTask"
 
-`execute` is where a command becomes work. It runs after `update` returns. It does the work, and it returns the message that says how the work ended. That message goes to `update` like any other.
+::source examples/src/core/dice.silk "fn spawnRoll"
 
-This is the only part of a program that reaches outside, and it is small on purpose.
-
-A command always ends in a message, so a command that can fail says so in its message. A program that loads a file has `LoadedFile { text }` and `FailedToLoadFile`, and `update` handles both.
+A task is an `effect fn` that returns `Message ! FiberErr`. It does the async or external work and returns the `Message` that goes to `update` like any other. When a task can fail, encode the outcome in its `Message` variants (`LoadedFile { text }` / `FailedToSave`) and handle both in `update`.
 
 ## Services
 
 ::source examples/src/core/dice.silk "effect fn roll"
 
-`execute` does not call a random number generator directly. It asks for a **service**: `Random`, from the standard library's `silk.system.random`. The signature of `execute` lists what it needs after the `?`:
+`roll` does not hardcode a platform random source. It asks for a **service**: `Random`, from the standard library's `silk.system.random` (`? &mut Random`).
 
-```silk
-effect fn execute(self: Self) -> Message
-  ! OutOfMemoryError
-  ? &mut Random
-```
+`Dice` also defines `RandomEnv`, a tiny `Handle` wrapper around `ErasedEnv<&mut Random>`:
 
-The program says what it needs and not where it comes from. Whoever starts the program provides it, once:
+::source examples/src/core/dice.silk "pub struct RandomEnv"
 
-| Where the program runs | Who provides `Random` |
+If a host or test registers `RandomEnv` on `FiberScheduler`, `spawnRoll` runs `rollTask` against that service (`cx.spawnWithEnv`). Otherwise it falls back to `osRollTask()`, providing `OsRandom` via `Effect.provideMut<Random>(&mut os)`.
+
+| Where the component runs | Who provides `Random` |
 | --- | --- |
-| In this page | `OsRandom`, which asks the browser's `crypto.getRandomValues` |
-| In a native app | `OsRandom` too, which asks the operating system |
-| In a test | A struct that always gives the same bytes, so the die lands on 4 |
+| In a browser page | `OsRandom`, backed by the browser's `crypto.getRandomValues` |
+| In a native window | `OsRandom`, backed by the operating system |
+| In a test | `RandomEnv` registered on `FiberScheduler`, giving deterministic numbers |
 
-That last line is the point. Here is the test for this program. It decides what the die says, then checks what the program made of one roll and of fifty.
+That last line is the point. Here is the test for `Dice`: it installs a `Loaded` random provider via `RandomEnv` and checks both one roll and fifty:
 
-::source tests/src/core.silk "struct Loaded"
+::source tests/src/core.silk "struct Loaded {"
 
 ::source tests/src/core.silk "impl Random for Loaded"
 
@@ -74,19 +65,19 @@ That last line is the point. Here is the test for this program. It decides what 
 
 ::source tests/src/core.silk "test effect fn aRollAsksTheDie"
 
-`Effect.provideMut<Random>(&mut die)` is the line that hands the program its service. [In the browser](/core/browser/) shows the same line with a real die.
+`sched.provideService<RandomEnv>(...)` installs the test die, and `Runtime.mountWithScheduler<Dice, DiceMessage>(move sched)` runs `Dice` on it without changing a line of `dice.silk`.
 
 ## Work that takes a while
 
-A command runs to its end before the next message is handled, so a command should be quick. For work that takes a while, such as a network request or a long computation, the command *starts* the work and returns. The result arrives later through a **port**, which is a kind of [subscription](/core/subscriptions/).
+When a long computation or background thread needs to stream intermediate progress (not just return one final `Message`) or be cancelled explicitly, acquire a `Port<Message>` via `cx.inbox()` (or `cx.port(slot)`) and spawn the task in a named slot with `cx.latest`.
 
-[Background work](/native/background-work/) builds a whole program around that.
+[Background work](/native/background-work/) builds a full app around a worker pool, progress ports, and cancellation.
 
 ## Recap
 
-- `update` returns a command as a value. The runtime runs it afterward.
-- A command always ends in one message, which goes to `update`.
-- `execute` reaches the world only through services it names. Whoever starts the program provides them.
-- A different service in a test is all it takes to control the outside world.
+- `update` mutates `&mut Self` synchronously and spawns fibers on `cx` (`cx.spawn`, `cx.latest`, `cx.queue`).
+- Each fiber finishes by returning a `Message` into `update`.
+- External capabilities use typed Silk services (`? &mut Random`, `? &Clock`, etc.), optionally overridden via `*Env` handles on `FiberScheduler`.
+- Swapping the service environment in a test controls the outside world deterministically.
 
 Next: [Subscriptions](/core/subscriptions/).

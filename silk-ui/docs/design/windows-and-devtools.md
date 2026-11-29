@@ -25,7 +25,7 @@ Code sketches show shape only, not final names or syntax. Paths under `modules/l
 |---|---|---|
 | Tree | `ui-protocol`, `ui-tree`, `ui-tree-window` | Nodes, styles, events, roots. Roots are opened imperatively. |
 | Inspector | `ui-inspect`, `ui-inspect-server`, cli, mcp | The tree layer only: tree, roots, styles, events, input, highlight, pick, screenshots, frames, audit, edits. Plus the extension API. |
-| Framework | `loom` (silk-ui), or any other | Model, messages, commands. Wraps roots however it likes. Registers its own inspector extension (silk-ui's is `loom-inspect`, so `loom` itself stays free of the inspector). |
+| Framework | `loom` (silk-ui), or any other | Component models, messages, fibers (`Cx`). Wraps roots however it likes. Registers its own inspector extension (silk-ui's is `loom-inspect`, so `loom` itself stays free of the inspector). |
 | Devtools UI | `ui-inspect-devtools` | An inspector client. Built with silk-ui, which is an implementation choice and leaks nothing into the protocol. In the app's process it is a window-host companion (`ui-tree-window`), so it also needs that host. |
 
 Two things in the code broke this until step 5:
@@ -44,7 +44,7 @@ Frame timings stay in the inspector: the window host produces them.
 | Area | Fact | Where |
 |---|---|---|
 | Root | One root per tree; `setRoot` detaches the previous one | `modules/tree/src/engine.silk:187`, `:1026` |
-| Root | `ROOT_ID = 1`; `dispatch` drops events whose path starts at neither it nor a declared window's root node | `modules/loom/src/ui.silk:75`, `runtime.silk` |
+| Root | `ROOT_ID = 1`; `dispatch` drops events whose path starts at neither it nor a declared window's root node | `modules/loom/src/runtime.silk`, `view.silk` |
 | Backend | `Backend` has `mutate`, `events`, `viewport`, `measure`, `range`, `navigate`; no root parameter | `modules/loom/src/backend.silk:26` |
 | Events | `Event.path` runs from the root node to the target; no window field | `modules/protocol/src/record.silk:33` |
 | Native | The host runs one tree, with a window per open root | `modules/tree/window/src/host.silk` |
@@ -139,15 +139,14 @@ RootEvent { root, kind: CloseRequested | Resized | Focused | Blurred
 
 ### What a framework does with it
 
-Not part of the tree API. A framework may open roots from commands, declare
+Not part of the tree API. A framework may open roots from fibers/commands, declare
 them from state, or both.
 
-For silk-ui the plan is declarative: an optional `windows(model, w)` next to
-`view`, keyed by a program-chosen key, diffed into `OpenRoot` / `UpdateRoot` /
-`CloseRoot`. `CloseRequested` becomes a message and the model decides. One
-model serves every root, so windows share state with no wire protocol. A
-second program in the same process gives isolation; the two talk through
-ports and `Poster`.
+For silk-ui the design is declarative: an optional `windows(self, props, w)` next to
+`view`, keyed by a component-chosen key, diffed into `OpenRoot` / `UpdateRoot` /
+`CloseRoot`. `CloseRequested` becomes a message and the component decides. One
+root model or shared state serves every window without a wire protocol. Multiple
+mounted roots or threads communicate safely through `Port<M>`.
 
 ### Risks
 
@@ -275,7 +274,7 @@ inspector.extend(Extension {
     `Mutation` batches on a panel topic; devtools replays them into a subtree
     with remapped ids and sends events back.
 - The view is tree protocol, so any framework that drives a tree can supply
-  one. silk-ui writes its panel with `Document`; another framework uses its
+  one. silk-ui writes its panel with `View` / `Node`; another framework uses its
   own builder.
 
 silk-ui's Program tab, message list and model diff move into this extension
@@ -516,7 +515,7 @@ live inside one callback.
 - The UI thread only touches the two queues. That queue pair is exactly
   `MemoryChannel`, so `SocketChannel` is `MemoryChannel` plus a pump thread
   and there is one code path to test.
-- An arriving line wakes the UI loop the way `Poster` does. This removes the
+- An arriving line wakes the UI loop via `WakeHandle`. This removes the
   20 ms wake-up the host does today while the inspector is on.
 - Cost: one thread per connected client, of which there are one to three.
 - To check before starting: that a `Connection` read takes a deadline, so the

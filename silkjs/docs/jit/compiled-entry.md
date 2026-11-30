@@ -219,11 +219,14 @@ Design written before the code of each step; "measured" and "ran" mark what was 
 
 A call made by the dispatch loop to a linked function no longer goes through `callInternal`.
 `enterCallWith` (and `enterKnownCall` for known local functions) still refuses a linked callee
-for free (its `frameCells` is the stub sentinel, section 1); the refusal branch, which runs only
-when `enterFrame` refused, re-decodes the call out of line (`linkedCall`) and, when the callee is
+for free (its `frameCells` is the stub sentinel, section 1). The refusal, which happens only when
+`enterFrame` refused, re-decodes the call out of line (`linkedCall`) and, when the callee is
 linked, runs the machine code on the caller's operand cells (`enterCompiled`): no frame, no
 `activation.publish`, no debugger activation. The interrupt counter is charged as for an inline
-entry.
+entry. For the dispatch loop's calls `enterCallWith` returns null on a refusal and `callInline`
+calls `linkedCall` first, so the loop's entered and refused paths do not meet in one pointer the
+loop tests again; getter, setter and iterator calls, which do not go on to `callInline`, call
+`linkedCall` from `enterCallWith`, and `enterKnownCall` calls `knownLinkedCall` itself.
 
 - **Return**: the operands from the callee's cell up are released and replaced by the result;
   the caller continues at the next instruction, as after a leaf run.

@@ -40,7 +40,8 @@ plan's entry:
   `runtime/bench/jit_http.py` take `--jit` and `--jit-opt` instead of `--jit-calls`.
 - **Tests.** The AOT tests, the compiled-entry backend tests and the OSR golden go; the behaviour
   tests of `jit_engine_tests` and `jit_exception_tests` run `--jit-opt` with their scripts and
-  answers unchanged. `silk test` in `jit`: **84 tests** (was 94).
+  answers unchanged. `silk test` in `jit`: **84 tests** (was 94); 88 after the verification
+  below added `ssa_loops_tests`.
 - **Docs.** `compiled-entry.md` and `osr.md` open with where the tier went and where its loop
   analyses live.
 - **U3.** `step05/guards/tools/make_am3.py` writes `am3.js` and checks its sha256
@@ -120,12 +121,17 @@ it costs. The plan expected equal or lower; it is equal.
 
 ## Open items found
 
-- **Element kinds.** `ssa.Function.elementKinds`, `ssa_opt_unboxed.float64Elements` and the
-  backend's typed-class-first element path were fed only by the tier's feedback recording
-  (`FunctionInput.elementKinds`, deleted here). Nothing feeds them now; their unit test still runs
-  them. They are in lane B's files (increment 2) and in the backend increment 7 replaces, so this
-  increment leaves them; either increment 2 or increment 7 should delete them, or a later
-  feedback source (Step 6 Part A) should feed them.
+- **Element kinds.** `ssa.Function.elementKinds`, `ssa_opt_unboxed.float64Elements`, the
+  translator's ordinary-element test (`ssa_translate.getElem`) and the backend's
+  typed-class-first element path were fed only by the tier's feedback recording
+  (`FunctionInput.elementKinds`, deleted here). Nothing feeds them now; their unit test still
+  runs them. They are not dead by design: the step 1 design's representation pass (5.4, array
+  checks) places `check.array` from `Function.elementKinds`, increment 6N owns the typed element
+  paths (`GetElemF64`, `PutElemF64`), and Step 6 Part A persists `elementKinds`. So deleting them
+  is wrong; increment 2 has to give `Function.elementKinds` a producer on the optimizer's path
+  (`jit_runtime.compileOptimized` never had one) before its array checks can fire outside the
+  unit tests. Corrected by the M0 verification: this item
+  first said increment 2 or 7 should delete them.
 - **DeltaBlue's optimized code** runs 4,028.0M instructions at M0 against 4,042.6M on the shell
   before it (-0.36%) with the same 109 compiles and the same sizes; the likely cause is heap
   layout (`FunctionBytecode` is 4 bytes shorter, which moves the addresses the site-shape table
@@ -136,3 +142,81 @@ it costs. The plan expected equal or lower; it is equal.
 Command lines are in the plan's check list; the raw outputs (build, test, differential,
 check.py, budget, callgrind) are in this session's scratchpad (`step1/inc0/logs`) and summarised
 above.
+
+## Verification (worktree `wt/verify-0`, from `1d6cd65`)
+
+An adversarial pass over the diff against the contract, the step 1 design and the plan's entry,
+then the checks rerun on builds of `1d6cd65` (the engine and the release shell came out
+byte for byte the implementer's, `0b27108...` and `54cb731...`).
+
+Reran, all passing:
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900 --no-cache` in `jit`, with the fixes below | 88 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 49 scripts at thresholds 1, 5, 60: all agree |
+| differential, every configuration that exists (`plain,observed,baseline,baseline-eager,opt,opt-eager`), `--count 1500 --timeout 60` | 1500 agree, 0 mismatch; 1500 programs optimized and exited in `opt` and `opt-eager` |
+| differential `plain,opt-eager,node` (node 22), seeds 3001 to 3500 | 500 agree |
+| `differential.py --self-test` | PASS |
+| `--flavors` | the default programs of seeds 1 to 200 are byte for byte those of the script before the increment; an unknown name exits 2 |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+| new adversarial scripts (calls of every kind into baseline and optimized code, type changes after optimization, overflow, throws from inlined callees, getters, `arguments`; long loops in generators, async functions, `eval`, `try`/`finally`, for-of and for-in) at six JIT configurations against node 22 | all agree |
+| memcheck of those scripts, dev shell, `--jit-opt=2 --jit-threshold=1` | 0 errors |
+| interpreter budget, M0 engine at `~/bin/engine-025179d` | as reported above, worst Splay +0.37% against `de946cf` |
+
+`scripts/check.py --skip-bench` was not rerun: the verification changes no engine file and the
+engine binary is the one the implementer checked.
+
+Found and fixed:
+
+- **Tests that claimed the deleted tier.** The behaviour tests of `jit_engine_tests` and
+  `jit_exception_tests` kept their comments and assertion messages about OSR code, unlinking,
+  the deopt limit, recompiles, the activation stack, `OSR_ONLY_CALL_WORDS` and
+  `js_vm.leavesForCallee`, none of which exists any more, and three tests kept OSR names. Each
+  comment and message now says what the script exercises today (checked for the loop tests:
+  every function the text says baseline code takes over shows `baseline-resumes` under
+  `--jit-opt=10 --jit-threshold=20`); `osrEntriesKeepTheTdz`, `handlersReenterOsrCode` and
+  `tryHeadersEnterThroughOsr` are now `loopsTakenOverKeepTheTdz`, `handlersInLoopsTakenOver`
+  and `tryHeadersTakenOverAtBackEdges`. Two assertions the increment dropped come back in
+  today's counters: nothing gets baseline or optimized code while `sum` is cold, and `sum`
+  gets optimized code once hot. The back-edge takeover assertions now count one resume per
+  function called once (3 and 2) instead of any.
+- **`ssa_loops` had no test.** The contract keeps `loopHeaders`, `loopRegion` and `osrMarkers`
+  for Step 2, and nothing calls them until then, so nothing would notice them break.
+  `ssa_loops_tests` checks them on functions the engine compiles: two loops in a row, a nested
+  loop (the inner header's region is the outer loop), a loop in a try region (its catch
+  marker), and a for-of around a counted loop (the record, with and without the element on
+  top). Mutating each function (no merging of regions, no catch marker, no element) fails the
+  test that covers it.
+- **The element-kinds open item** said increments 2 or 7 should delete `Function.elementKinds`
+  and its users; the step 1 design uses them (corrected above).
+- **Docs that still described the tier as current**: `compile-cost.md` and `inlining.md` now say
+  which of their mechanisms went with it.
+- **The budget depends on where the engine runs from.** The same M0 engine binary measures
+  RegExp at 1,167.77M from `~/bin/engine-025179d` and from the implementer's scratch path,
+  1,170.03M from twelve paths under `/tmp/claude-0/vx/`, and 1,175.66M from this worktree's
+  scratch path, which is +0.87% against `de946cf` and over the budget. The environment's size
+  does not move it (three padding lengths, 1,167.77M to 1,167.79M); the references
+  `de946cf`, `ece792f` and `3de5f18` do not move from either kind of path (within 21,000). The binary
+  is the same at every path, so the difference is in where its data lands, not in work its
+  code added. The plan's
+  budget method (`../../plan.md`, section 2) now copies the engine to `~/bin/engine-<sha7>`
+  first, so it runs from the references' directory with a name of their length, and M0 is
+  within budget measured that way. Why RegExp's count follows the engine's path from M0 on is
+  not found here.
+- **G3's reference was one noisy session.** A second session moved medians by up to 5.5%,
+  G3's whole margin; the reference is now both sessions pooled, with x20 instruction counts
+  beside it (`../m0/README.md`).
+
+Not changed, noted:
+
+- Optimized code recurses less deeply than the interpreter before the stack limit (1,300
+  frames of a one-line recursive function against 2,200), with a RangeError as it should. The
+  shell before M0 gives the same 1,300, so this is not the increment's; Step 1's frame changes
+  will move it.
+- `x64_backend` writes `CompiledFrame` at hand-written offsets (0 to 48), checked by nothing
+  but execution. The increment moved `code` from 56 to 48 correctly (read against
+  `js_compiled.silk`, and every helper that reads the frame runs in the differential). The
+  backend is replaced in increment 7, whose `x64_opt` reads `BaselineLayout` only.
+

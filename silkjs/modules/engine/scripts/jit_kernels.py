@@ -4,8 +4,9 @@
 Each kernel is fixed work with one feature (integer loop, calls, method calls, doubles, arrays,
 typed arrays). One `kernel()` call is timed inside the process, so startup is excluded and
 compilation and warmup are included. Rounds are processes, interleaved across engines. Every
-engine must return the same checksum. silkjs-jit (and silkjs-jit-calls, with --jit-calls) also runs with --jit-stats, whose counters are
-printed beside its time so a non-result can be explained.
+engine must return the same checksum. silkjs-jit (baseline code, --jit) and silkjs-jit-opt
+(optimized code, --jit-opt) also run with --jit-stats, whose counters are printed beside their
+times so a non-result can be explained.
 
     python3 scripts/jit_kernels.py                       # every installed engine, 5 rounds
     python3 scripts/jit_kernels.py --rounds 3 --only sum-calls,calls --engines silkjs,silkjs-jit,v8-jit
@@ -30,7 +31,7 @@ import toolchain  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNELS = os.path.join(ROOT, "bench", "kernels")
 ORDER = ["sum-calls", "sum-long", "nested", "calls", "method", "doubles", "array-sum", "typed-array"]
-ENGINES = ["silkjs", "silkjs-jit", "silkjs-jit-calls", "v8-jitless", "v8-jit", "jsc-nojit", "jsc-jit", "qjs"]
+ENGINES = ["silkjs", "silkjs-jit", "silkjs-jit-opt", "v8-jitless", "v8-jit", "jsc-nojit", "jsc-jit", "qjs"]
 
 PRELUDE = """var __now = (typeof preciseTime === 'function') ? function () { return preciseTime() * 1000; }
   : (typeof performance !== 'undefined' && typeof performance.now === 'function') ? function () { return performance.now(); }
@@ -61,7 +62,7 @@ def commands(work):
             missing[name] = (path or "(not on PATH)") + " is missing; " + hint
     put("silkjs", engine, [], "build it with `silk build --release` or set SILKJS_ENGINE")
     put("silkjs-jit", shell, ["--jit", "--jit-stats"], "build modules/jit/shell with `silk build --release` or set SILKJS_JIT")
-    put("silkjs-jit-calls", shell, ["--jit", "--jit-calls", "--jit-stats"], "build modules/jit/shell with `silk build --release` or set SILKJS_JIT")
+    put("silkjs-jit-opt", shell, ["--jit-opt", "--jit-stats"], "build modules/jit/shell with `silk build --release` or set SILKJS_JIT")
     put("v8-jitless", node, ["--jitless"], "install Node 24 or set NODE_REFERENCE")
     put("v8-jit", node, [], "install Node 24 or set NODE_REFERENCE")
     put("jsc-nojit", jsc, ["--useJIT=false"], "run `silk task bench-setup jsc` or set JSC")

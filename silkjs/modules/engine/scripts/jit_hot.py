@@ -2,12 +2,12 @@
 """Where compiled code spends its instructions: an instruction-level profile of JIT code.
 
 Runs the JIT shell once under callgrind (--dump-instr=yes) with --jit-dump, maps the executed
-instruction addresses onto the code blocks the dump places (`jit: code at <address> <bytes>`,
-`jit: osr code at ...`) and prints, hottest first, each block's share and its disassembly with
+instruction addresses onto the code blocks the dump places (`jit: optimized code at <address>
+<bytes>`, `jit: baseline code at ...`) and prints, hottest first, each block's share and its disassembly with
 an execution count per instruction. Compiled code lives in an anonymous mapping, so no symbol
 tool sees it; the dump is what names it.
 
-    python3 scripts/jit_hot.py bench/v8/deltablue.js                 # --jit --jit-calls
+    python3 scripts/jit_hot.py bench/v8/deltablue.js                 # --jit-opt
     python3 scripts/jit_hot.py --flags "--jit" --blocks 3 file.js    # three hottest blocks
     python3 scripts/jit_hot.py --summary file.js                     # one line per block
 
@@ -84,10 +84,10 @@ def parse_dump(path):
                 else:
                     ssa.append(line.rstrip("\n"))
                     continue
-            match = re.match(r"jit: (osr )?code at (\d+) ([0-9a-f]+)", line)
+            match = re.match(r"jit: (optimized|baseline) code at (\d+) ([0-9a-f]+)", line)
             if match:
                 blocks.append({"address": int(match.group(2)), "bytes": bytes.fromhex(match.group(3)),
-                               "kind": "osr" if match.group(1) else "entry", "bytecode": bytecode, "ssa": list(ssa)})
+                               "kind": match.group(1), "bytecode": bytecode, "ssa": list(ssa)})
     return blocks
 
 
@@ -127,7 +127,7 @@ def disassemble(block, costs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("script")
-    parser.add_argument("--flags", default="--jit --jit-calls", help="JIT flags (default: --jit --jit-calls)")
+    parser.add_argument("--flags", default="--jit-opt", help="JIT flags (default: --jit-opt)")
     parser.add_argument("--blocks", type=int, default=5, help="blocks to list in full (default 5)")
     parser.add_argument("--summary", action="store_true", help="one line per block, no listings")
     parser.add_argument("--min", type=int, default=1, help="hide listed instructions executed fewer times")

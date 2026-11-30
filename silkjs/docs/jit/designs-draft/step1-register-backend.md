@@ -411,7 +411,8 @@ noted.
    may show `undefined` for a local that is dead.
 4. **Array checks.** A `get.elem`, `put.elem` or `get.length` whose site's element kind
    (`Function.elementKinds`) is a fast Array gets `check.array r` in front of it unless one
-   dominates; the access gets `ELEM_ARRAY`. Common values (5.2) removes repeated `check.array`
+   dominates; the access gets `ELEM_ARRAY` (as built in increment 2, without feedback: see the
+   decisions below). Common values (5.2) removes repeated `check.array`
    of one `ref`; hoisting (run again after this pass, one round) moves it out of loops.
 5. **Box placement.** `box.*` stays an instruction, but the backend gives it no code when the
    consumer takes the parts (5.5, "known tags").
@@ -448,6 +449,12 @@ Decisions taken in increment 2, with their reasons:
   `k`, so a `k` flag cannot mark all three accesses; an access whose object operand is a
   `check.array` result is `ELEM_ARRAY` (no class test, no flag), and dominance holds by SSA.
   Common values merges repeated checks of one `ref` as it merges any repeated guard.
+- Part 4 has no element feedback to read: increment 0 deleted `FunctionInput.elementKinds`,
+  which only the compiled-entry tier's recording fed. Every plain element access (`get.elem`
+  k 0, `put.elem`) is checked through `check.array` unless the function's earlier code left at
+  its pc; a miss deoptimizes there and the next compilation keeps that access general (the
+  sites list), as for any other speculation. A check hoisted in front of a loop misses at the
+  header, whose loop the next compilation then does not hoist from.
 - `is.callee`, `inline.frame` and `get.length` take a `ref` when a `to.ref` (or `nonnull.ref`)
   of their operand dominates them, else the `value`: `is.callee` is the tag test of a call's arm
   and has no exit for a guard in front of it, `inline.frame` follows it, and `get.length` also

@@ -45,7 +45,8 @@ python3 modules/runtime/bench/jit_http.py --runtime build/llvm/x86_64-unknown-li
   --node /absolute/path/node --json /tmp/http-orders.json
 ```
 
-To measure compiled calls, add `--jit-calls` and use a separate JSON output file.
+The host runs baseline code for hot functions. To measure optimized code, add `--jit-opt` and
+use a separate JSON output file.
 Use `--no-jit` for the interpreter baseline in the same host executable. The client verifies that its JIT counters stayed at zero. Node uses its default JIT in each comparison.
 
 Each process runs the same `node:http` module. One client sends JSON orders with 64 line items by default (set `--items` to vary the payload),

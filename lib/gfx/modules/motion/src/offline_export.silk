@@ -1,0 +1,405 @@
+//! Deterministic offline frame timing, linear-light 180° shutter-angle accumulation,
+//! PNG encoding/decoding, and pixel diff utilities (`wasm32`-clean).
+import codec.image { Image, ImageError }
+import codec.png as png
+import codec.png { PngError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { InvalidUtf8, String }
+
+/// Semantic errors raised during offline export configuration, PNG coding, or pixel checks.
+pub enum ExportError {
+  InvalidSpec,
+  ImageFailed,
+  PngDecodeFailed,
+  LengthMismatch,
+}
+
+/// Immutable offline frame export specification.
+pub struct ExportSpec {
+  pub width: u32,
+  pub height: u32,
+  pub fps: f32,
+  pub startFrame: u32,
+  pub frameCount: u32,
+  pub shutterAngleDeg: f32,
+  pub subSamples: u32,
+}
+
+impl Copy for ExportSpec {}
+
+impl ExportSpec {
+  pub fn sharp(width: u32, height: u32, fps: f32, startFrame: u32, frameCount: u32) -> ExportSpec {
+    return ExportSpec {
+      width: width,
+      height: height,
+      fps: fps,
+      startFrame: startFrame,
+      frameCount: frameCount,
+      shutterAngleDeg: 0.0,
+      subSamples: 1,
+    }
+  }
+
+  pub fn shutter180(
+    width: u32,
+    height: u32,
+    fps: f32,
+    startFrame: u32,
+    frameCount: u32,
+    subSamples: u32,
+  ) -> ExportSpec {
+    return ExportSpec {
+      width: width,
+      height: height,
+      fps: fps,
+      startFrame: startFrame,
+      frameCount: frameCount,
+      shutterAngleDeg: 180.0,
+      subSamples: subSamples,
+    }
+  }
+
+  pub effect fn validate(self: &Self) -> () ! ExportError {
+    if self.width == 0 || self.height == 0 || !(self.fps > 0.0) || self.subSamples == 0 {
+      fail ExportError.InvalidSpec
+    }
+    if !(self.shutterAngleDeg >= 0.0 && self.shutterAngleDeg <= 360.0) {
+      fail ExportError.InvalidSpec
+    }
+  }
+}
+
+/// Pure function mapping `(frameIndex, sampleIndex)` to an exact shutter sample timestamp in seconds.
+pub fn sampleTimeSec(spec: ExportSpec, frameIndex: u32, sampleIndex: u32) -> f32 {
+  let base = u32.toF32(frameIndex) / spec.fps
+  if spec.subSamples <= 1 || spec.shutterAngleDeg <= 0.0 {
+    return base
+  }
+  let clampedAngle = f32.max(0.0, f32.min(360.0, spec.shutterAngleDeg))
+  let shutterDur = (clampedAngle / 360.0) / spec.fps
+  let frac = (u32.toF32(sampleIndex) + 0.5) / u32.toF32(spec.subSamples)
+  return base + frac * shutterDur
+}
+
+fn clamp01(v: f32) -> f32 {
+  if !(v > 0.0) {
+    return 0.0
+  }
+  if v >= 1.0 {
+    return 1.0
+  }
+  return v
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear transfer using pure-Silk deterministic `f64.pow`.
+pub fn srgbToLinear(c: f32) -> f32 {
+  let x = clamp01(c)
+  if x <= 0.04045 {
+    return x / 12.92
+  }
+  let base = f32.toF64((x + 0.055) / 1.055)
+  return f64.toF32(f64.pow(base, 2.4))
+}
+
+/// Exact IEC 61966-2-1 linear-to-sRGB transfer using pure-Silk deterministic `f64.pow`.
+pub fn linearToSrgb(c: f32) -> f32 {
+  let x = clamp01(c)
+  if x <= 0.0031308 {
+    return x * 12.92
+  }
+  let v = 1.055 * f64.pow(f32.toF64(x), 1.0 / 2.4) - 0.055
+  return clamp01(f64.toF32(v))
+}
+
+fn roundToByte(v: f32) -> u8 {
+  let scaled: f32 = clamp01(v) * 255.0 + 0.5
+  let zero: f32 = 0.0
+  let full: f32 = 255.0
+  let clamped: f32 = if scaled > full { full } else if scaled < zero { zero } else { scaled }
+  return u32.toU8(f32.toU32(clamped))
+}
+
+/// Linear-light premultiplied RGBA multi-sample shutter accumulator.
+pub struct ShutterAccumulator {
+  pub width: u32,
+  pub height: u32,
+  accum: List<f32>,
+  singleCopy: List<u8>,
+  pub sampleCount: u32,
+}
+
+impl ShutterAccumulator {
+  pub effect fn make(width: u32, height: u32) -> ShutterAccumulator ! ExportError | OutOfMemoryError ? &mut Allocator {
+    let pixelBytes = match move run Effect.result(Image.validateSize(width, height)) {
+      Result<usize, ImageError>.Success { value } => value
+      Result<usize, ImageError>.Failure { .. } => {
+        fail ExportError.InvalidSpec
+      }
+    }
+    let mut accum = List<f32>.make()
+    run accum.appendRepeated(0.0, pixelBytes)
+    return ShutterAccumulator {
+      width: width,
+      height: height,
+      accum: move accum,
+      singleCopy: List<u8>.make(),
+      sampleCount: 0,
+    }
+  }
+
+  pub fn reset(self: &mut Self) -> () {
+    let slice = self.accum.asMutSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      slice[i] = 0.0
+      i = i + 1
+    }
+    self.singleCopy.clear()
+    self.sampleCount = 0
+  }
+
+  pub effect fn addPremulSrgbFrame(self: &mut Self, rgba: &[u8]) -> () ! ExportError | OutOfMemoryError ? &mut Allocator {
+    let expected = self.accum.length()
+    if rgba.length != expected {
+      fail ExportError.LengthMismatch
+    }
+    if self.sampleCount == 0 {
+      self.singleCopy.clear()
+      run self.singleCopy.appendSlice(rgba)
+    } else if self.sampleCount == 1 {
+      self.singleCopy.clear()
+    }
+    let dst = self.accum.asMutSlice()
+    let mut i: usize = 0
+    while i < expected {
+      let a = u8.toF32(rgba[i + 3]) / 255.0
+      if a > 0.0 {
+        let invA = 1.0 / a
+        let lr = srgbToLinear((u8.toF32(rgba[i]) / 255.0) * invA)
+        let lg = srgbToLinear((u8.toF32(rgba[i + 1]) / 255.0) * invA)
+        let lb = srgbToLinear((u8.toF32(rgba[i + 2]) / 255.0) * invA)
+        dst[i] = dst[i] + lr * a
+        dst[i + 1] = dst[i + 1] + lg * a
+        dst[i + 2] = dst[i + 2] + lb * a
+        dst[i + 3] = dst[i + 3] + a
+      }
+      i = i + 4
+    }
+    self.sampleCount = self.sampleCount + 1
+  }
+
+  pub effect fn resolvePremulSrgb(self: &Self) -> List<u8> ! ExportError | OutOfMemoryError ? &mut Allocator {
+    if self.sampleCount == 0 {
+      fail ExportError.InvalidSpec
+    }
+    if self.sampleCount == 1 {
+      let mut exact = List<u8>.make()
+      run exact.appendSlice(self.singleCopy.asSlice())
+      return move exact
+    }
+    let len = self.accum.length()
+    let invN = 1.0 / u32.toF32(self.sampleCount)
+    let src = self.accum.asSlice()
+    let mut out = List<u8>.make()
+    run out.reserve(len)
+    let mut i: usize = 0
+    while i < len {
+      let a = clamp01(src[i + 3] * invN)
+      if a <= 0.000001 {
+        run out.append(0)
+        run out.append(0)
+        run out.append(0)
+        run out.append(0)
+      } else {
+        let invA = 1.0 / a
+        let lr = (src[i] * invN) * invA
+        let lg = (src[i + 1] * invN) * invA
+        let lb = (src[i + 2] * invN) * invA
+        let ab = roundToByte(a)
+        let rb = roundToByte(linearToSrgb(lr) * a)
+        let gb = roundToByte(linearToSrgb(lg) * a)
+        let bb = roundToByte(linearToSrgb(lb) * a)
+        run out.append(if rb > ab { ab } else { rb })
+        run out.append(if gb > ab { ab } else { gb })
+        run out.append(if bb > ab { ab } else { bb })
+        run out.append(ab)
+      }
+      i = i + 4
+    }
+    return move out
+  }
+}
+
+/// Encodes premultiplied sRGB RGBA8 bytes into a non-interlaced straight-alpha PNG via `graphics-codec`.
+pub effect fn encodeFramePng(
+  width: u32,
+  height: u32,
+  premulSrgbRgba: &[u8],
+) -> Bytes ! ExportError | OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(png.encodePixels(width, height, premulSrgbRgba)) {
+    Result<Bytes, ImageError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, ImageError | OutOfMemoryError>.Failure { error } => match move error {
+      ImageError _ => { fail ExportError.ImageFailed }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// Decodes a PNG buffer into an owned premultiplied sRGB RGBA8 `Image`.
+pub effect fn decodeFramePng(
+  bytes: &[u8],
+) -> Image ! ExportError | OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(png.decode(bytes)) {
+    Result<Image, PngError | ImageError | OutOfMemoryError>.Success { value } => move value
+    Result<Image, PngError | ImageError | OutOfMemoryError>.Failure { error } => match move error {
+      PngError _ => { fail ExportError.PngDecodeFailed }
+      ImageError _ => { fail ExportError.ImageFailed }
+      OutOfMemoryError oom => { fail move oom }
+    }
+  }
+}
+
+/// Formats a zero-padded 4-digit deterministic frame filename, e.g. `sharp_0001.png`.
+pub effect fn formatFrameName(
+  prefix: &[u8],
+  frameIndex: u32,
+  ext: &[u8],
+) -> String ! OutOfMemoryError ? &mut Allocator {
+  let mut b = Bytes.make()
+  run Bytes.append(&mut b, prefix)
+  let mut digits: [u8; 4] = [48, 48, 48, 48]
+  let mut v = frameIndex % 10000
+  digits[3] = 48 + u32.toU8(v % 10)
+  v = v / 10
+  digits[2] = 48 + u32.toU8(v % 10)
+  v = v / 10
+  digits[1] = 48 + u32.toU8(v % 10)
+  v = v / 10
+  digits[0] = 48 + u32.toU8(v % 10)
+  run Bytes.append(&mut b, &digits)
+  run Bytes.append(&mut b, ext)
+  return match String.fromUtf8(Bytes.asSlice(&b)) {
+    Result<string, InvalidUtf8>.Success { value } => run String.copy(value)
+    Result<string, InvalidUtf8>.Failure { .. } => run String.copy("frame_0000.png")
+  }
+}
+
+/// Per-pixel difference summary comparing two premultiplied RGBA8 images of equal size.
+pub struct PixelDiffStats {
+  pub width: u32,
+  pub height: u32,
+  pub totalPixels: u64,
+  pub differingPixels: u64,
+  pub maxChannelDelta: u8,
+  pub meanAbsDelta: f32,
+}
+
+impl Copy for PixelDiffStats {}
+
+/// Compares `expected` against `actual` (`width * height * 4` bytes) with inclusive per-channel tolerance.
+pub effect fn compareRgba8(
+  expected: &[u8],
+  actual: &[u8],
+  width: u32,
+  height: u32,
+  channelTolerance: u8,
+) -> PixelDiffStats ! ExportError {
+  if width == 0 || height == 0 {
+    fail ExportError.InvalidSpec
+  }
+  let needed = u32.toUsize(width) * u32.toUsize(height) * 4
+  if expected.length != needed || actual.length != needed {
+    fail ExportError.LengthMismatch
+  }
+  let totalPixels = u32.toU64(width) * u32.toU64(height)
+  let tol = u8.toU32(channelTolerance)
+  let mut differing: u64 = 0
+  let mut maxDelta: u8 = 0
+  let mut sumDelta: u64 = 0
+  let mut i: usize = 0
+  while i < needed {
+    let mut pixelDiffers = false
+    let mut c: usize = 0
+    while c < 4 {
+      let ea = u8.toU32(expected[i + c])
+      let eb = u8.toU32(actual[i + c])
+      let d = if ea >= eb { ea - eb } else { eb - ea }
+      sumDelta = sumDelta + u32.toU64(d)
+      if u32.toU8(d) > maxDelta {
+        maxDelta = u32.toU8(d)
+      }
+      if d > tol {
+        pixelDiffers = true
+      }
+      c = c + 1
+    }
+    if pixelDiffers {
+      differing = differing + 1
+    }
+    i = i + 4
+  }
+  let denom = u64.toF32(totalPixels * 4)
+  return PixelDiffStats {
+    width: width,
+    height: height,
+    totalPixels: totalPixels,
+    differingPixels: differing,
+    maxChannelDelta: maxDelta,
+    meanAbsDelta: u64.toF32(sumDelta) / denom,
+  }
+}
+
+effect fn verifyExportSuite() -> () ! ExportError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let sharpSpec = ExportSpec.sharp(4, 2, 24.0, 0, 4)
+  run sharpSpec.validate()
+  run Testing.expect(sampleTimeSec(sharpSpec, 12, 0) == 0.5, "sharp sample time matches frame/fps")
+
+  let shutterSpec = ExportSpec.shutter180(2, 2, 24.0, 0, 4, 8)
+  run shutterSpec.validate()
+  let t0 = sampleTimeSec(shutterSpec, 1, 0)
+  let t7 = sampleTimeSec(shutterSpec, 1, 7)
+  let frameDur: f32 = 1.0 / 24.0
+  run Testing.expect(t0 > frameDur && t7 < frameDur * 1.5, "180-deg samples lie within half-frame shutter window")
+  run Testing.expect(t7 > t0, "sub-samples advance monotonically")
+
+  // Linear-light 50/50 mix of pure black and pure white must produce ~188 sRGB (>175), not naive 128.
+  let mut acc = run ShutterAccumulator.make(2, 1)
+  let blackAndHalfWhite: [u8; 8] = [0, 0, 0, 255, 255, 255, 255, 255]
+  let pureWhiteAndBlack: [u8; 8] = [255, 255, 255, 255, 0, 0, 0, 255]
+  run acc.addPremulSrgbFrame(&blackAndHalfWhite)
+  run acc.addPremulSrgbFrame(&pureWhiteAndBlack)
+  let resolved = move run acc.resolvePremulSrgb()
+  let avg = resolved.asSlice()
+  run Testing.expect(avg[0] > 175 && avg[0] < 200, "linear-light shutter mix averages to ~188 sRGB")
+  run Testing.expect(avg[4] == avg[0] && avg[3] == 255, "equal samples preserve symmetry and full alpha")
+
+  // Single-sample bypass is exact and PNG round-trip preserves opaque pixel values.
+  acc.reset()
+  let sharpPx: [u8; 8] = [10, 120, 240, 255, 0, 0, 0, 255]
+  run acc.addPremulSrgbFrame(&sharpPx)
+  let exact = move run acc.resolvePremulSrgb()
+  let encoded = move run encodeFramePng(2, 1, exact.asSlice())
+  let decoded = move run decodeFramePng(Bytes.asSlice(&encoded))
+  let stats = run compareRgba8(exact.asSlice(), decoded.data(), 2, 1, 0)
+  run Testing.expect(stats.differingPixels == 0, "PNG roundtrip is exact for opaque premul sRGB pixels")
+
+  let nameBytes = move run formatFrameName(b"shot_", 7, b".png")
+  run Testing.expect(nameBytes.view() == "shot_0007.png", "formatFrameName zero-pads 4 digits")
+}
+
+test effect fn exportShutterAndCodec() -> () ! ExportError | OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  run verifyExportSuite() |> Effect.provideMut<Allocator>(&mut allocator)
+}

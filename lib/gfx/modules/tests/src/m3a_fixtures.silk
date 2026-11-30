@@ -1,0 +1,606 @@
+//! M3a verification fixtures: Gate 11 (math/BVH/Scene3D/Stage2D/Oklch), Gate 12 (PBR+IBL+multi-light),
+//! Gate 13 (ShadowDepth PCF), and Gate 14 (Bloom + AgX tone-mapping + FXAA).
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.staging { readbackRgba8 }
+import gfx_math.bounds { Aabb, Frustum, Ray }
+import gfx_math.projection { mat4Identity, mat4Inverse, mat4Mul, mat4MulVec4, mat4NormalMatrix }
+import gfx_math.quat { Quat }
+import gfx_math.timeline { mixOklchLinearRgba }
+import gfx_math.transform { Transform, Transform2D }
+import gfx_math.vec4 { Vec3, Vec4 }
+import gfx_motion.offline_export { ExportError, encodeFramePng }
+import gfx_render.graph { PassKind, RenderGraph }
+import gfx_render.renderer { GfxRenderer, UiEncodeContext }
+import gfx_render.resources { MeshHandle, ResourceStore, TextureHandle }
+import gfx_render.view { RenderView, TargetId }
+import gfx_scene.pmrem { generateStudioEnvironment }
+import gfx_scene.raycaster { BvhTree, CpuMeshData, Raycaster }
+import gfx_scene.scene3d { Camera3D, Light3D, PbrMaterial, Scene3D }
+import gfx_scene.stage2d { Stage2D, StageSprite }
+import m2_fixtures { openWorkspaceFs }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.host_input { HostInputError }
+import silk.testing.testing { AssertionError, Testing }
+import webgpu_sys.generated_webgpu as sys
+
+fn logM3a(msg: &[u8]) -> () {
+  let mut w = StdoutWriter.make()
+  drop run Effect.result(Writer.writeAll(msg) |> Effect.provideMut<Writer>(&mut w))
+}
+
+fn lumaU8(r: u8, g: u8, b: u8) -> u32 {
+  return (u8.toU32(r) * 299 + u8.toU32(g) * 587 + u8.toU32(b) * 114) / 1000
+}
+
+fn absDiffU32(a: u32, b: u32) -> u32 {
+  return if a > b { a - b } else { b - a }
+}
+
+fn projectPixel(viewProj: [f32; 16], p: Vec3, width: u32, height: u32) -> [usize; 2] {
+  let clip = mat4MulVec4(viewProj, Vec4.new(p.x, p.y, p.z, 1.0))
+  let w: f32 = if f32.abs(clip.w) > 0.0001 { clip.w } else { 1.0 }
+  let ndcX = clip.x / w
+  let ndcY = clip.y / w
+  let sx = (ndcX * 0.5 + 0.5) * u32.toF32(width)
+  let sy = (0.5 - ndcY * 0.5) * u32.toF32(height)
+  let px: u32 = if sx < 0.0 { 0 } else if sx >= u32.toF32(width) { width - 1 } else { f32.toU32(sx) }
+  let py: u32 = if sy < 0.0 { 0 } else if sy >= u32.toF32(height) { height - 1 } else { f32.toU32(sy) }
+  return [u32.toUsize(px), u32.toUsize(py)]
+}
+
+effect fn saveTestPng(
+  relPath: string,
+  width: u32,
+  height: u32,
+  pixels: &[u8],
+) -> () ! ExportError | FileError | HostInputError | OutOfMemoryError ? &mut Allocator {
+  let pngBytes = move run encodeFramePng(width, height, pixels)
+  let mut wsFs = run openWorkspaceFs()
+  let path = run Path.make(relPath)
+  run FileSystem.writeFileWithParents(&path, Bytes.asSlice(&pngBytes)) |> Effect.provideMut<FileSystem>(&mut wsFs)
+}
+
+/// Gate 11: M3a math, frustum culling, `Scene3D` hierarchy, BVH `Raycaster`, `Stage2D` cache, and Oklch mix.
+pub effect fn runMathAndSceneGate() -> () ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  // 1. Matrix inverse & normal matrix on non-uniform scale.
+  let xf = Transform {
+    translation: Vec3.new(2.0, -3.0, 4.5),
+    rotation: Quat.fromAxisAngle(Vec3.new(0.0, 1.0, 0.0), 0.7),
+    scale: Vec3.new(2.0, 0.5, 4.0),
+  }
+  let m = xf.toMat4()
+  let invOpt = mat4Inverse(m)
+  run Testing.expect(invOpt.isSome(), "Gate 11 mat4Inverse succeeds for invertible transform")
+  let inv = match invOpt {
+    Option<[f32; 16]>.Some { value } => value
+    Option<[f32; 16]>.None => mat4Identity()
+  }
+  let prod = mat4Mul(m, inv)
+  run Testing.expect(
+    f32.abs(prod[0] - 1.0) < 0.001
+      && f32.abs(prod[5] - 1.0) < 0.001
+      && f32.abs(prod[10] - 1.0) < 0.001
+      && f32.abs(prod[15] - 1.0) < 0.001
+      && f32.abs(prod[12]) < 0.001
+      && f32.abs(prod[1]) < 0.001,
+    "Gate 11 mat4Inverse(m) * m matches identity",
+  )
+  let nm = mat4NormalMatrix(m)
+  run Testing.expect(f32.abs(nm[5] - 2.0) < 0.001, "Gate 11 mat4NormalMatrix inverts non-uniform Y scale")
+
+  // 2. Frustum extraction, Scene3D hierarchy propagation, and frustum culling.
+  let mut sc = Scene3D.make()
+  sc.camera = Camera3D.perspective(
+    Vec3.new(0.0, 0.0, 5.0),
+    Vec3.zero(),
+    Vec3.new(0.0, 1.0, 0.0),
+    0.8,
+    1.0,
+    0.5,
+    50.0,
+  )
+  let fr = Frustum.fromViewProjRhZo(sc.camera.viewProj())
+  let unitBox = Aabb.new(Vec3.new(-0.5, -0.5, -0.5), Vec3.new(0.5, 0.5, 0.5))
+  run Testing.expect(fr.intersectsAabb(unitBox), "Gate 11 frustum contains origin box")
+  let behindBox = Aabb.new(Vec3.new(-0.5, -0.5, 19.5), Vec3.new(0.5, 0.5, 20.5))
+  run Testing.expect(!fr.intersectsAabb(behindBox), "Gate 11 frustum culls box behind camera")
+
+  let parent = run sc.createNode(Transform.fromTranslation(Vec3.new(1.0, 0.0, 0.0)))
+  let child1 = run sc.createNode(Transform.fromTranslation(Vec3.new(0.0, 0.5, 0.0)))
+  let child2 = run sc.createNode(Transform.fromTranslation(Vec3.new(0.0, -0.5, 0.0)))
+  let farBehind = run sc.createNode(Transform.fromTranslation(Vec3.new(0.0, 0.0, 25.0)))
+  run Testing.expect(sc.setParent(child1, parent) && sc.setParent(child2, parent), "Gate 11 Scene3D setParent")
+
+  let matH = run sc.addMaterial(PbrMaterial.default())
+  drop run sc.addMeshInstance(child1, MeshHandle.invalid(), matH, unitBox, true, 0)
+  drop run sc.addMeshInstance(child2, MeshHandle.invalid(), matH, unitBox, true, 0)
+  drop run sc.addMeshInstance(farBehind, MeshHandle.invalid(), matH, unitBox, false, u32.MAX)
+
+  let mut view = RenderView.make(64, 64)
+  run sc.extractView(true, &mut view)
+  let wm1 = sc.worldMatrix(child1)
+  run Testing.expect(
+    f32.abs(wm1[12] - 1.0) < 0.001 && f32.abs(wm1[13] - 0.5) < 0.001,
+    "Gate 11 child world matrix inherits parent translation",
+  )
+  run Testing.expect(
+    sc.lastVisibleCount == 2 && sc.lastCulledCount == 1,
+    "Gate 11 Scene3D.extractView frustum culls 1 of 3 instances",
+  )
+
+  // 3. BVH construction and exact ray-triangle hit & miss.
+  let cubeGeo = move run CpuMeshData.unitCube()
+  let geoms = [move cubeGeo]
+  let bvh = move run BvhTree.build(&sc)
+  let hitRay = Ray.new(Vec3.new(1.0, 0.5, 5.0), Vec3.new(0.0, 0.0, -1.0))
+  let hits = move run Raycaster.castRay(hitRay, &sc, &bvh, &geoms)
+  run Testing.expect(hits.length() == 1, "Gate 11 BVH raycaster hits front child cube")
+  let h0 = hits.asSlice()[0]
+  run Testing.expect(
+    h0.node.raw.index == child1.raw.index && f32.abs(h0.distance - 4.5) < 0.01 && h0.normal.z > 0.99,
+    "Gate 11 BVH ray hit distance (4.5) and +Z normal verified",
+  )
+  let missRay = Ray.new(Vec3.new(100.0, 100.0, 5.0), Vec3.new(0.0, 0.0, -1.0))
+  let missHits = move run Raycaster.castRay(missRay, &sc, &bvh, &geoms)
+  run Testing.expect(missHits.length() == 0, "Gate 11 BVH raycaster returns empty on miss")
+
+  // 4. Stage2D z-order sorting & dirty cache invalidation.
+  let mut stage = Stage2D.make()
+  let gFront = run stage.createGroup(Transform2D.identity(), 10)
+  let gBack = run stage.createGroup(Transform2D.identity(), -5)
+  run stage.addSprite(gFront, StageSprite {
+    x: 0.0, y: 0.0, w: 16.0, h: 16.0,
+    uvRect: [0.0, 0.0, 1.0, 1.0],
+    color: [1.0, 0.0, 0.0, 1.0],
+    texture: TextureHandle.invalid(),
+  })
+  run stage.addSprite(gBack, StageSprite {
+    x: 0.0, y: 0.0, w: 32.0, h: 32.0,
+    uvRect: [0.0, 0.0, 1.0, 1.0],
+    color: [0.0, 1.0, 0.0, 1.0],
+    texture: TextureHandle.invalid(),
+  })
+  let mut spView = RenderView.make(64, 64)
+  run stage.extractSprites(&mut spView)
+  run Testing.expect(
+    spView.sprites.length() == 2
+      && spView.sprites.asSlice()[0].color[1] > 0.9
+      && spView.sprites.asSlice()[1].color[0] > 0.9
+      && stage.cacheRebuildCount == 2,
+    "Gate 11 Stage2D sorts ascending zIndex and warms cache",
+  )
+  run stage.extractSprites(&mut spView)
+  run Testing.expect(stage.cacheRebuildCount == 2, "Gate 11 Stage2D reuses clean group cache")
+  stage.setTransform(gFront, Transform2D {
+    x: 10.0, y: 20.0, rotation: 0.0, scaleX: 1.0, scaleY: 1.0, anchorX: 0.0, anchorY: 0.0,
+  })
+  run stage.extractSprites(&mut spView)
+  run Testing.expect(
+    stage.cacheRebuildCount == 3 && f32.abs(spView.sprites.asSlice()[1].rect[0] - 10.0) < 0.001,
+    "Gate 11 Stage2D invalidates only mutated group",
+  )
+
+  // 5. Oklch linear-light perceptual mix differs from linear RGB average.
+  let cA: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+  let cB: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+  let mixed = mixOklchLinearRgba(cA, cB, 0.5)
+  run Testing.expect(
+    f32.abs(mixed[3] - 1.0) < 0.001
+      && (f32.abs(mixed[0] - 0.5) > 0.02 || f32.abs(mixed[1]) > 0.02 || f32.abs(mixed[2] - 0.5) > 0.02),
+    "Gate 11 mixOklchLinearRgba diverges from muddy linear average",
+  )
+
+  logM3a(b"PASS gate 11: Math, Frustum, Scene3D, BVH Raycaster, Stage2D cache, and Oklch mix\n")
+}
+
+/// Gate 12: PBR metallic-roughness + PMREM studio IBL + directional/point/spot lights.
+pub effect fn runPbrIblLightsGate(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  renderer: &mut GfxRenderer,
+) -> () ! GfxError | ExportError | FileError | HostInputError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let w: u32 = 256
+  let h: u32 = 192
+  let sphere = run resources.createPbrSphereMesh(gfx, 24, 32)
+  let studioEnv = run generateStudioEnvironment(gfx, &mut resources)
+  let outTex = run resources.createRenderTarget(gfx, b"m3a-pbr-out", w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+
+  let mut sc = Scene3D.make()
+  sc.camera = Camera3D.perspective(
+    Vec3.new(0.0, 0.25, 3.6),
+    Vec3.zero(),
+    Vec3.new(0.0, 1.0, 0.0),
+    0.72,
+    u32.toF32(w) / u32.toF32(h),
+    0.1,
+    50.0,
+  )
+  sc.envIntensity = 1.15
+  sc.ambientColor = [0.03, 0.03, 0.05, 1.0]
+
+  run sc.addLight(Light3D.directional(Vec3.new(-0.4, -0.7, -0.6), [1.0, 0.95, 0.88], 2.6, false))
+  run sc.addLight(Light3D.point(Vec3.new(-1.8, 1.0, 1.5), [0.2, 0.85, 1.0], 2.4, 8.0))
+  run sc.addLight(Light3D.spot(Vec3.new(1.6, 1.2, 1.8), Vec3.new(-0.3, -0.5, -0.8), [1.0, 0.3, 0.85], 3.0, 10.0, 0.92, 0.75))
+
+  let mut matLeft = PbrMaterial.default()
+  matLeft.baseColorFactor = [0.82, 0.24, 0.10, 1.0]
+  matLeft.metallicFactor = 0.0
+  matLeft.roughnessFactor = 0.85
+  let hMatLeft = run sc.addMaterial(matLeft)
+
+  let mut matMid = PbrMaterial.default()
+  matMid.baseColorFactor = [1.0, 0.76, 0.32, 1.0]
+  matMid.metallicFactor = 1.0
+  matMid.roughnessFactor = 0.25
+  let hMatMid = run sc.addMaterial(matMid)
+
+  let mut matRight = PbrMaterial.default()
+  matRight.baseColorFactor = [0.12, 0.78, 0.32, 1.0]
+  matRight.metallicFactor = 0.0
+  matRight.roughnessFactor = 0.12
+  let hMatRight = run sc.addMaterial(matRight)
+
+  let spBounds = Aabb.new(Vec3.new(-0.5, -0.5, -0.5), Vec3.new(0.5, 0.5, 0.5))
+  let nLeft = run sc.createNode(Transform.fromTranslation(Vec3.new(-1.15, 0.0, 0.0)))
+  let nMid = run sc.createNode(Transform.fromTranslation(Vec3.new(0.0, 0.0, 0.0)))
+  let nRight = run sc.createNode(Transform.fromTranslation(Vec3.new(1.15, 0.0, 0.0)))
+  drop run sc.addMeshInstance(nLeft, sphere, hMatLeft, spBounds, false, 0)
+  drop run sc.addMeshInstance(nMid, sphere, hMatMid, spBounds, false, 0)
+  drop run sc.addMeshInstance(nRight, sphere, hMatRight, spBounds, false, 0)
+
+  let mut view = RenderView.make(w, h)
+  view.clearColor = [0.03, 0.04, 0.06, 1.0]
+  run sc.extractView(true, &mut view)
+  let vp = view.viewProj
+
+  let mut graph = RenderGraph.make()
+  let hdr = run graph.declareTransient(w, h, sys.WGPUTextureFormat_RGBA16Float)
+  let srgb = run graph.importExternal(outTex, w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+  drop run graph.addPass(PassKind.Pbr3D {
+    colorOut: hdr,
+    shadowMap: TargetId.none(),
+    envMap: studioEnv,
+    lightViewProj: mat4Identity(),
+    viewIndex: 0,
+    clear: true,
+  })
+  drop run graph.addPass(PassKind.ToneMapAgxToPremulSrgb { hdrIn: hdr, srgbOut: srgb, exposure: 1.0 })
+  run renderer.executeGraph(gfx, &resources.*, &graph, &[move view], Option<UiEncodeContext<'static>>.None)
+
+  let texRes = run resources.getTexture(gfx, outTex)
+  let pixels = move run readbackRgba8(gfx, &texRes.texture, w, h)
+  let raw = pixels.asSlice()
+  let wu = u32.toUsize(w)
+
+  let bgIdx = (4 * wu + 4) * 4
+  run Testing.expect(raw[bgIdx + 3] == 255 && raw[bgIdx] < 80, "Gate 12 dark studio background preserved")
+
+  let pLeft = projectPixel(vp, Vec3.new(-1.15, 0.0, 0.2), w, h)
+  let iLeft = (pLeft[1] * wu + pLeft[0]) * 4
+  run Testing.expect(
+    raw[iLeft] > 110 && raw[iLeft] > raw[iLeft + 1] + 25,
+    "Gate 12 matte terracotta sphere shows R-dominant shading",
+  )
+
+  let pMid = projectPixel(vp, Vec3.new(0.0, 0.0, 0.2), w, h)
+  let iMid = (pMid[1] * wu + pMid[0]) * 4
+  run Testing.expect(
+    raw[iMid] > 120 && raw[iMid + 1] > 80 && raw[iMid] >= raw[iMid + 2] + 15,
+    "Gate 12 brushed gold metal sphere shows warm specular response",
+  )
+
+  let pRight = projectPixel(vp, Vec3.new(1.15, 0.0, 0.2), w, h)
+  let iRight = (pRight[1] * wu + pRight[0]) * 4
+  run Testing.expect(
+    raw[iRight + 1] > 100 && raw[iRight + 1] > raw[iRight] + 25,
+    "Gate 12 glossy emerald sphere shows G-dominant dielectric shading",
+  )
+
+  run saveTestPng("/build/export-test/m3a_pbr_ibl.png", w, h, raw)
+  logM3a(b"PASS gate 12: PBR metallic-roughness + PMREM studio IBL + multi-light shading\n")
+}
+
+effect fn renderShadowCase(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  renderer: &mut GfxRenderer,
+  sc: &mut Scene3D,
+  w: u32,
+  h: u32,
+  lightVp: [f32; 16],
+  enableShadow: bool,
+  outTex: TextureHandle,
+) -> List<u8> ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let mut view = RenderView.make(w, h)
+  view.clearColor = [0.03, 0.04, 0.06, 1.0]
+  run sc.extractView(false, &mut view)
+
+  let mut graph = RenderGraph.make()
+  let hdr = run graph.declareTransient(w, h, sys.WGPUTextureFormat_RGBA16Float)
+  let srgb = run graph.importExternal(outTex, w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+  if enableShadow {
+    let shadowTarget = run graph.declareTransient(512, 512, sys.WGPUTextureFormat_Depth32Float)
+    drop run graph.addPass(PassKind.ShadowDepth { shadowOut: shadowTarget, lightViewProj: lightVp, viewIndex: 0 })
+    drop run graph.addPass(PassKind.Pbr3D {
+      colorOut: hdr,
+      shadowMap: shadowTarget,
+      envMap: TextureHandle.invalid(),
+      lightViewProj: lightVp,
+      viewIndex: 0,
+      clear: true,
+    })
+  } else {
+    drop run graph.addPass(PassKind.Pbr3D {
+      colorOut: hdr,
+      shadowMap: TargetId.none(),
+      envMap: TextureHandle.invalid(),
+      lightViewProj: lightVp,
+      viewIndex: 0,
+      clear: true,
+    })
+  }
+  drop run graph.addPass(PassKind.ToneMapAgxToPremulSrgb { hdrIn: hdr, srgbOut: srgb, exposure: 1.0 })
+  run renderer.executeGraph(gfx, &resources.*, &graph, &[move view], Option<UiEncodeContext<'static>>.None)
+
+  let texRes = run resources.getTexture(gfx, outTex)
+  return move run readbackRgba8(gfx, &texRes.texture, w, h)
+}
+
+/// Gate 13: Directional `ShadowDepth` PCF shadow mapping vs unshadowed reference.
+pub effect fn runShadowMapGate(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  renderer: &mut GfxRenderer,
+) -> () ! GfxError | ExportError | FileError | HostInputError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let w: u32 = 256
+  let h: u32 = 192
+  let plane = run resources.createPbrPlaneMesh(gfx, 8.0)
+  let cube = run resources.createPbrCubeMesh(gfx)
+  let outTex = run resources.createRenderTarget(gfx, b"m3a-shadow-out", w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+
+  let mut sc = Scene3D.make()
+  sc.camera = Camera3D.perspective(
+    Vec3.new(2.2, 2.5, 3.6),
+    Vec3.new(0.0, 0.35, 0.0),
+    Vec3.new(0.0, 1.0, 0.0),
+    0.72,
+    u32.toF32(w) / u32.toF32(h),
+    0.1,
+    40.0,
+  )
+  sc.envIntensity = 0.25
+  sc.ambientColor = [0.02, 0.02, 0.03, 1.0]
+  sc.shadowBias = 0.0025
+  run sc.addLight(Light3D.directional(Vec3.new(0.35, -1.0, -0.25), [1.0, 0.97, 0.92], 3.8, true))
+
+  let mut floorMat = PbrMaterial.default()
+  floorMat.baseColorFactor = [0.85, 0.85, 0.85, 1.0]
+  floorMat.metallicFactor = 0.0
+  floorMat.roughnessFactor = 0.9
+  let hFloorMat = run sc.addMaterial(floorMat)
+
+  let mut cubeMat = PbrMaterial.default()
+  cubeMat.baseColorFactor = [0.92, 0.38, 0.25, 1.0]
+  cubeMat.metallicFactor = 0.0
+  cubeMat.roughnessFactor = 0.45
+  let hCubeMat = run sc.addMaterial(cubeMat)
+
+  let floorNode = run sc.createNode(Transform.identity())
+  let cubeNode = run sc.createNode(Transform {
+    translation: Vec3.new(0.0, 0.85, 0.0),
+    rotation: Quat.fromAxisAngle(Vec3.new(0.0, 1.0, 0.0), 0.25),
+    scale: Vec3.one(),
+  })
+  drop run sc.addMeshInstance(floorNode, plane, hFloorMat, Aabb.new(Vec3.new(-4.0, -0.05, -4.0), Vec3.new(4.0, 0.05, 4.0)), false, 0)
+  drop run sc.addMeshInstance(cubeNode, cube, hCubeMat, Aabb.new(Vec3.new(-0.5, -0.5, -0.5), Vec3.new(0.5, 0.5, 0.5)), true, 0)
+
+  let lightVp = sc.computeShadowViewProj(0, Vec3.new(0.0, 0.4, 0.0), 3.5, 0.5, 14.0)
+  let withSh = move run renderShadowCase(gfx, &mut resources, &mut renderer, &mut sc, w, h, lightVp, true, outTex)
+  let noSh = move run renderShadowCase(gfx, &mut resources, &mut renderer, &mut sc, w, h, lightVp, false, outTex)
+
+  let sRaw = withSh.asSlice()
+  let nRaw = noSh.asSlice()
+  let mut shadowedCount: u32 = 0
+  let mut maxLitLuma: u32 = 0
+  let total = u32.toUsize(w * h)
+  let mut pi: usize = 0
+  while pi < total {
+    let idx = pi * 4
+    let sl = lumaU8(sRaw[idx], sRaw[idx + 1], sRaw[idx + 2])
+    let nl = lumaU8(nRaw[idx], nRaw[idx + 1], nRaw[idx + 2])
+    if nl >= sl + 30 {
+      shadowedCount = shadowedCount + 1
+    } else if nl > 100 && nl <= sl + 5 {
+      if sl > maxLitLuma {
+        maxLitLuma = sl
+      }
+    }
+    pi = pi + 1
+  }
+
+  run Testing.expect(shadowedCount >= 150, "Gate 13 ShadowDepth casts clear umbra on floor (>=150 darkened pixels)")
+  run Testing.expect(maxLitLuma > 120, "Gate 13 lit floor outside shadow remains crisp and free of acne")
+
+  run saveTestPng("/build/export-test/m3a_shadows.png", w, h, sRaw)
+  logM3a(b"PASS gate 13: Directional ShadowDepth PCF shadow map\n")
+}
+
+effect fn renderPostPipelineVariant(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  renderer: &mut GfxRenderer,
+  sc: &mut Scene3D,
+  w: u32,
+  h: u32,
+  withBloom: bool,
+  useAgx: bool,
+  withFxaa: bool,
+  outTex: TextureHandle,
+) -> List<u8> ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let mut view = RenderView.make(w, h)
+  view.clearColor = [0.01, 0.01, 0.02, 1.0]
+  run sc.extractView(true, &mut view)
+
+  let mut graph = RenderGraph.make()
+  let hdr = run graph.declareTransient(w, h, sys.WGPUTextureFormat_RGBA16Float)
+  drop run graph.addPass(PassKind.Pbr3D {
+    colorOut: hdr,
+    shadowMap: TargetId.none(),
+    envMap: TextureHandle.invalid(),
+    lightViewProj: mat4Identity(),
+    viewIndex: 0,
+    clear: true,
+  })
+  let mut hdrPost = hdr
+  if withBloom {
+    let bloomed = run graph.declareTransient(w, h, sys.WGPUTextureFormat_RGBA16Float)
+    drop run graph.addPass(PassKind.Bloom { hdrIn: hdr, hdrOut: bloomed, threshold: 0.9, intensity: 0.85 })
+    hdrPost = bloomed
+  }
+  if withFxaa {
+    let preFxaa = run graph.declareTransient(w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+    let finalOut = run graph.importExternal(outTex, w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+    if useAgx {
+      drop run graph.addPass(PassKind.ToneMapAgxToPremulSrgb { hdrIn: hdrPost, srgbOut: preFxaa, exposure: 1.0 })
+    } else {
+      drop run graph.addPass(PassKind.ToneMapToPremulSrgb { hdrIn: hdrPost, srgbOut: preFxaa, strength: 1.0, exposure: 1.0 })
+    }
+    drop run graph.addPass(PassKind.Fxaa { srgbIn: preFxaa, srgbOut: finalOut })
+  } else {
+    let finalOut = run graph.importExternal(outTex, w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+    if useAgx {
+      drop run graph.addPass(PassKind.ToneMapAgxToPremulSrgb { hdrIn: hdrPost, srgbOut: finalOut, exposure: 1.0 })
+    } else {
+      drop run graph.addPass(PassKind.ToneMapToPremulSrgb { hdrIn: hdrPost, srgbOut: finalOut, strength: 1.0, exposure: 1.0 })
+    }
+  }
+  run renderer.executeGraph(gfx, &resources.*, &graph, &[move view], Option<UiEncodeContext<'static>>.None)
+
+  let texRes = run resources.getTexture(gfx, outTex)
+  return move run readbackRgba8(gfx, &texRes.texture, w, h)
+}
+
+/// Gate 14: Separable HDR `Bloom`, `ToneMapAgxToPremulSrgb` highlight desaturation vs ACES, and `Fxaa`.
+pub effect fn runBloomAgxFxaaGate(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  renderer: &mut GfxRenderer,
+) -> () ! GfxError | ExportError | FileError | HostInputError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let w: u32 = 256
+  let h: u32 = 192
+  let sphere = run resources.createPbrSphereMesh(gfx, 24, 32)
+  let cube = run resources.createPbrCubeMesh(gfx)
+  let outTex = run resources.createRenderTarget(gfx, b"m3a-post-out", w, h, sys.WGPUTextureFormat_RGBA8Unorm)
+
+  let mut sc = Scene3D.make()
+  sc.camera = Camera3D.perspective(
+    Vec3.new(0.0, 0.0, 3.0),
+    Vec3.zero(),
+    Vec3.new(0.0, 1.0, 0.0),
+    0.72,
+    u32.toF32(w) / u32.toF32(h),
+    0.1,
+    30.0,
+  )
+  sc.envIntensity = 0.12
+  sc.ambientColor = [0.005, 0.005, 0.01, 1.0]
+  run sc.addLight(Light3D.directional(Vec3.new(-0.3, -0.5, -0.8), [1.0, 0.98, 0.95], 1.5, false))
+
+  let mut emisMat = PbrMaterial.default()
+  emisMat.baseColorFactor = [0.2, 0.1, 0.05, 1.0]
+  emisMat.emissiveFactor = [8.0, 3.5, 0.6]
+  emisMat.metallicFactor = 0.1
+  emisMat.roughnessFactor = 0.4
+  let hEmisMat = run sc.addMaterial(emisMat)
+
+  let mut edgeCubeMat = PbrMaterial.default()
+  edgeCubeMat.baseColorFactor = [0.95, 0.95, 0.98, 1.0]
+  edgeCubeMat.emissiveFactor = [0.65, 0.65, 0.70]
+  edgeCubeMat.metallicFactor = 0.0
+  edgeCubeMat.roughnessFactor = 0.35
+  let hEdgeCubeMat = run sc.addMaterial(edgeCubeMat)
+
+  let spNode = run sc.createNode(Transform {
+    translation: Vec3.new(-0.65, 0.0, 0.0),
+    rotation: Quat.identity(),
+    scale: Vec3.new(0.65, 0.65, 0.65),
+  })
+  let cubeRot = Quat.fromAxisAngle(Vec3.new(0.0, 1.0, 0.0), 0.4).mul(Quat.fromAxisAngle(Vec3.new(1.0, 0.0, 0.0), 0.3))
+  let cubeNode = run sc.createNode(Transform {
+    translation: Vec3.new(0.65, 0.0, 0.0),
+    rotation: cubeRot,
+    scale: Vec3.new(0.75, 0.75, 0.75),
+  })
+  let unitBox = Aabb.new(Vec3.new(-0.5, -0.5, -0.5), Vec3.new(0.5, 0.5, 0.5))
+  drop run sc.addMeshInstance(spNode, sphere, hEmisMat, unitBox, false, 0)
+  drop run sc.addMeshInstance(cubeNode, cube, hEdgeCubeMat, unitBox, false, 0)
+
+  let noBloomAgx = move run renderPostPipelineVariant(gfx, &mut resources, &mut renderer, &mut sc, w, h, false, true, false, outTex)
+  let bloomAgx = move run renderPostPipelineVariant(gfx, &mut resources, &mut renderer, &mut sc, w, h, true, true, false, outTex)
+  let bloomAgxFxaa = move run renderPostPipelineVariant(gfx, &mut resources, &mut renderer, &mut sc, w, h, true, true, true, outTex)
+  let noBloomAces = move run renderPostPipelineVariant(gfx, &mut resources, &mut renderer, &mut sc, w, h, false, false, false, outTex)
+
+  let nbaRaw = noBloomAgx.asSlice()
+  let baRaw = bloomAgx.asSlice()
+  let bafRaw = bloomAgxFxaa.asSlice()
+  let acRaw = noBloomAces.asSlice()
+
+  let mut haloCount: u32 = 0
+  let mut toneDiffCount: u32 = 0
+  let mut fxaaEdgeDiffs: u32 = 0
+  let total = u32.toUsize(w * h)
+  let mut pi: usize = 0
+  while pi < total {
+    let idx = pi * 4
+    let nbaL = lumaU8(nbaRaw[idx], nbaRaw[idx + 1], nbaRaw[idx + 2])
+    let baL = lumaU8(baRaw[idx], baRaw[idx + 1], baRaw[idx + 2])
+    if nbaL <= 20 && baL >= nbaL + 12 {
+      haloCount = haloCount + 1
+    }
+
+    let dToneR = absDiffU32(u8.toU32(nbaRaw[idx]), u8.toU32(acRaw[idx]))
+    let dToneG = absDiffU32(u8.toU32(nbaRaw[idx + 1]), u8.toU32(acRaw[idx + 1]))
+    let dToneB = absDiffU32(u8.toU32(nbaRaw[idx + 2]), u8.toU32(acRaw[idx + 2]))
+    if dToneR > 5 || dToneG > 5 || dToneB > 5 {
+      toneDiffCount = toneDiffCount + 1
+    }
+
+    let dFxR = absDiffU32(u8.toU32(baRaw[idx]), u8.toU32(bafRaw[idx]))
+    let dFxG = absDiffU32(u8.toU32(baRaw[idx + 1]), u8.toU32(bafRaw[idx + 1]))
+    let dFxB = absDiffU32(u8.toU32(baRaw[idx + 2]), u8.toU32(bafRaw[idx + 2]))
+    if dFxR >= 4 || dFxG >= 4 || dFxB >= 4 {
+      fxaaEdgeDiffs = fxaaEdgeDiffs + 1
+    }
+    pi = pi + 1
+  }
+
+  let spCore = projectPixel(sc.camera.viewProj(), Vec3.new(-0.65, 0.0, 0.15), w, h)
+  let cIdx = (spCore[1] * u32.toUsize(w) + spCore[0]) * 4
+  run Testing.expect(
+    nbaRaw[cIdx] > 200 && nbaRaw[cIdx + 1] > 160 && nbaRaw[cIdx + 2] > 70,
+    "Gate 14 AgX naturally desaturates super-emissive HDR highlight",
+  )
+  run Testing.expect(haloCount >= 100, "Gate 14 HDR Bloom creates visible bright halo around emissive sphere")
+  run Testing.expect(toneDiffCount > 10, "Gate 14 AgX tone-mapping produces distinct curve from ACES")
+  run Testing.expect(fxaaEdgeDiffs >= 20, "Gate 14 FXAA smooths high-contrast geometry edges")
+
+  let bgIdx = (2 * u32.toUsize(w) + 2) * 4
+  run Testing.expect(
+    bafRaw[bgIdx] == baRaw[bgIdx] && bafRaw[bgIdx + 1] == baRaw[bgIdx + 1] && bafRaw[bgIdx + 2] == baRaw[bgIdx + 2],
+    "Gate 14 FXAA leaves flat background pixels untouched",
+  )
+
+  run saveTestPng("/build/export-test/m3a_bloom_agx_fxaa.png", w, h, bafRaw)
+  logM3a(b"PASS gate 14: HDR Bloom, AgX tone-mapping, and FXAA anti-aliasing\n")
+}

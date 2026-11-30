@@ -84,10 +84,13 @@ measurement session also stops the independent lane.
     on a dev shell at `--jit-opt=2 --jit-threshold=1`, the eight `x20-<bench>.js` printing `done` at
     `--jit-opt=20 --jit-threshold=20`, and the interpreter budget when an engine path changed.
   - *Budget:* `cd silkjs/modules/engine && SILKJS_PREPARSE_THREADS=0 python3 scripts/v8bench.py
-    --instructions ~/bin/engine-<ref> <one-unit release engine of the worktree>`, cumulative, every
-    benchmark within 0.5%. Every engine merge also appends a row to a struct ledger (new fields in
-    `CompiledTable`, `RuntimeState`, `BaselineFrame`, `FunctionBytecode`; contract 7) in the Step 1
-    results folder.
+    --instructions ~/bin/engine-<ref> ~/bin/engine-<sha7>`, the worktree's one-unit release engine
+    copied first to `~/bin/engine-<sha7>` so it runs from the references' directory with a name
+    of their length; cumulative, every benchmark within 0.5%. The path matters: from M0 on,
+    RegExp's count moves by up to 0.7% with the path the engine runs from (verification of M0,
+    `results/0/README.md`), while the reference engines do not move. Every engine merge also
+    appends a row to a struct ledger (new fields in `CompiledTable`, `RuntimeState`,
+    `BaselineFrame`, `FunctionBytecode`; contract 7) in the Step 1 results folder.
 - **Differential configurations Step 1 adds** (in `engine/scripts/differential.py`, increment 3):
   - `opt-stress`: `{jit} --jit-opt=2 --jit-threshold=1 --jit-opt-stress=3 --jit-stats={stats} {file}`
     (step 1 design 9).

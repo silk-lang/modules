@@ -40,7 +40,7 @@ The memo's 290.4 is the `ece792f` shell's 477.1M; the Step 1 line is 48.0 (memo 
 round, under the measurement lock with both build slots held and no valgrind running. Median
 [quartiles], ms. Raw samples: [`g3-x20-opt-cpu.json`](g3-x20-opt-cpu.json).
 
-| benchmark | M0 (the G3 reference) | before |
+| benchmark | M0, session 1 | before |
 | --- | ---: | ---: |
 | richards | 158.6 [157.2, 159.9] | 163.2 [161.8, 165.6] |
 | deltablue | 750.5 [732.9, 793.1] | 750.9 [737.1, 792.7] |
@@ -51,11 +51,36 @@ round, under the measurement lock with both build slots held and no valgrind run
 | splay | 380.6 [371.1, 408.5] | 382.6 [378.7, 406.5] |
 | navier-stokes | 1,192.7 [1,174.0, 1,229.3] | 1,188.4 [1,177.4, 1,235.4] |
 
-G3 (defaults item 8): from M3 on, no benchmark's optimizer CPU more than 5% above the M0 column.
-RayTrace's M0 median is 4.8% above the shell before it, with overlapping quartiles and equal
-fastest runs (2,361.8 against 2,357.7 ms); under callgrind the M0 run executes 21,287M
-instructions against 21,617M before it (-1.5%), so the difference is the host's, and the M0
-column stands as measured.
+G3 (defaults item 8): from M3 on, no benchmark's optimizer CPU more than 5% above the M0
+reference, which is the pooled column of the next table. In this session RayTrace's M0 median
+is 4.8% above the shell before it, with overlapping quartiles and equal fastest runs (2,361.8
+against 2,357.7 ms); under callgrind the M0 run executes 21,287M instructions against 21,617M
+before it (-1.5%), so the difference is the host's.
+
+**Second session (verification of M0).** The same command, a second session of 15 rounds
+(23:35 UTC, the measurement lock and both build slots held): [`g3-x20-opt-cpu-session2.json`](g3-x20-opt-cpu-session2.json).
+A shell's median moves by up to 5.5% between the two sessions (RegExp M0: 1,737.8 then 1,832.7
+ms), as large as G3's whole margin, while callgrind shows M0 running fewer instructions than
+the shell before it on RegExp (15,584.1M against 15,596.1M) and EarleyBoyer (19,330.3M against
+19,389.7M), the two it trailed in the second session. So a single 15-round session cannot
+tell a 5% regression from this host's noise. The G3 reference is therefore the median of
+both sessions pooled (30 samples per shell), and the x20 instruction counts below are kept
+beside it: a G3 reading above 5% on time is confirmed under callgrind before it counts.
+
+| benchmark | M0, pooled median [quartiles], ms (the G3 reference) | before, pooled | M0 x20 instructions (callgrind) |
+| --- | ---: | ---: | ---: |
+| richards | 162.0 [158.6, 171.6] | 165.1 | 1,763,213,080 |
+| deltablue | 761.9 [744.0, 798.2] | 762.7 | 6,684,639,785 |
+| crypto | 1,968.9 [1,929.1, 2,070.7] | 1,992.4 | 25,248,366,576 |
+| raytrace | 2,493.5 [2,440.2, 2,602.6] | 2,446.3 | 21,060,701,547 |
+| earley-boyer | 2,165.2 [2,126.6, 2,233.6] | 2,130.1 | 19,330,347,104 |
+| regexp | 1,759.3 [1,719.1, 1,837.1] | 1,752.7 | 15,584,079,521 |
+| splay | 377.4 [371.7, 397.3] | 382.6 | 1,773,531,279 |
+| navier-stokes | 1,183.1 [1,168.9, 1,221.6] | 1,188.2 | 14,016,951,582 |
+
+Instruction counts: `valgrind --tool=callgrind ~/bin/sjs-laneA-025179d --jit-opt=20
+--jit-threshold=20 x20-<bench>.js` from `modules/jit/prof/bench/fixed`, whole process, without
+`--jit-dump` (which is why RayTrace's differs from the 21,287M above).
 
 ## Compile cost (`jit: cost` totals)
 

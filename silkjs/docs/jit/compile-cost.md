@@ -1,5 +1,13 @@
 # Compile cost (milestone 7b, stream O2)
 
+> **Partly retired, 30 November 2026 (Step 1, increment 0).** The compiled-entry tier this
+> document measured is deleted ([compiled-entry.md](compiled-entry.md)), and with it the
+> compile budget (`--jit-compile-budget`), the recording before the first compilation
+> (`--jit-profile`), the refusals it foresaw (`--jit-foresee`) and the recompile wait
+> (`jit_recompile`). The exit tables (section "Exit tables", `jit_exit_state.silk`) stay: the
+> optimizer's exits use them, without the record's status word, which only the tier read.
+> The compile-cost reference for Step 1 is `step1/results/m0/`.
+
 Built on [ssa.md](ssa.md), [compiled-entry.md](compiled-entry.md) and [osr.md](osr.md).
 Statements are design unless marked measured or ran. Numbers are instruction counts under
 callgrind (`--smc-check=all-non-file`) for one fixed iteration, or `--jit-stats` counters.

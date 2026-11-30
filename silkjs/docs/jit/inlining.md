@@ -18,7 +18,10 @@ target, from one of two sources:
 
 - **the recording** (`js_feedback`, taken before the first compilation, `--jit-profile`): the
   call site was recorded calling exactly one function, a bytecode function. This covers
-  plain calls (a global function, a local, an argument) as well as method calls;
+  plain calls (a global function, a local, an argument) as well as method calls. This source
+  went with the compiled-entry tier in Step 1, increment 0: optimized code on the baseline
+  frame takes its targets from the methods its `get_field2` sites read for the shapes they
+  recorded (`jit_runtime.candidates`);
 - **the site cache**, for a `call_method` whose function operand is the value of a
   `get_field2` of the same code, when the recording has nothing for the call: the
   interpreter's cache entry for the `get_field2` is current (its site, a prototype key, the

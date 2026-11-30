@@ -11,7 +11,23 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def workspace_manifest() -> Path | None:
+    """The silk.toml of the workspace that lists this package as a member, if any."""
+    for directory in ROOT.parents:
+        manifest = directory / "silk.toml"
+        if not manifest.is_file():
+            continue
+        table = tomllib.loads(manifest.read_text()).get("workspace")
+        if table and ROOT.resolve() in {(directory / member).resolve() for member in table.get("members", [])}:
+            return manifest
+    return None
+
+
 def release_version() -> str:
+    """The Silk version this package builds with: the workspace's pin, else its own."""
+    workspace = workspace_manifest()
+    if workspace:
+        return tomllib.loads(workspace.read_text())["workspace"]["silk-version"]
     return tomllib.loads((ROOT / "silk.toml").read_text())["package"]["silk-version"]
 
 
@@ -25,19 +41,19 @@ def host_target() -> str:
 
 
 def silk_output() -> Path:
-    """Where `silk build` writes: the build/ directory of the workspace that lists this package
-    (the repository root's silk.toml), or this package's own build/ directory."""
-    workspace = ROOT.parents[1] / "silk.toml"
-    if workspace.is_file():
-        table = tomllib.loads(workspace.read_text()).get("workspace", {})
-        members = {(workspace.parent / member).resolve() for member in table.get("members", [])}
-        if ROOT.resolve() in members:
-            return workspace.parent / "build"
-    return ROOT / "build"
+    """Where `silk build` writes: the build/ directory of the workspace that lists this package,
+    or this package's own build/ directory."""
+    workspace = workspace_manifest()
+    return workspace.parent / "build" if workspace else ROOT / "build"
+
+
+def release_dir() -> Path:
+    """The release output directory, <output>/<target>/release."""
+    return silk_output() / host_target() / "release"
 
 
 def release_binary() -> Path:
-    return silk_output() / "llvm" / host_target() / "release/silkjs-engine"
+    return release_dir() / "silkjs-engine"
 
 
 def compiler_path() -> Path:

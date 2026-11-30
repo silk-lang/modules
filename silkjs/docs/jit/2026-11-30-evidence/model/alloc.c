@@ -1,11 +1,10 @@
 // alloc.js as a target backend would compile it (methods inlined, shapes known), with four
 // memory-management strategies:
-// STRAT 1: reference counting. 16-byte values, slots inline. Allocation pops a size-class free
-//          list; an object whose count reaches zero goes back on it. Locals hold no count
-//          (deferred RC): a temporary that is never stored is born with count 0 and is freed at
-//          its last use; a store into keep[] counts the new value and releases the old one.
-// STRAT 2: tracing. 8-byte values. Bump allocation in a 4 MB nursery; when it is full a minor
-//          collection copies the survivors (what keep[] holds) to an old space and fixes keep[].
+// STRAT 1: idealized RC (80-byte leaf struct, 16-byte values, inline slots, free-list pop).
+// STRAT 2: tracing (8-byte values, 4 MB bump nursery copying survivors in keep[] to old space).
+// STRAT 3: calibrated SilkJS 176-byte ObjectData cell layout (HeapHeader + ObjectData + ThinList
+//          pointing to slotsOverPayload + 8 inline 16-byte slots, shape refcount on alloc/drop,
+//          census counter bump, and tested rc==0 && mark==0 drop for objects live across alloc).
 // EA=1:    escape analysis: `d.scale(t)` is never allocated; `o.add(...)` is allocated only on
 //          the path that stores it (partial escape analysis).
 #include <stdint.h>
@@ -22,8 +21,8 @@
 #define NOINLINE __attribute__((noinline))
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
-typedef struct Shape { uint64_t version; } Shape;
-static Shape S_VEC = {77};
+typedef struct Shape { int32_t rc; uint32_t pad; uint64_t version; } Shape;
+static Shape S_VEC = {1, 0, 77};
 
 #if STRAT == 1
 enum { T_OBJECT = 6, T_F64 = 8, T_UNDEF = 10 };
@@ -65,7 +64,7 @@ static inline void store(int k, Obj *p) {
   p->rc++; keep[k].tag = T_OBJECT; keep[k].pay = (uint64_t)p;
   if ((uint8_t)old.tag == T_OBJECT) { Obj *q = (Obj *)old.pay; if (--q->rc == 0) freeobj(q); }
 }
-#else
+#elif STRAT == 2
 typedef uint64_t Val;
 #define DOFF (1ull << 49)
 typedef struct Obj { Shape *shape; uint64_t hash; Val slot[3]; } Obj;  // 40 bytes
@@ -99,6 +98,63 @@ static inline Obj *vec(double x, double y, double z) { Obj *o = alloc(); o->slot
 static uint8_t barrier;
 static inline void store(int k, Obj *p) { keep[k] = (Val)p; if (barrier) abort(); }
 static inline void dropIfDead(Obj *o) { (void)o; }
+#elif STRAT == 3
+enum { T_OBJECT = 6, T_F64 = 8, T_UNDEF = 10 };
+typedef struct { uint64_t tag; uint64_t pay; } Val;
+// Real SilkJS plain-object 176-byte cell layout (HeapHeader 8 + ObjectData header 40 + 8 inline 16B slots = 176 B).
+typedef struct Obj {
+  int32_t rc; uint8_t mark, kind, owner, young;   // +0x00 HeapHeader (8 B)
+  uint32_t flagsclass, weak;                      // +0x08 (8 B)
+  Shape *shape;                                   // +0x10 (8 B)
+  Val *slotData; uint32_t slotCount, slotMeta;    // +0x18 ThinList (16 B)
+  uint64_t payloadTag;                            // +0x28 PAYLOAD_TAG_BYTES (8 B)
+  Val slot[8];                                    // +0x30 slotsOverPayload (128 B)
+} Obj;
+_Static_assert(sizeof(Obj) == 176, "STRAT=3 must match 176-byte SilkJS Vector cell");
+static Obj *freelist;
+static uint64_t census_objects_allocated;
+NOINLINE static Obj *refill(void) {
+  Obj *block = malloc(sizeof(Obj) * 4096);
+  for (int i = 0; i < 4095; i++) *(Obj **)&block[i] = &block[i + 1];
+  *(Obj **)&block[4095] = NULL;
+  return block;
+}
+static inline Obj *alloc(void) {
+  Obj *o = freelist;
+  if (!LIKELY(o != NULL)) o = refill();
+  freelist = *(Obj **)o;
+  o->rc = 0; o->mark = 0; o->kind = 1; o->owner = 2; o->young = 1;
+  o->flagsclass = 1; o->weak = 0;
+  o->shape = &S_VEC; S_VEC.rc++;
+  o->slotData = o->slot; o->slotCount = 3; o->slotMeta = 8;
+  o->payloadTag = 0;
+  census_objects_allocated++;
+  return o;
+}
+static inline void freeobj(Obj *o) {
+  S_VEC.rc--;
+  *(Obj **)o = freelist;
+  freelist = o;
+}
+static inline void dropIfDead(Obj *o) {
+  if (o->rc == 0 && o->mark == 0) freeobj(o);
+}
+static inline Obj *vec(double x, double y, double z) {
+  Obj *o = alloc();
+  o->slot[0].tag = T_F64; memcpy(&o->slot[0].pay, &x, 8);
+  o->slot[1].tag = T_F64; memcpy(&o->slot[1].pay, &y, 8);
+  o->slot[2].tag = T_F64; memcpy(&o->slot[2].pay, &z, 8);
+  return o;
+}
+static inline double f(Obj *o, int i) { double d; if (!LIKELY((uint8_t)o->slot[i].tag == T_F64)) abort(); memcpy(&d, &o->slot[i].pay, 8); return d; }
+static Val keep[1024];
+static inline void store(int k, Obj *p) {
+  Val old = keep[k];
+  p->rc++; keep[k].tag = T_OBJECT; keep[k].pay = (uint64_t)p;
+  if ((uint8_t)old.tag == T_OBJECT) { Obj *q = (Obj *)old.pay; if (--q->rc == 0 && q->mark == 0) freeobj(q); }
+}
+#else
+#error "Unknown STRAT: expected 1 (RC 80B), 2 (tracing), or 3 (SilkJS 176B RC)"
 #endif
 
 NOINLINE static double kernel(long n) {
@@ -106,7 +162,7 @@ NOINLINE static double kernel(long n) {
 #if STRAT == 2
   { Obj *c = (Obj *)malloc(3 * sizeof(Obj)); c[0] = *o; c[1] = *d; c[2] = *nrm; o = &c[0]; d = &c[1]; nrm = &c[2]; }  // the loop's roots, already old
 #endif
-#if STRAT == 1
+#if STRAT == 1 || STRAT == 3
   o->rc = d->rc = nrm->rc = 1;
 #endif
   double acc = 0;

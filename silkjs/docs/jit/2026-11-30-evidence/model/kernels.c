@@ -56,12 +56,23 @@ typedef int32_t IE; typedef double DE;
 #define WRI(a, i, x) ((a)[i] = (x))
 #define RDD(a, i) ((a)[i])
 #define WRD(a, i, x) ((a)[i] = (x))
+#define INIT_I(a, i, x) ((a)[i] = (x))
+#define INIT_D(a, i, x) ((a)[i] = (x))
 #else
 typedef Val IE; typedef Val DE;
 #define RDI(a, i) rdi(a, i)
 #define WRI(a, i, x) wri(a, i, x)
 #define RDD(a, i) rdd(a, i)
 #define WRD(a, i, x) wrd(a, i, x)
+#if ELEM == 1
+static inline void init_i(Val *a, int i, int32_t x) { a[i].tag = T_INT; a[i].pay = (uint32_t)x; }
+static inline void init_d(Val *a, int i, double d) { a[i].tag = T_F64; memcpy(&a[i].pay, &d, 8); }
+#define INIT_I(a, i, x) init_i(a, i, x)
+#define INIT_D(a, i, x) init_d(a, i, x)
+#else
+#define INIT_I(a, i, x) wri(a, i, x)
+#define INIT_D(a, i, x) wrd(a, i, x)
+#endif
 #endif
 
 // int32 arithmetic with the overflow checks the JIT keeps (V8 keeps them too)
@@ -102,8 +113,8 @@ NOINLINE static void lin_solve(DE *x, DE *x0, double a, double c, int size) {
 }
 int main(void) {
   IE *t = calloc(37, sizeof(IE)), *w = calloc(74, sizeof(IE));
-  for (int i = 0; i < 37; i++) WRI(t, i, (i * 7919 + 13) & 0xfffffff);
-  for (int i = 0; i < 74; i++) WRI(w, i, (i * 7919 + 13) & 0xfffffff);
+  for (int i = 0; i < 37; i++) INIT_I(t, i, (i * 7919 + 13) & 0xfffffff);
+  for (int i = 0; i < 74; i++) INIT_I(w, i, (i * 7919 + 13) & 0xfffffff);
   int reps = 20000; double best = 1e9; int32_t c = 0;
   for (int round = 0; round < 5; round++) {
     double s = now();
@@ -113,7 +124,7 @@ int main(void) {
   printf("am3 %.3f ns/inner-iteration (result %d)\n", best * 1e6 / (reps * 37.0 * 37), c);
   int size = (W + 2) * (H + 2);
   DE *x = calloc(size, sizeof(DE)), *x0 = calloc(size, sizeof(DE));
-  for (int i = 0; i < size; i++) { WRD(x, i, 0.5 + i * 1e-4); WRD(x0, i, 0.25 + i * 2e-4); }
+  for (int i = 0; i < size; i++) { INIT_D(x, i, 0.5 + i * 1e-4); INIT_D(x0, i, 0.25 + i * 2e-4); }
   best = 1e9; reps = 40;
   for (int round = 0; round < 5; round++) {
     double s = now();

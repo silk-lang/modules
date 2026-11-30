@@ -26,9 +26,11 @@ Splay), [`spike/`](spike/README.md) (value width, allocator, reference runs), [`
 ## Contradictions between the results, and how they were resolved
 
 - **V8 `fib`: 3.17 ns per call, not 5.06.** I reran the pre-fix `calls.js` (from `de946cf`) on core 1:
-  2.84 ns at the old divisor, which is 3.17 ns at 635,621. The fixed harness gives 3.16 to 3.23. So the
-  4.53 ns of 30 November was a noisy reading, not a harness artifact, and the plan's rescaled 5.06 is
-  stale. The Step 4 gates below use the new figure.
+  2.84 ns at the old divisor, which is 3.17 ns at 635,621. The fixed harness gives 3.16 to 3.23. The old
+  harness (one warm-up call, best of 5) has a slow mode: in 22 more processes on core 1, 19 read 2.75 to
+  2.91 ns and 3 read 3.97 to 5.35 ns. So the 4.53 ns of 30 November most likely came from that slow mode;
+  the fixed harness (best of 15) did not show it in 26 processes (2.95 to 3.48 ns). Either way the plan's
+  rescaled 5.06 is stale. The Step 4 gates below use the new figure.
 - **Splay 3.53G instructions per second** (plan) against 5.42G: the plan's figure was the pre-port shell's
   whole-process 2.19G over 620 ms. SilkJS's beyond-L2 miss rate on Splay (4.65 per thousand
   instructions) equals V8's (4.87, 4.35), so the plan's "memory/cache stall bound" reading does not hold.
@@ -48,7 +50,7 @@ decision-grade, to about 10%):
 | Model variant | Splay steady ms | Boyer 40 runs ms | Splay instructions | Note |
 | --- | ---: | ---: | ---: | --- |
 | 16-byte values, SilkJS cells, counts, free-list runs | 50.0 | 630 | 297M | today's design |
-| 8-byte values, same cells | 48.2 | 624 | 324M | width buys 4% and 1% |
+| 8-byte values, same cells | 48.2 | 624 | 324M | width buys 4% and 1%; noise (see below) |
 | 16-byte values, slim cells | 34.5 | 508 | 271M | cell layout buys 31% and 19% |
 | 16-byte, SilkJS cells, counts, Immix bump | 73.9 | 657 | 540M | +82% instructions, no fewer misses |
 | 16-byte, SilkJS cells, tracing Immix | 60.1 | 617 | 359M | 55 ms pauses; Boyer 2x at 48 kept |
@@ -58,6 +60,17 @@ The pivot to 8-byte values would touch 14,381 uses of `ValueBits` in 439 engine 
 element blocks: a `[0..9]` literal costs 256 bytes against V8's 32), and no step owns it. The real engines
 agree that footprint is not today's bottleneck: SilkJS's Splay run phase grows 16% from 1,000 to 32,000
 entries while node 22's triples. SplayRMS is 0.96 ms for SilkJS against 2.77 and 3.26 ms for V8.
+
+Checks from the verification session (11 interleaved rounds on core 1, medians; cachegrind counts match
+the table exactly):
+- The width gain is noise. Verification read 8-byte values 5% *slower* on Splay (51.5 against
+  49.0 ms) and 2% slower on Boyer (648 against 634), with equal fastest runs (47.1 against 47.0 ms). With
+  slim cells the width is worth 11% on Boyer (464 against 520 ms; spike 454 against 508) and nothing on
+  Splay (33.6 against 34.0). That is a reason to measure it again with the cell layout, not to pivot now.
+- The RC Immix model updates line counts on every allocation and every free: 108M of its 243M extra
+  instructions on Splay (callgrind by source line). An RC Immix that counts lines only for cells that
+  survive to a drain would still run about 45% more instructions than runs with no fewer misses, so (b)
+  stands under the reading most favourable to Immix.
 
 ## (c) Calibrated reference numbers
 
@@ -127,6 +140,12 @@ binds steady-state gates to the Maglev-active V8 (node 24 until d8 runs); node 2
 Step 2's NavierStokes OSR gate (>= 3x over baseline in the entered loops) and the Step 6 gates stay
 relative; baseline's NavierStokes steady state is 1,122 ms today. Step 4's gray zone is 0.10x above each
 pass. The plan's 605 to 760 ms RegExp band and 5.82 ns `fib` line are superseded by the rows above.
+
+The V8 columns move between sessions. A second 15-run session on core 1 read V8 medians of Richards
+35.5 / 36.1 ms (node 22 / node 24), DeltaBlue 32.5 / 52.3, Splay 29.2 / 31.6 and NavierStokes 148.2 /
+149.9, so the DeltaBlue gates read 40.6 / 65.4 ms there and the Splay pivot 39.4 / 42.7 ms (node 22
+DeltaBlue and node 24 Richards and Splay spread widely over runs). The absolute rows are good to about 10%;
+a gate report measures V8 in the same session, as the plan's relative gates already require.
 
 Every gate report publishes the plan's three tables: steady state against node 24 (and d8 once it can
 run) and node 22; cold whole-process CPU from `engines.py`, 15 fail-fast rounds (today: geometric mean

@@ -416,8 +416,59 @@ noted.
 5. **Box placement.** `box.*` stays an instruction, but the backend gives it no code when the
    consumer takes the parts (5.5, "known tags").
 
+6. **Narrowing to `optref`** (added in increment 2; the rule section 4 left open). A value is
+   narrowed to `optref` when it belongs to a set of values connected through edges (reads and
+   the block parameters they reach) in which:
+   - every read is a `get.field` that does not step (`FIELD_STEPS` clear) or a plain `get.elem`
+     (`k` 0), at a pc that is not among the sites earlier code deoptimized at;
+   - every block parameter receives only members of the set, `imm null`, or a value on an edge
+     into a loop header where a guard can be placed (the header's state is known, the same
+     construction as 2);
+   - every use of every member is a null test (`tag.is v, k` with the null bit in `k`;
+     `equals v, n` or `equals n, v` with `n` an `imm null`, or with `n` an `imm undefined` when
+     the equality is `==`), an object use (`check.tag v, -1` or the object operand of an
+     operation of section 4), a value use (a store's value, a call's operand, `return`, another
+     `equals`), an exit slot, or an edge argument to a member;
+   - at least one use in the set is a null test.
+
+   Each read gets `x = to.optref v` right after it, with the read's own exit: that exit resumes
+   before the read, and a read that is not a step has no effect, so reading again in the
+   interpreter is exact. Parameters become `optref`; `imm null` arguments become an `optref`
+   `imm null` (no unit: the constant 0); other arguments get `to.optref` on the edge. Null tests
+   become `is.null x`; `check.tag v, -1` becomes `nonnull.ref x` with its exit, and every other
+   object use gets one in front of it with its own exit (common values keeps the dominating
+   one); value uses get `box.optref x`; exit slots name `x` (`MAP_OPTREF`,
+   `ENTRY_OPTREF_*`). In Richards this is the queue walks over `link` and the `currentTcb`,
+   `v1` and `v2` fields. A member that turns out `undefined` exits at the read; the recompile
+   then lists that pc among its sites and the read stays a `value`.
+
+Decisions taken in increment 2, with their reasons:
+
+- `check.array r` has a result: `a: ref = check.array r exit e`. `put.elem` keeps its index in
+  `k`, so a `k` flag cannot mark all three accesses; an access whose object operand is a
+  `check.array` result is `ELEM_ARRAY` (no class test, no flag), and dominance holds by SSA.
+  Common values merges repeated checks of one `ref` as it merges any repeated guard.
+- `is.callee`, `inline.frame` and `get.length` take a `ref` when a `to.ref` (or `nonnull.ref`)
+  of their operand dominates them, else the `value`: `is.callee` is the tag test of a call's arm
+  and has no exit for a guard in front of it, `inline.frame` follows it, and `get.length` also
+  reads strings. Every other operation of section 4 takes a `ref` only.
+- The pass runs in two halves around the second hoist: `narrow` (parts 6, 1, 2, 4 and 3, in
+  that order) before it, `finish` after it. `finish` gives exit slots, the three operations
+  above and value uses the dominating `ref`; done before the hoist, exit slots inside a loop
+  would name a `to.ref` result defined in the loop, and the hoist could not build the state
+  at the header for the guards it moves.
+- An exit the hoist (or edge unboxing) builds at a loop header in the uncounted form writes
+  `undefined` for a local not live at the header (part 3): it is a guard exit, and the state
+  the latch's poll names may hold a value for a dead local that the entry edge cannot give.
+- The bytecode liveness of the parked patch, the header state through an edge and the edge
+  split live in `jit/src/ssa_state.silk`, shared by the hoist and this pass. Liveness reads the
+  translator's own decoding helpers (`ssa_translate.byteAt` and friends, made public, no other
+  change to the translator) rather than a copy of them.
+
 The pass reports the counts of each representation in `--jit-dump` (`jit: repr i32 n f64 n bool
-n ref n value n`), which is the quickest check that narrowing happened.
+n ref n optref n value n`), which is the quickest check that narrowing happened. Increment 2
+provides the line (`ssa_repr.report`); increment 3 prints it when `x64_lower` takes the new
+pipeline, which is where a function first reaches it outside the tests.
 
 ### 5.5 What the backend gets
 

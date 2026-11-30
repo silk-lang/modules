@@ -1,0 +1,351 @@
+//! The interpreter's state where a pass needs one the translator did not record (step 1 design
+//! 5.3 and 5.4): which locals the bytecode still reads at an offset (`Liveness`, from the parked
+//! dead-locals patch, docs/jit/patches/dead-locals.patch), and the state at a loop header as an
+//! edge into it carries it, for a guard placed on that edge or in front of the loop. Shared by
+//! the hoist pass (ssa_opt_hoist) and representation selection (ssa_repr).
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silkjs.js_opcode_data as op
+import ssa { Function, Exit, Type, Own, Op, SlotMode, Imm, NONE, edgeCount }
+import ssa_translate { FunctionInput, supported, byteAt, u16At, sizeAt, isReturn, isThrow, isBranch, isGoto, targetOf, lazyArgumentsLocal }
+
+// ---- liveness of the function's own locals ----
+
+/// Which locals the code may still read, at each instruction start: bit i of `live[pc]` is set
+/// when some path from the instruction at pc reads local i before it writes it. Untracked
+/// (every local live everywhere) for more than 64 locals and for code with try regions,
+/// finally blocks or references to locals. The lazy arguments local is never dead: its
+/// stand-in is what an exit materializes the object from.
+pub struct Liveness { pub tracked: bool, all: u64, live: List<u64>, lazy: usize }
+
+impl Liveness {
+  /// Every local live everywhere.
+  pub fn none() -> Liveness { return Liveness { tracked: false, all: 0, live: List<u64>.make(), lazy: usize.MAX } }
+  /// Whether local `index` of the function's own frame holds nothing the code reads again
+  /// from `pc` on.
+  pub fn dead(self: &Self, pc: u32, index: u32) -> bool {
+    if !self.tracked || index >= 64 || u32.toUsize(pc) >= self.live.length() || u32.toUsize(index) == self.lazy { return false }
+    return u64.bitAnd(u64.shiftRight(self.live.get(u32.toUsize(pc)), u32.toU64(index)), 1) == 0
+  }
+}
+
+struct LocalEffect { gen: u64, kill: u64 }
+impl Copy for LocalEffect {}
+fn localBit(index: usize) -> u64 { if index >= 64 { return 0 } return u64.shiftLeft(1, usize.toU64(index)) }
+/// The opcodes besides those localEffect decodes that name a local: they read all of them.
+fn localOpcode(opcode: u8) -> bool { return opcode == op.OP_close_loc || opcode == op.OP_make_loc_ref }
+
+/// The locals the instruction at pc reads (`gen`) and writes without reading (`kill`), as bits
+/// under `all`. An opcode not known here reads every local.
+fn localEffect(input: &FunctionInput, pc: usize, all: u64) -> LocalEffect {
+  let opcode = byteAt(input, pc)
+  let mut gen: u64 = 0
+  let mut kill: u64 = 0
+  if opcode == op.OP_get_loc || opcode == op.OP_get_loc_check || opcode == op.OP_get_loc_checkthis || opcode == op.OP_put_loc_check
+    || opcode == op.OP_put_loc_check_init { gen = localBit(u16.toUsize(u16At(input, pc + 1))) }
+  else if opcode == op.OP_put_loc || opcode == op.OP_set_loc || opcode == op.OP_set_loc_uninitialized { kill = localBit(u16.toUsize(u16At(input, pc + 1))) }
+  else if opcode == op.OP_get_loc8 || opcode == op.OP_inc_loc || opcode == op.OP_dec_loc || opcode == op.OP_add_loc || opcode == op.OP_step_loc8
+    || (opcode >= op.OP_add_top_loc8 && opcode <= op.OP_mul_top_loc8) || opcode == op.OP_get_loc_length8 || opcode == op.OP_get_loc_el_arg8 {
+    gen = localBit(u8.toUsize(byteAt(input, pc + 1)))
+  }
+  else if opcode == op.OP_put_loc8 || opcode == op.OP_set_loc8 { kill = localBit(u8.toUsize(byteAt(input, pc + 1))) }
+  else if opcode >= op.OP_get_loc0 && opcode <= op.OP_get_loc3 { gen = localBit(u8.toUsize(opcode - op.OP_get_loc0)) }
+  else if opcode >= op.OP_put_loc0 && opcode <= op.OP_put_loc3 { kill = localBit(u8.toUsize(opcode - op.OP_put_loc0)) }
+  else if (opcode >= op.OP_add_loc_loc8 && opcode <= op.OP_mul_loc_loc8) || opcode == op.OP_get_loc_el8 {
+    gen = localBit(u8.toUsize(byteAt(input, pc + 1))) | localBit(u8.toUsize(byteAt(input, pc + 2)))
+  }
+  else if opcode == op.OP_get_arg_el8 { gen = localBit(u8.toUsize(byteAt(input, pc + 2))) }
+  else if opcode == op.OP_get_loc_field8 || opcode == op.OP_put_loc_field_arg8 { gen = localBit(u8.toUsize(byteAt(input, pc + 13))) }
+  else if opcode == op.OP_put_loc_field_loc8 { gen = localBit(u8.toUsize(byteAt(input, pc + 13))) | localBit(u8.toUsize(byteAt(input, pc + 14))) }
+  else if !supported(opcode) || localOpcode(opcode) { gen = all }
+  // A local past the tracked ones is an argument slot (or out of range, which the translator
+  // refuses).
+  return LocalEffect { gen: gen & all, kill: kill & all }
+}
+
+/// The liveness of `input`'s locals (see Liveness).
+pub effect fn livenessOf(input: &FunctionInput) -> Liveness ! OutOfMemoryError ? &mut Allocator {
+  let length = input.code.length()
+  let locals = u32.toUsize(input.localCount)
+  let mut out = Liveness.none()
+  if locals == 0 || locals > 64 { return move out }
+  let mut all: u64 = u64.MAX
+  if locals < 64 { all = u64.shiftLeft(1, usize.toU64(locals)) - 1 }
+  // Instruction starts, in order; code that the walk cannot decode, or whose control flow
+  // this does not follow, keeps every local live.
+  let mut starts = List<u32>.make()
+  let mut pc: usize = 0
+  while pc < length {
+    let opcode = byteAt(input, pc)
+    let size = sizeAt(input, pc)
+    if size == 0 || pc + size > length { return move out }
+    if opcode == op.OP_catch || opcode == op.OP_gosub || opcode == op.OP_ret || localOpcode(opcode) { return move out }
+    run starts.append(usize.toU32(pc))
+    pc = pc + size
+  }
+  run out.live.appendRepeated(0, length + 1)
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut n = starts.length()
+    while n > 0 {
+      n = n - 1
+      let at = u32.toUsize(starts.get(n))
+      let opcode = byteAt(input, at)
+      let next = at + sizeAt(input, at)
+      let mut after: u64 = 0
+      if isReturn(opcode) || isThrow(opcode) { after = 0 }
+      else if isBranch(opcode) || isGoto(opcode) {
+        let target = targetOf(input, at)
+        if target < 0 || target >= usize.toI64(length) { after = all }
+        else { after = out.live.get(i64.toUsize(target)) }
+        if isBranch(opcode) { after = after | out.live.get(next) }
+      } else if next >= length { after = all }
+      else { after = out.live.get(next) }
+      let touched = localEffect(input, at, all)
+      let before = touched.gen | (after & u64.bitNot(touched.kill))
+      if before != out.live.get(at) { out.live.set(at, before) changed = true }
+    }
+  }
+  // An offset that starts no instruction keeps every local (no exit names one; kept safe).
+  let mut marks = List<bool>.make()
+  run marks.appendRepeated(false, length + 1)
+  let mut s: usize = 0
+  while s < starts.length() { marks.set(u32.toUsize(starts.get(s)), true) s = s + 1 }
+  pc = 0
+  while pc <= length { if !marks.get(pc) { out.live.set(pc, all) } pc = pc + 1 }
+  out.tracked = true
+  out.all = all
+  out.lazy = lazyArgumentsLocal(input)
+  return move out
+}
+
+// ---- the control-flow graph ----
+
+/// The edges into each block (`edges[first[b] .. first[b + 1]]`), the block each edge leaves
+/// and the immediate dominators of a compacted function (blocks in reverse postorder).
+pub struct Graph { pub first: List<u32>, pub edges: List<u32>, pub source: List<u32>, pub idom: List<u32> }
+
+pub effect fn graphOf(f: &Function) -> Graph ! OutOfMemoryError ? &mut Allocator {
+  let blocks = u32.toUsize(f.blockCount())
+  let mut source = List<u32>.make()
+  run source.appendRepeated(NONE, f.edges.length())
+  let mut b: u32 = 0
+  while b < f.blockCount() {
+    let block = f.blocks.get(u32.toUsize(b))
+    if block.instCount > 0 {
+      let last = f.inst(block.firstInst + block.instCount - 1)
+      let mut e: u32 = 0
+      while e < edgeCount(last.op) { source.set(u32.toUsize(last.edge + e), b) e = e + 1 }
+    }
+    b = b + 1
+  }
+  let mut first = List<u32>.make()
+  run first.appendRepeated(0, blocks + 1)
+  let mut e: usize = 0
+  while e < f.edges.length() { let t = u32.toUsize(f.edges.get(e).target) + 1 let c = first.get(t) + 1 first.set(t, c) e = e + 1 }
+  let mut i: usize = 0
+  while i < blocks { let c = first.get(i + 1) + first.get(i) first.set(i + 1, c) i = i + 1 }
+  let mut next = List<u32>.make()
+  run next.appendSlice(first.asSlice())
+  let mut edges = List<u32>.make()
+  run edges.appendRepeated(0, f.edges.length())
+  e = 0
+  while e < f.edges.length() {
+    let t = u32.toUsize(f.edges.get(e).target)
+    let at = next.get(t)
+    edges.set(u32.toUsize(at), usize.toU32(e))
+    next.set(t, at + 1)
+    e = e + 1
+  }
+  // Immediate dominators over the reverse postorder the blocks are in.
+  let mut idom = List<u32>.make()
+  run idom.appendRepeated(NONE, blocks)
+  if blocks > 0 { idom.set(0, 0) }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut x: usize = 1
+    while x < blocks {
+      let mut chosen = NONE
+      let mut k = first.get(x)
+      while k < first.get(x + 1) {
+        let pred = source.get(u32.toUsize(edges.get(u32.toUsize(k))))
+        if pred != NONE && idom.get(u32.toUsize(pred)) != NONE {
+          if chosen == NONE { chosen = pred } else { chosen = meet(&idom, chosen, pred) }
+        }
+        k = k + 1
+      }
+      if chosen != idom.get(x) { idom.set(x, chosen) changed = true }
+      x = x + 1
+    }
+  }
+  return Graph { first: move first, edges: move edges, source: move source, idom: move idom }
+}
+/// The nearest common dominator of blocks `a` and `b`.
+pub fn meet(idom: &List<u32>, a: u32, b: u32) -> u32 {
+  let mut x = a let mut y = b
+  while x != y {
+    while x > y { x = idom.get(u32.toUsize(x)) }
+    while y > x { y = idom.get(u32.toUsize(y)) }
+  }
+  return x
+}
+/// Whether block `a` dominates block `b` (both of the graph's blocks).
+pub fn dominates(idom: &List<u32>, a: u32, b: u32) -> bool {
+  if u32.toUsize(b) >= idom.length() || u32.toUsize(a) >= idom.length() { return false }
+  let mut x = b
+  while x > a { x = idom.get(u32.toUsize(x)) }
+  return x == a
+}
+
+// ---- the state at a loop header ----
+
+/// A loop header's state: the poll of one of its latches (an instruction index; its exit is
+/// the state at the header as the latch's back edge carries it) and that back edge. `poll` is
+/// NONE when the block heads no loop with a polling latch.
+pub struct Header { pub poll: u32, pub back: u32 }
+impl Copy for Header {}
+
+/// The Header of block `h` (see Header).
+pub fn headerOf(f: &Function, graph: &Graph, h: u32) -> Header {
+  let mut k = graph.first.get(u32.toUsize(h))
+  while k < graph.first.get(u32.toUsize(h) + 1) {
+    let e = graph.edges.get(u32.toUsize(k))
+    let from = graph.source.get(u32.toUsize(e))
+    if from != NONE && from >= h && dominates(&graph.idom, h, from) {
+      let block = f.blocks.get(u32.toUsize(from))
+      let mut i = block.firstInst
+      while i < block.firstInst + block.instCount {
+        let inst = f.inst(i)
+        if inst.op == Op.Poll && inst.exit != NONE && inst.block == from { return Header { poll: i, back: e } }
+        i = i + 1
+      }
+    }
+    k = k + 1
+  }
+  return Header { poll: NONE, back: NONE }
+}
+
+/// `undefined` for exits to write in a dead local's cell: `cached`, or a new `imm undefined`
+/// at the end of the entry block, which dominates every block. Needs the entry block's
+/// range as the last compaction left it.
+pub effect fn undefinedValue(f: &mut Function, cached: &mut u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  if cached.* != NONE { return cached.* }
+  let entry = f.blocks.get(0)
+  let v = run f.insertBefore(entry.firstInst + entry.instCount - 1, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, u8.toI32(Imm.value(Imm.Undefined)))
+  cached.* = v
+  return v
+}
+
+/// The values of `state`'s slots (the state at a loop header as the back edge `back` carries
+/// it) as an edge into the header carries them, in slot order, into `out`. The edge's
+/// arguments are those of edge `args`; `from` is the block it leaves (where a value must be
+/// available). A slot whose value the back edge passes to some parameters takes what `args`
+/// passes them; any other slot keeps its value, which must be defined in a block that dominates
+/// `from`. A value the back edge passes that also stays in a slot of its own, or passes to
+/// parameters the edge gives different values, leaves the slots ambiguous. In the uncounted
+/// form a slot of an own local that `liveness` says is dead at the header takes `undefined`:
+/// the exit is a guard's, which resumes in baseline code at the header. Answers false when
+/// some slot has no value at the edge.
+pub effect fn through(f: &mut Function, graph: &Graph, state: Exit, back: u32, args: u32, from: u32, liveness: &Liveness, undefined: &mut u32, out: &mut List<u32>) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  out.clear()
+  let incoming = f.edge(args)
+  let returning = f.edge(back)
+  let paramCount = returning.argCount
+  if incoming.argCount != paramCount { return false }
+  let slots = f.slotCount(state)
+  // The own frame's dead locals, decided first: the ambiguity test counts live slots only.
+  let mut dead = List<bool>.make()
+  run dead.appendRepeated(false, u32.toUsize(slots))
+  let mut s: u32 = 0
+  if f.uncounted {
+    while s < f.localCount && s < slots { if liveness.dead(state.pc, s) { dead.set(u32.toUsize(s), true) } s = s + 1 }
+  }
+  s = 0
+  while s < slots {
+    if dead.get(u32.toUsize(s)) {
+      let u = run undefinedValue(&mut f, &mut undefined)
+      run out.append(u)
+      s = s + 1
+      continue
+    }
+    let v = f.slot(state, s).value
+    let mut mapped = NONE
+    let mut passed: u32 = 0
+    let mut p: u32 = 0
+    while p < paramCount {
+      if same(&f.*, f.edgeArg(returning, p), v) {
+        passed = passed + 1
+        let given = f.edgeArg(incoming, p)
+        if mapped == NONE { mapped = given } else if mapped != given { return false }
+      }
+      p = p + 1
+    }
+    if passed == 0 {
+      if v >= f.valueCount() || !dominates(&graph.idom, f.value(v).block, from) { return false }
+      mapped = v
+    } else {
+      let mut held: u32 = 0
+      let mut t: u32 = 0
+      while t < slots { if !dead.get(u32.toUsize(t)) && f.slot(state, t).value == v { held = held + 1 } t = t + 1 }
+      if held != passed { return false }
+    }
+    run out.append(mapped)
+    s = s + 1
+  }
+  f.work = f.work + u32.toU64(slots) * u32.toU64(paramCount + slots)
+  return true
+}
+
+/// Whether edge argument `a` passes slot value `v`: the same value, or in the uncounted form
+/// a box of it (an exit slot names a box's operand, ssa_simplify.fixSlots).
+fn same(f: &Function, a: u32, v: u32) -> bool {
+  if a == v { return true }
+  if !f.uncounted { return false }
+  let def = f.value(a).def
+  if def == NONE { return false }
+  let inst = f.inst(def)
+  let boxed = inst.op == Op.BoxI32 || inst.op == Op.BoxBool || inst.op == Op.BoxF64 || inst.op == Op.BoxRef || inst.op == Op.BoxOptRef
+  return boxed && inst.a == v
+}
+
+/// Gives instruction `inst` an exit in `state`'s place (pc, stack depth, inlined frames) whose
+/// slots are `values` (through). The slots' modes are left for ssa_simplify.fixSlots.
+pub effect fn exitWith(f: &mut Function, inst: u32, state: Exit, values: &List<u32>) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let made = run f.exitFor(inst, state.pc, state.stackDepth)
+  let slots = usize.toU32(values.length())
+  let outer = slots - state.inner
+  let mut s: u32 = 0
+  while s < outer { run f.slotAt(values.get(u32.toUsize(s)), SlotMode.Dup, NONE) s = s + 1 }
+  let mut n: u32 = 0
+  while n < state.frames { let frame = f.exitFrame(state, n) run f.frameAt(frame) n = n + 1 }
+  while s < slots { run f.innerAt(values.get(u32.toUsize(s)), SlotMode.Dup, NONE) s = s + 1 }
+  return made
+}
+
+/// A new block on edge `entry` into `header`: the edge goes to it with no arguments, and it
+/// jumps to the header with the arguments the edge had. Returns the block; its jump's edge is
+/// the last edge made.
+pub effect fn split(f: &mut Function, entry: u32, header: u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let old = f.edge(entry)
+  let mut args = List<u32>.make()
+  let mut g: u32 = 0
+  while g < old.argCount { run args.append(f.edgeArg(old, g)) g = g + 1 }
+  let front = run f.block()
+  let edge = run f.newEdge(header)
+  let mut i: usize = 0
+  while i < args.length() { run f.edgeArgument(args.get(i)) i = i + 1 }
+  let pc = f.inst(f.blocks.get(u32.toUsize(header)).firstInst).pc
+  run f.terminate(front, Op.Jump, NONE, edge, pc)
+  f.retarget(entry, front)
+  return front
+}

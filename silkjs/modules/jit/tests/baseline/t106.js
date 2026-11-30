@@ -44,3 +44,24 @@ print(total);
 var lf = late();
 for (var r = 0; r < 100; r++) total = (total + lf() + first(r)) % 1000003;
 print(total);
+// instanceof against the constructor a global's cell held when compiled (ssa.KnownCtor): then
+// the global changes, the constructor's prototype changes, and it gains its own
+// Symbol.hasInstance.
+function GPair(a) { this.a = a; }
+function Other() {}
+var K0 = GPair;
+function probe(x) { return x instanceof GPair ? 1 : 0; }
+var objs = [new GPair(1), {}, null, 3, 'x', new Other(), Object.create(new GPair(2)), [1]];
+function score() { var t = 0; for (var i = 0; i < objs.length; i++) t = t * 2 + probe(objs[i]); return t; }
+for (var r = 0; r < 60; r++) total = (total * 3 + score()) % 1000003;
+print(total);
+GPair = Other;
+for (var r = 0; r < 60; r++) total = (total * 3 + score()) % 1000003;
+print(total);
+GPair = K0;
+GPair.prototype = Other.prototype;
+for (var r = 0; r < 60; r++) total = (total * 3 + score()) % 1000003;
+print(total);
+Object.defineProperty(GPair, Symbol.hasInstance, { value: function (x) { return x === 3; } });
+for (var r = 0; r < 60; r++) total = (total * 3 + score()) % 1000003;
+print(total);

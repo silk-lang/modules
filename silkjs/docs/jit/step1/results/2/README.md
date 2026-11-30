@@ -34,7 +34,8 @@ sections 4 and 5 (the optref rule and the decisions of this increment are new in
 - **`ssa_opt.pipelineUncounted`**: uncount, simplify, hoist, `narrow`, simplify, hoist, `finish`,
   simplify.
 - **Tests** (`ssa_tests.silk`): goldens for the sum loop, `am3`, an object pass-through, field
-  reads after a shape test, a field read live across a call (stays `value`), an inlined call and
+  reads after a shape test, a field read live across a call (stays `value`), an inlined method
+  call and
   a Richards-style queue walk (`optref`); verifier rejections of a `release`, a `value` where a
   `ref` is due and a `Move` slot; a linear compile-work test for the uncounted pipeline. The
   opt-in census (`ssa_census_tests.silk`) now also runs the uncounted pipeline on every function
@@ -64,9 +65,15 @@ release shell behaves as before except for the two fixes to shared passes below.
    The plan keeps the translator for increment 7; copying `targetOf` and the branch tables into
    the liveness module would be the duplication the rules exclude, and nine `pub` words merge
    with increment 0 without conflict.
-7. `ssa_calls.wellFormed` accepts a held result in the uncounted form (the verifier's rule for
+7. Array checks without feedback. Increment 0 deleted `FunctionInput.elementKinds`, which only
+   the compiled-entry tier's recording fed, so design 5.4 part 4 has nothing to read. Every
+   plain element access is checked through `check.array` unless the function left at its pc
+   before; a miss deoptimizes there and the next compilation keeps the access general, as for
+   any other speculation. `ssa.Function.elementKinds` and `ssa_opt_unboxed.float64Elements` stay
+   for the counted path, which increment 7 deletes with them.
+8. `ssa_calls.wellFormed` accepts a held result in the uncounted form (the verifier's rule for
    calls lives there).
-8. The `jit: repr` line is `ssa_repr.report`; increment 3 prints it in `--jit-dump` when
+9. The `jit: repr` line is `ssa_repr.report`; increment 3 prints it in `--jit-dump` when
    `x64_lower` takes the new pipeline, the first place a function reaches it outside the tests.
 
 Shared passes fixed on the way (the uncounted form exposed them; the counted form reached them
@@ -80,28 +87,33 @@ only through a `retain` copy, so its output is unchanged on everything checked b
 
 ## Checks (light, plan section 2)
 
-All on `wt/laneB` at the commit of this note, 4 cores, two build slots.
+On `wt/laneB` after merging M0 (`1d6cd65`) into it, 4 cores, two build slots; the release shell
+built with `silk task release`, the reference engine `~/bin/engine-025179d` (M0's).
 
 | Check | Result |
 | --- | --- |
-| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | clean, no warnings |
-| `silk test --timeout 900` in `jit` | 105 passed, 0 failed (94 before: 11 new tests) |
-| `baseline_scripts.py` on the release shell (`silk task release`) | 49 scripts at thresholds 1, 5, 60: all agree |
-| differential, 500 programs, the 16 configurations that exist before M0 (`plain`, `observed`, the nine `jit*`, `baseline`, `baseline-eager`, `opt`, `opt-eager`, `jit-no-hoist`, `jit-no-borrow`, `jit-no-unboxed`) | agree 500, mismatch 0 |
-| `embed-smoke` (defaults item 8) | `silk check` clean |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` (`embed-smoke` is part of the light check, defaults item 8) | clean, no warnings |
+| `silk test --timeout 900` in `jit` | 95 passed, 0 failed (11 of them new here) |
+| `baseline_scripts.py` on the release shell | 49 scripts at thresholds 1, 5, 60: all agree |
+| differential, 500 programs, every configuration that exists after M0 (`plain`, `observed`, `baseline`, `baseline-eager`, `opt`, `opt-eager`) | agree 500, mismatch 0; 500 programs optimized in `opt` and `opt-eager` |
+
+Before the merge the same check passed on the pre-M0 tree: `silk test` 105 passed, the baseline
+scripts agreed, and the differential over the 16 configurations that existed then agreed on 500
+programs.
 
 Beyond the light check, because nothing in the runtime runs the uncounted pipeline yet:
 
-- **Census** (opt-in `ssa_census_tests`, every function of the eight benchmarks, no feedback,
-  every element site taken as fast-Array only): the uncounted pipeline's result verifies for all
-  362 functions the counted pipeline accepts (Crypto replaced by a second Richards run, see
-  Problems). The counted totals are those of `9ead783`: 936 functions, 362 accepted, 3 rejected.
+- **Census** (opt-in `ssa_census_tests`, every function of the eight benchmarks): the uncounted
+  pipeline's result verifies for all 362 functions the counted pipeline accepts, before and after
+  the merge (Crypto replaced by a second Richards run, see Problems). The counted totals are those
+  of `9ead783`: 936 functions, 362 accepted, 3 rejected.
 - **Real inputs** (a local, uncommitted hook in `x64_lower.lowerEntry` that also ran
-  `pipelineUncounted` and the verifier on every function the optimizer compiled, with feedback,
-  inlining and site shapes): the eight `x20-<bench>.js` at `--jit-opt=2 --jit-threshold=1` on a
-  dev shell, zero verifier failures, all print `done`. The same hook over the differential's 500
-  programs at `--jit-opt=2 --jit-threshold=1`: UEXP. The hook found the two shared-pass bugs
-  above and the multi-latch guard case (decision 5) on its first runs; it is not in the tree.
+  `pipelineUncounted` and the verifier on every function the optimizer compiled, with inlining,
+  site shapes and the sites earlier code left at): the eight `x20-<bench>.js` at
+  `--jit-opt=2 --jit-threshold=1` on a dev shell, zero verifier failures and all print `done`,
+  before and after the merge. The hook over differential programs at
+  `--jit-opt=2 --jit-threshold=1`: UEXP. Its first runs found the two shared-pass bugs above
+  and the multi-latch guard case (decision 5); the hook is not in the tree.
 
 No engine file changed, so neither the interpreter budget nor the struct ledger applies.
 

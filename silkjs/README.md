@@ -14,6 +14,7 @@ products, split the way Node and V8 are:
 | --- | --- | --- |
 | [`modules/engine`](modules/engine) | `silkjs-engine` | The SilkJS Engine: the JavaScript engine, its embedding API and the `silkjs-engine` shell |
 | [`modules/runtime`](modules/runtime) | `silkjs-runtime` | SilkJS, the Node-compatible runtime and its `silkjs` command; depends on the engine by path |
+| [`modules/jit`](modules/jit) | `silkjs-jit` | The optional JIT for Linux x86-64: baseline and optimizing compilers, and the `silkjs-jit-shell` executable in `shell/`; depends on the engine by path, and the engine never imports it ([`docs/jit`](docs/jit)) |
 | [`modules/benchkit`](modules/benchkit) | `benchkit` | The benchmark harness the `bench` tasks of the engine and the runtime are written with |
 | [`modules/pm`](modules/pm) | `pm` | The package manager, in Silk on the Silk standard library; it will run as the runtime's `install`, `add` and related commands |
 
@@ -33,6 +34,7 @@ cd modules/engine
 silk task             # list the engine's tasks
 silk task check       # the correctness gate (needs `silk build --release`)
 silk task bench-octane   # Octane against other engines (modules/engine/bench/README.md)
+silk task differential --count 500   # generated programs under several engine configurations (scripts/differential.py --help)
 
 cd ../runtime
 silk task runtime     # the runtime executable, modules/runtime/build/silkjs

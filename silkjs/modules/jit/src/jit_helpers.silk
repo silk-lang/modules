@@ -578,10 +578,11 @@ pub const GET_ELEM_BORROWED: u32 = 121
 /// get_key(env, frame, object, key, out): an owned value on success; zero on a guard miss.
 pub const GET_KEY: u32 = 122
 
-/// Host callback that allocates a fresh pooled ObjectData cell of `cellBytes` (Cell<ObjectData>
-/// plus an inline tail, or trimmed below it: js_object_allocate.overCellTrim) from the runtime's
-/// own allocator when below the runtime's GC threshold; returns null otherwise.
-pub type AllocCellFn = extern "C" fn(*mut u8, *mut u8, *mut HeapHeader, usize) -> ?*mut HeapHeader
+/// Host callback (hooks, allocator, rt, cellBytes, out, most) that allocates up to most fresh
+/// pooled ObjectData cells of `cellBytes` each (Cell<ObjectData> plus an inline tail, or trimmed
+/// below it: js_object_allocate.overCellTrim) from the runtime's own allocator while below the
+/// runtime's GC threshold, writes them to out[0..n) in the allocator's order, and returns n.
+pub type AllocCellFn = extern "C" fn(*mut u8, *mut u8, *mut HeapHeader, usize, *mut ?*mut HeapHeader, usize) -> usize
 
 /// The layout compiled code reads: offsets below are part of the code ABI.
 pub struct CompiledEnv {
@@ -1543,26 +1544,38 @@ export "C" fn jitCheckConstruct(env: *mut CompiledEnv, descPtr: *mut ConstructDe
   return unsafe validateConstructSimple(env, descPtr, &mut finalOpt)
 }
 
-/// Generic host implementation for `AllocCellFn`: allocates a fresh pooled ObjectData cell of
-/// cellBytes from the runtime's own allocator `A` when `memory.usedBytes() + ObjectData <= mallocGcThreshold`.
-pub unsafe fn allocPooledCell<'m, S: EngineServices, A: Allocator>(
-  hooks: *mut u8, allocator: *mut u8, rt: *mut HeapHeader, cellBytes: usize
-) -> ?*mut HeapHeader {
+/// Generic host implementation for `AllocCellFn`: allocates up to most fresh pooled ObjectData
+/// cells of cellBytes from the runtime's own allocator `A`, each while
+/// `memory.usedBytes() + ObjectData <= mallocGcThreshold`.
+pub unsafe fn allocPooledCells<'m, S: EngineServices, A: Allocator>(
+  hooks: *mut u8, allocator: *mut u8, rt: *mut HeapHeader, cellBytes: usize, out: *mut ?*mut HeapHeader, most: usize
+) -> usize {
   let mut anchor = ()
   let eng = unsafe Pointer.borrowMut<(), Engine<'m, S>>(&mut anchor, unsafe Intrinsic.pointerReinterpret<*mut u8, *mut Engine<'m, S>>(hooks))
   let memory = eng.memory
   let stAnchor = ()
   let threshold = (unsafe HeapCell.payload<RuntimeState, ()>(&stAnchor, rt)).mallocGcThreshold
-  if usize.wrappingAdd(memory.usedBytes(), Layout.of<ObjectData>().bytes) > threshold {
-    return Pointer.null<HeapHeader>()
+  // One test for the whole batch when it fits; else one cell, tested as a single allocation is.
+  let mut count = most
+  if usize.wrappingAdd(memory.usedBytes(), usize.wrappingAdd(Layout.of<ObjectData>().bytes, usize.wrappingMultiply(most, cellBytes))) > threshold {
+    if usize.wrappingAdd(memory.usedBytes(), Layout.of<ObjectData>().bytes) > threshold { return 0 }
+    count = 1
   }
   let mut providerAnchor = ()
   let provider = unsafe Pointer.borrowMut<(), A>(&mut providerAnchor, unsafe Intrinsic.pointerReinterpret<*mut u8, *mut A>(allocator))
-  let allocated = run Effect.result(allocateFreshCellOf(cellBytes)) |> Effect.provideMut<Allocator>(&mut provider)
-  return match move allocated {
-    Result<FreshCell, OutOfMemoryError>.Success { value } => unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(value.node)
-    Result<FreshCell, OutOfMemoryError>.Failure { .. } => Pointer.null<HeapHeader>()
+  let cells = unsafe Pointer.assumeManyMut<?*mut HeapHeader>(out)
+  let mut made: usize = 0
+  while made < count {
+    let allocated = run Effect.result(allocateFreshCellOf(cellBytes)) |> Effect.provideMut<Allocator>(&mut provider)
+    match move allocated {
+      Result<FreshCell, OutOfMemoryError>.Success { value } => {
+        unsafe Pointer.write<?*mut HeapHeader>(unsafe Pointer.atMut<?*mut HeapHeader>(cells, made), unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(value.node))
+      }
+      Result<FreshCell, OutOfMemoryError>.Failure { .. } => { return made }
+    }
+    made = usize.wrappingAdd(made, 1)
   }
+  return made
 }
 
 /// Invokes the host's optional `allocCell` callback to obtain a fresh uninitialized pooled
@@ -1584,7 +1597,59 @@ unsafe fn takePooledCellOf(env: *mut CompiledEnv, rt: *mut HeapHeader, cellBytes
   let hooks = match Pointer.nonNullMut<u8>(hooksOpt) { Option<*mut u8>.Some { value } => value Option<*mut u8>.None => { return Pointer.null<HeapHeader>() } }
   let alloc = match Pointer.nonNullMut<u8>(allocOpt) { Option<*mut u8>.Some { value } => value Option<*mut u8>.None => { return Pointer.null<HeapHeader>() } }
   let callback = unsafe Pointer.read<AllocCellFn>(unsafe Intrinsic.pointerReinterpret<*const ?*const u8, *const AllocCellFn>(Pointer.fromRef(&raw)))
-  return unsafe callback(hooks, alloc, rt, cellBytes)
+  let mut cell = Pointer.null<HeapHeader>()
+  if unsafe callback(hooks, alloc, rt, cellBytes, Pointer.fromMutRef<?*mut HeapHeader>(&mut cell), 1) == 0 { return Pointer.null<HeapHeader>() }
+  return cell
+}
+
+/// Fresh cells a refill parks in an empty spare bin (refillSpareCells).
+const SPARE_REFILL: usize = 4
+
+/// Refills the empty spare bin of small plain cells with inline capacity tail (INLINE_SLOTS or
+/// PAIR_SLOTS) with SPARE_REFILL fresh pooled cells from the host's `allocCell` callback, so the
+/// next allocations of such objects pop a spare cell (allocSpareNewObject) instead of each
+/// making the callback's round trip. The cells park in the allocator's order: the first pops
+/// first. Says whether any were parked.
+@inlineNever
+unsafe fn refillSpareCells(env: *mut CompiledEnv, rt: *mut HeapHeader, tail: usize) -> bool {
+  if tail != shapes.PAIR_SLOTS && tail != shapes.INLINE_SLOTS { return false }
+  let anchor = ()
+  let raw = (unsafe Pointer.borrow<(), CompiledEnv>(&anchor, env)).allocCell
+  if Pointer.isNull<u8>(raw) { return false }
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, rt)
+  let hooksOpt = state.compiled.serviceHooks
+  let allocOpt = state.compiled.serviceAllocator
+  drop state
+  let hooks = match Pointer.nonNullMut<u8>(hooksOpt) { Option<*mut u8>.Some { value } => value Option<*mut u8>.None => { return false } }
+  let alloc = match Pointer.nonNullMut<u8>(allocOpt) { Option<*mut u8>.Some { value } => value Option<*mut u8>.None => { return false } }
+  let bin = match Pointer.nonNullMut<?*mut HeapHeader>(unsafe gc.emptySpareBin(rt, tail, true)) {
+    Option<*mut ?*mut HeapHeader>.Some { value } => value
+    Option<*mut ?*mut HeapHeader>.None => { return false }
+  }
+  let trim = allocation.overCellTrim(tail)
+  let mut cellBytes = HeapCell.headBytes<ObjectData>() - trim
+  if trim == 0 {
+    let mut tailBytes = tail * Layout.of<SlotBits>().bytes
+    let reused = Layout.of<ObjectPayload>().bytes - CONSTRUCT_PAYLOAD_TAG_BYTES
+    if tailBytes > reused { tailBytes = tailBytes - reused } else { tailBytes = 0 }
+    cellBytes = HeapCell.headBytes<ObjectData>() + tailBytes
+  }
+  let callback = unsafe Pointer.read<AllocCellFn>(unsafe Intrinsic.pointerReinterpret<*const ?*const u8, *const AllocCellFn>(Pointer.fromRef(&raw)))
+  let made = unsafe callback(hooks, alloc, rt, cellBytes, bin, SPARE_REFILL)
+  if made == 0 { return false }
+  // A bin pops from its top: reverse so the allocator's first cell is used first.
+  let cells = unsafe Pointer.assumeManyMut<?*mut HeapHeader>(bin)
+  let mut low: usize = 0
+  let mut high = made - 1
+  while low < high {
+    let a = unsafe Pointer.read<?*mut HeapHeader>(unsafe Pointer.atMut<?*mut HeapHeader>(cells, low))
+    unsafe Pointer.write<?*mut HeapHeader>(unsafe Pointer.atMut<?*mut HeapHeader>(cells, low), unsafe Pointer.read<?*mut HeapHeader>(unsafe Pointer.atMut<?*mut HeapHeader>(cells, high)))
+    unsafe Pointer.write<?*mut HeapHeader>(unsafe Pointer.atMut<?*mut HeapHeader>(cells, high), a)
+    low = low + 1
+    high = high - 1
+  }
+  unsafe gc.fillSpareBin(rt, tail, true, made)
+  return true
 }
 
 /// Invokes the host's optional `allocCell` callback to obtain a fresh uninitialized pooled
@@ -1690,6 +1755,11 @@ unsafe fn allocPlainCell(env: *mut CompiledEnv, rt: *mut HeapHeader, final: *mut
   if zeroCount < 240 {
     if let Option<*mut HeapHeader>.Some { value: node } = Pointer.nonNullMut<HeapHeader>(unsafe allocSpareNewObject(rt, final, stores, tail)) {
       return unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(node)
+    }
+    if unsafe refillSpareCells(env, rt, tail) {
+      if let Option<*mut HeapHeader>.Some { value: node } = Pointer.nonNullMut<HeapHeader>(unsafe allocSpareNewObject(rt, final, stores, tail)) {
+        return unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(node)
+      }
     }
     if let Option<*mut HeapHeader>.Some { value: node } = Pointer.nonNullMut<HeapHeader>(unsafe allocPooledNewObject(env, rt, final, stores, tail)) {
       return unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(node)

@@ -1,0 +1,652 @@
+//! Machine code for regexp programs over Latin-1 subjects (silkjs.js_regexp_native).
+//!
+//! The code runs a program as regexp_exec's bytecode matcher does: the same registers (i64,
+//! -1 unset, in the work area), the same undo log of (register, previous value) pairs and
+//! three-word frames, the same order of alternatives. What a one-character step matches comes
+//! from the engine (regexp_exec.latinStep) as a set of the 256 Latin-1 units, so this file
+//! holds no matching rule of its own. Each set gets a bit in a 256-byte table placed after
+//! the code; a step loads the unit and tests its bit.
+//!
+//! Registers while the code runs: r12 the subject's units, r13 their count, r14 the
+//! position, r15 the work area, rbx the undo log's end and rbp the end of its newest frame
+//! (the log's start without one). A frame's words are its resume address, its position and
+//! the previous frame's end | kind (0 for a split, 3 for a greedy run, whose position word
+//! holds the lowest position to resume at in its high half).
+//!
+//! Lookaheads and back references are refused: their programs stay with the bytecode matcher.
+
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.core.ownership { Copy }
+import silk.core.option { Option }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import asm_x64 { Alu, Assembler, Code, Cond, Label, Mem, Reg, Scale, Shift, UnboundLabelError, Width }
+import silkjs.regexp_exec as exec
+import silkjs.regexp_opcodes as op
+import silkjs.regexp_types as types
+import silkjs.js_regexp_native as native
+
+/// Programs with more bytes than this stay with the bytecode matcher.
+const PROGRAM_LIMIT: usize = 32768
+const KIND_STAR: i32 = 3
+
+/// What compile refused, or none.
+pub struct Refusal { pub why: u8 }
+impl Copy for Refusal {}
+pub const REFUSED_NONE: u8 = 0
+pub const REFUSED_SHAPE: u8 = 1
+pub const REFUSED_OPCODE: u8 = 2
+pub const REFUSED_LITERAL: u8 = 3
+pub const REFUSED_CAPTURES: u8 = 4
+
+/// The labels every step's code jumps to.
+struct Exits { backtrack: Label, bottom: Label, nomatch: Label, bail: Label, epilogue: Label, saveChecked: Label, tryAt: Label, pollExit: Label, resume: Label }
+impl Copy for Exits {}
+
+fn u16At(code: &[u8], at: usize) -> usize { return u8.toUsize(code[at]) | usize.shiftLeft(u8.toUsize(code[at + 1]), 8) }
+fn u32At(code: &[u8], at: usize) -> u32 {
+  return u8.toU32(code[at]) | u32.shiftLeft(u8.toU32(code[at + 1]), 8) | u32.shiftLeft(u8.toU32(code[at + 2]), 16) | u32.shiftLeft(u8.toU32(code[at + 3]), 24)
+}
+/// The pc a displacement after `after` names (regexp_exec.branch).
+fn branchTo(after: usize, displacement: u32) -> usize {
+  return usize.wrappingAdd(after, i32.wrappingToUsize(u32.wrappingToI32(displacement)))
+}
+fn reg(index: usize) -> Mem { return Mem.at(Reg.R15, usize.toI32(native.WORK_REGISTERS + index * 8)) }
+fn work(offset: usize) -> Mem { return Mem.at(Reg.R15, usize.toI32(offset)) }
+
+fn members(bits: &[u64; 4]) -> u32 {
+  return u64.countOnes(bits[0]) + u64.countOnes(bits[1]) + u64.countOnes(bits[2]) + u64.countOnes(bits[3])
+}
+fn has(bits: &[u64; 4], unit: usize) -> bool { return u64.bitAnd(u64.shiftRight(bits[usize.shiftRight(unit, 6)], usize.toU64(unit & 63)), 1) != 0 }
+fn firstMember(bits: &[u64; 4]) -> usize {
+  let mut unit: usize = 0
+  while unit < 256 && !has(bits, unit) { unit = unit + 1 }
+  return unit
+}
+fn sameBits(a: &[u64; 4], b: &[u64; 4]) -> bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+/// The sets the code tests and the tables that hold them, eight to a table.
+struct Sets { bits: List<[u64; 4]>, tables: List<Label> }
+impl Sets {
+  /// The index of bits among the sets, added when new.
+  effect fn index(self: &mut Self, a: &mut Assembler, bits: &[u64; 4]) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let mut i: usize = 0
+    while i < self.bits.length() {
+      let known = self.bits.get(i)
+      if sameBits(&known, bits) { return i }
+      i = i + 1
+    }
+    run self.bits.append(bits.*)
+    if (i & 7) == 0 { run self.tables.append(run a.label()) }
+    return i
+  }
+}
+
+/// Code for bytecode, a complete compiler result, or the refusal that keeps it with the
+/// bytecode matcher.
+pub effect fn compile(bytecode: &[u8], refusal: &mut Refusal) -> Option<Code> ! OutOfMemoryError | UnboundLabelError ? &mut Allocator {
+  refusal.why = REFUSED_SHAPE
+  if bytecode.length <= op.RE_HEADER_LEN + 13 || bytecode.length > PROGRAM_LIMIT { return Option<Code>.none() }
+  let base = op.RE_HEADER_LEN
+  let end = base + u32.toUsize(u32At(bytecode, op.RE_HEADER_BYTECODE_LEN))
+  if end > bytecode.length { return Option<Code>.none() }
+  let plan = exec.latinPlan(bytecode)
+  if plan.search == exec.SEARCH_LITERAL { refusal.why = REFUSED_LITERAL return Option<Code>.none() }
+  let captures = u8.toUsize(bytecode[op.RE_HEADER_CAPTURE_COUNT])
+  let registerBase = captures * 2
+  if registerBase > types.INLINE_CAPTURES { refusal.why = REFUSED_CAPTURES return Option<Code>.none() }
+  let live = registerBase + u8.toUsize(bytecode[op.RE_HEADER_REGISTER_COUNT])
+  if live > native.WORK_REGISTER_COUNT { refusal.why = REFUSED_CAPTURES return Option<Code>.none() }
+  let mut first = base + 11
+  if plan.search == exec.SEARCH_STICKY { first = base }
+  // The steps from first to the final match, and every pc code may continue at.
+  let mut starts = List<bool>.make()
+  run starts.appendRepeated(false, end + 1)
+  let mut targets = List<bool>.make()
+  run targets.appendRepeated(false, end + 1)
+  let mut pc = first
+  let mut last = usize.MAX
+  while pc < end {
+    let opcode = bytecode[pc]
+    let length = exec.stepLength(bytecode, pc)
+    if length == 0 || pc + length > end { return Option<Code>.none() }
+    starts.set(pc, true)
+    let next = pc + length
+    if opcode == op.REOP_match { last = pc break }
+    if opcode == op.REOP_lookahead || opcode == op.REOP_negative_lookahead || opcode == op.REOP_lookahead_match || opcode == op.REOP_negative_lookahead_match ||
+      (opcode >= op.REOP_back_reference && opcode <= op.REOP_backward_back_reference_i) {
+      refusal.why = REFUSED_OPCODE
+      return Option<Code>.none()
+    }
+    if opcode == op.REOP_goto || opcode == op.REOP_split_goto_first || opcode == op.REOP_split_next_first {
+      let to = branchTo(next, u32At(bytecode, pc + 1))
+      if to > end { return Option<Code>.none() }
+      targets.set(to, true) targets.set(next, true)
+    } else if opcode == types.REOP_STAR || opcode == types.REOP_PLUS {
+      let to = branchTo(next, u32At(bytecode, pc + 1))
+      if to > end { return Option<Code>.none() }
+      targets.set(to, true) targets.set(next, true)
+      let body = if opcode == types.REOP_STAR { next } else { to }
+      if body >= end || !exec.latinStep(bytecode, body).consumes { refusal.why = REFUSED_OPCODE return Option<Code>.none() }
+    } else if opcode == op.REOP_loop {
+      let to = branchTo(next, u32At(bytecode, pc + 2))
+      if to > end { return Option<Code>.none() }
+      targets.set(to, true) targets.set(next, true)
+    } else if opcode >= op.REOP_loop_split_goto_first && opcode <= op.REOP_loop_check_adv_split_next_first {
+      let to = branchTo(next, u32At(bytecode, pc + 6))
+      if to > end { return Option<Code>.none() }
+      targets.set(to, true) targets.set(next, true)
+    } else if opcode == types.REOP_CLASS || opcode == types.REOP_CLASS_I || (opcode >= op.REOP_char && opcode <= op.REOP_not_space) || (opcode >= op.REOP_range && opcode <= op.REOP_range32_i) {
+      if opcode != op.REOP_any && !exec.latinStep(bytecode, pc).consumes { refusal.why = REFUSED_OPCODE return Option<Code>.none() }
+    } else if !(opcode >= op.REOP_line_start && opcode <= op.REOP_line_end_m) && !(opcode >= op.REOP_save_start && opcode <= op.REOP_set_i32) &&
+      !(opcode >= op.REOP_word_boundary && opcode <= op.REOP_not_word_boundary_i) && opcode != op.REOP_set_char_pos && opcode != op.REOP_check_advance && opcode != op.REOP_prev {
+      refusal.why = REFUSED_OPCODE
+      return Option<Code>.none()
+    }
+    pc = next
+  }
+  if last == usize.MAX { return Option<Code>.none() }
+  // Every jump lands on a step.
+  pc = 0
+  while pc <= end {
+    if targets.get(pc) && !starts.get(pc) && pc != last + 1 { return Option<Code>.none() }
+    pc = pc + 1
+  }
+  refusal.why = REFUSED_NONE
+  let mut a = Assembler.make()
+  let mut labels = List<Label>.make()
+  run labels.reserveExact(end + 1)
+  pc = 0
+  while pc <= end { run labels.append(run a.label()) pc = pc + 1 }
+  let exits = Exits { backtrack: run a.label(), bottom: run a.label(), nomatch: run a.label(), bail: run a.label(), epilogue: run a.label(), saveChecked: run a.label(), tryAt: run a.label(), pollExit: run a.label(), resume: run a.label() }
+  let mut sets = Sets { bits: List<[u64; 4]>.make(), tables: List<Label>.make() }
+
+  // Entry: code(units, count, start, work).
+  run a.push(Reg.Rbp) run a.push(Reg.Rbx) run a.push(Reg.R12) run a.push(Reg.R13) run a.push(Reg.R14) run a.push(Reg.R15)
+  run a.aluImm(Alu.Sub, Width.W64, Reg.Rsp, 8)
+  run a.mov(Width.W64, Reg.R12, Reg.Rdi)
+  run a.mov(Width.W64, Reg.R13, Reg.Rsi)
+  run a.mov(Width.W64, Reg.R14, Reg.Rdx)
+  run a.mov(Width.W64, Reg.R15, Reg.Rcx)
+  run a.store(Width.W64, work(native.WORK_STACK), Reg.Rsp)
+  run a.lea(Width.W64, Reg.Rbp, work(native.WORK_UNDO))
+  run a.mov(Width.W64, Reg.Rbx, Reg.Rbp)
+  // Room for a frame (three words) must remain past the limit.
+  run a.lea(Width.W64, Reg.Rax, work(native.WORK_UNDO + native.UNDO_WORDS * 8 - 24))
+  run a.store(Width.W64, work(native.WORK_LIMIT), Reg.Rax)
+  run a.storeImm(Width.W32, work(native.WORK_POLLS), u32.wrappingToI32(native.POLL_BUDGET))
+  run a.movImmSigned32(Reg.Rax, -1)
+  let mut index: usize = 0
+  while index < live { run a.store(Width.W64, reg(index), Reg.Rax) index = index + 1 }
+  if plan.search == exec.SEARCH_PREFIX {
+    if plan.initialSkip {
+      run skip(&mut a, &mut sets, &plan.bits)
+      run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+      run a.jcc(Cond.AboveOrEqual, exits.nomatch)
+    }
+    a.bind(exits.tryAt)
+    run a.store(Width.W64, work(native.WORK_NEXT), Reg.R14)
+  } else if plan.search == exec.SEARCH_ANCHORED {
+    run a.test(Width.W64, Reg.R14, Reg.R14)
+    run a.jcc(Cond.NotEqual, exits.nomatch)
+  }
+  run a.jmp(labels.get(first))
+
+  // The steps.
+  pc = first
+  while pc <= last {
+    if !starts.get(pc) { pc = pc + 1 continue }
+    a.bind(labels.get(pc))
+    let opcode = bytecode[pc]
+    let length = exec.stepLength(bytecode, pc)
+    let next = pc + length
+    if opcode == op.REOP_char {
+      // A run of chars that nothing jumps into inside: one bounds test for the run.
+      let mut count: usize = 1
+      while pc + count * 3 < last && bytecode[pc + count * 3] == op.REOP_char && !targets.get(pc + count * 3) { count = count + 1 }
+      run a.lea(Width.W64, Reg.Rax, Mem.at(Reg.R14, usize.toI32(count)))
+      run a.alu(Alu.Cmp, Width.W64, Reg.Rax, Reg.R13)
+      run a.jcc(Cond.Above, exits.backtrack)
+      let mut k: usize = 0
+      while k < count {
+        let unit = u16At(bytecode, pc + k * 3 + 1)
+        if unit > 255 { run a.jmp(exits.backtrack) }
+        else {
+          run a.cmp8MemImm(Mem.indexed(Reg.R12, Reg.R14, Scale.One, usize.toI32(k)), usize.toU8(unit))
+          run a.jcc(Cond.NotEqual, exits.backtrack)
+        }
+        k = k + 1
+      }
+      run a.mov(Width.W64, Reg.R14, Reg.Rax)
+      // The run's other steps get no code: nothing jumps to them.
+      let mut skipped: usize = 1
+      while skipped < count { starts.set(pc + skipped * 3, false) skipped = skipped + 1 }
+    } else if opcode == types.REOP_CLASS || opcode == types.REOP_CLASS_I || (opcode >= op.REOP_char_i && opcode <= op.REOP_not_space) || (opcode >= op.REOP_range && opcode <= op.REOP_range32_i) {
+      let step = exec.latinStep(bytecode, pc)
+      run oneUnit(&mut a, &mut sets, &step.bits, exits)
+    } else if opcode == op.REOP_line_start {
+      run a.test(Width.W64, Reg.R14, Reg.R14)
+      run a.jcc(Cond.NotEqual, exits.backtrack)
+    } else if opcode == op.REOP_line_end {
+      run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+      run a.jcc(Cond.NotEqual, exits.backtrack)
+    } else if opcode == op.REOP_line_start_m || opcode == op.REOP_line_end_m {
+      let done = run a.label()
+      let mut at: i32 = 0
+      if opcode == op.REOP_line_start_m {
+        run a.test(Width.W64, Reg.R14, Reg.R14)
+        at = -1
+      } else { run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13) }
+      run a.jcc(Cond.Equal, done)
+      run a.loadZero8(Reg.Rax, Mem.indexed(Reg.R12, Reg.R14, Scale.One, at))
+      run a.cmp8Imm(Reg.Rax, 10)
+      run a.jcc(Cond.Equal, done)
+      run a.cmp8Imm(Reg.Rax, 13)
+      run a.jcc(Cond.NotEqual, exits.backtrack)
+      a.bind(done)
+    } else if opcode == op.REOP_goto {
+      run poll(&mut a, exits)
+      run a.jmp(labels.get(branchTo(next, u32At(bytecode, pc + 1))))
+    } else if opcode == op.REOP_split_goto_first {
+      run pushFrame(&mut a, labels.get(next), exits)
+      run a.jmp(labels.get(branchTo(next, u32At(bytecode, pc + 1))))
+    } else if opcode == op.REOP_split_next_first {
+      run pushFrame(&mut a, labels.get(branchTo(next, u32At(bytecode, pc + 1))), exits)
+    } else if opcode == op.REOP_match {
+      let mut slot: usize = 0
+      while slot < registerBase {
+        run a.load(Width.W32, Reg.Rax, reg(slot))
+        run a.store(Width.W32, work(native.WORK_CAPTURES + slot * 4), Reg.Rax)
+        slot = slot + 1
+      }
+      run a.movImm32(Reg.Rax, u64.wrappingToU32(native.FOUND))
+      run a.jmp(exits.epilogue)
+    } else if opcode == op.REOP_save_start || opcode == op.REOP_save_end {
+      let mut slot = u8.toUsize(bytecode[pc + 1]) * 2
+      if opcode == op.REOP_save_end { slot = slot + 1 }
+      run save(&mut a, slot, false, exits)
+    } else if opcode == op.REOP_save_reset {
+      let mut slot = u8.toUsize(bytecode[pc + 1]) * 2
+      let stop = (u8.toUsize(bytecode[pc + 2]) + 1) * 2
+      while slot < stop { run save(&mut a, slot, true, exits) slot = slot + 1 }
+    } else if opcode == op.REOP_set_i32 {
+      run a.movImm32(Reg.Rcx, usize.toU32(registerBase + u8.toUsize(bytecode[pc + 1])))
+      run a.movImm32(Reg.Rdx, u32At(bytecode, pc + 2))
+      run a.call(exits.saveChecked)
+    } else if opcode == op.REOP_set_char_pos {
+      run a.movImm32(Reg.Rcx, usize.toU32(registerBase + u8.toUsize(bytecode[pc + 1])))
+      run a.mov(Width.W64, Reg.Rdx, Reg.R14)
+      run a.call(exits.saveChecked)
+    } else if opcode == op.REOP_check_advance {
+      run a.aluLoad(Alu.Cmp, Width.W64, Reg.R14, reg(registerBase + u8.toUsize(bytecode[pc + 1])))
+      run a.jcc(Cond.Equal, exits.backtrack)
+    } else if opcode == op.REOP_loop {
+      let slot = registerBase + u8.toUsize(bytecode[pc + 1])
+      run a.movImm32(Reg.Rcx, usize.toU32(slot))
+      run a.load(Width.W32, Reg.Rdx, reg(slot))
+      run a.aluImm(Alu.Sub, Width.W32, Reg.Rdx, 1)
+      run a.call(exits.saveChecked)
+      run a.test(Width.W32, Reg.Rdx, Reg.Rdx)
+      run a.jcc(Cond.Equal, labels.get(next))
+      run poll(&mut a, exits)
+      run a.jmp(labels.get(branchTo(next, u32At(bytecode, pc + 2))))
+    } else if opcode >= op.REOP_loop_split_goto_first && opcode <= op.REOP_loop_check_adv_split_next_first {
+      let slot = registerBase + u8.toUsize(bytecode[pc + 1])
+      let limit = u32At(bytecode, pc + 2)
+      let to = branchTo(next, u32At(bytecode, pc + 6))
+      run a.movImm32(Reg.Rcx, usize.toU32(slot))
+      run a.load(Width.W32, Reg.Rdx, reg(slot))
+      run a.aluImm(Alu.Sub, Width.W32, Reg.Rdx, 1)
+      run a.call(exits.saveChecked)
+      let within = run a.label()
+      run a.aluImm(Alu.Cmp, Width.W32, Reg.Rdx, u32.wrappingToI32(limit))
+      run a.jcc(Cond.BelowOrEqual, within)
+      run poll(&mut a, exits)
+      run a.jmp(labels.get(to))
+      a.bind(within)
+      if opcode == op.REOP_loop_check_adv_split_goto_first || opcode == op.REOP_loop_check_adv_split_next_first {
+        let advanced = run a.label()
+        run a.jcc(Cond.Equal, advanced)
+        run a.aluLoad(Alu.Cmp, Width.W64, Reg.R14, reg(slot + 1))
+        run a.jcc(Cond.Equal, exits.backtrack)
+        a.bind(advanced)
+      }
+      run a.test(Width.W32, Reg.Rdx, Reg.Rdx)
+      run a.jcc(Cond.Equal, labels.get(next))
+      if opcode == op.REOP_loop_split_goto_first || opcode == op.REOP_loop_check_adv_split_goto_first {
+        run pushFrame(&mut a, labels.get(next), exits)
+        run a.jmp(labels.get(to))
+      } else {
+        run pushFrame(&mut a, labels.get(to), exits)
+        run a.jmp(labels.get(next))
+      }
+    } else if opcode >= op.REOP_word_boundary && opcode <= op.REOP_not_word_boundary_i {
+      let units = exec.latinWordUnits()
+      let set = run sets.index(&mut a, &units)
+      let noBefore = run a.label()
+      let noAfter = run a.label()
+      run a.alu(Alu.Xor, Width.W32, Reg.Rcx, Reg.Rcx)
+      run a.alu(Alu.Xor, Width.W32, Reg.Rsi, Reg.Rsi)
+      run a.leaLabel(Reg.Rdx, sets.tables.get(usize.shiftRight(set, 3)))
+      run a.test(Width.W64, Reg.R14, Reg.R14)
+      run a.jcc(Cond.Equal, noBefore)
+      run a.loadZero8(Reg.Rax, Mem.indexed(Reg.R12, Reg.R14, Scale.One, -1))
+      run a.test8MemImm(Mem.indexed(Reg.Rdx, Reg.Rax, Scale.One, 0), u8.shiftLeft(1, usize.toU8(set & 7)))
+      run a.setcc(Cond.NotEqual, Reg.Rcx)
+      a.bind(noBefore)
+      run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+      run a.jcc(Cond.AboveOrEqual, noAfter)
+      run a.loadZero8(Reg.Rax, Mem.indexed(Reg.R12, Reg.R14, Scale.One, 0))
+      run a.test8MemImm(Mem.indexed(Reg.Rdx, Reg.Rax, Scale.One, 0), u8.shiftLeft(1, usize.toU8(set & 7)))
+      run a.setcc(Cond.NotEqual, Reg.Rsi)
+      a.bind(noAfter)
+      run a.alu(Alu.Cmp, Width.W32, Reg.Rcx, Reg.Rsi)
+      // A boundary is where the two sides differ.
+      if opcode == op.REOP_word_boundary || opcode == op.REOP_word_boundary_i { run a.jcc(Cond.Equal, exits.backtrack) }
+      else { run a.jcc(Cond.NotEqual, exits.backtrack) }
+    } else if opcode == op.REOP_prev {
+      run a.test(Width.W64, Reg.R14, Reg.R14)
+      run a.jcc(Cond.Equal, exits.backtrack)
+      run a.aluImm(Alu.Sub, Width.W64, Reg.R14, 1)
+    } else if opcode == types.REOP_STAR || opcode == types.REOP_PLUS {
+      let to = branchTo(next, u32At(bytecode, pc + 1))
+      let body = if opcode == types.REOP_STAR { next } else { to }
+      let resume = if opcode == types.REOP_STAR { to } else { next }
+      run a.mov(Width.W64, Reg.Rcx, Reg.R14)
+      let step = exec.latinStep(bytecode, body)
+      run greedy(&mut a, &mut sets, &step.bits)
+      // One frame for the whole run, when it took a unit: backtracking resumes after it one
+      // position lower each time, down to where the run began.
+      run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.Rcx)
+      run a.jcc(Cond.Equal, labels.get(resume))
+      run room(&mut a, exits)
+      run a.leaLabel(Reg.Rax, labels.get(resume))
+      run a.store(Width.W64, Mem.at(Reg.Rbx, 0), Reg.Rax)
+      run a.mov(Width.W64, Reg.Rax, Reg.Rcx)
+      run a.shiftImm(Shift.Shl, Width.W64, Reg.Rax, 32)
+      run a.lea(Width.W64, Reg.Rsi, Mem.at(Reg.R14, -1))
+      run a.alu(Alu.Or, Width.W64, Reg.Rax, Reg.Rsi)
+      run a.store(Width.W64, Mem.at(Reg.Rbx, 8), Reg.Rax)
+      run a.lea(Width.W64, Reg.Rax, Mem.at(Reg.Rbp, KIND_STAR))
+      run a.store(Width.W64, Mem.at(Reg.Rbx, 16), Reg.Rax)
+      run a.aluImm(Alu.Add, Width.W64, Reg.Rbx, 24)
+      run a.mov(Width.W64, Reg.Rbp, Reg.Rbx)
+      run a.jmp(labels.get(resume))
+    } else {
+      Intrinsic.trap("regexp_native: a step the scan did not refuse")
+    }
+    pc = next
+  }
+
+  // Backtracking: undo to the newest frame, then resume at it.
+  a.bind(exits.backtrack)
+  let frames = run a.label()
+  let undo = run a.label()
+  let star = run a.label()
+  let pop = run a.label()
+  run a.alu(Alu.Cmp, Width.W64, Reg.Rbx, Reg.Rbp)
+  run a.jcc(Cond.BelowOrEqual, frames)
+  a.bind(undo)
+  run a.aluImm(Alu.Sub, Width.W64, Reg.Rbx, 16)
+  run a.load(Width.W64, Reg.Rcx, Mem.at(Reg.Rbx, 0))
+  run a.load(Width.W64, Reg.Rax, Mem.at(Reg.Rbx, 8))
+  run a.store(Width.W64, Mem.indexed(Reg.R15, Reg.Rcx, Scale.Eight, usize.toI32(native.WORK_REGISTERS)), Reg.Rax)
+  run a.alu(Alu.Cmp, Width.W64, Reg.Rbx, Reg.Rbp)
+  run a.jcc(Cond.Above, undo)
+  a.bind(frames)
+  run a.lea(Width.W64, Reg.Rax, work(native.WORK_UNDO))
+  run a.alu(Alu.Cmp, Width.W64, Reg.Rbp, Reg.Rax)
+  run a.jcc(Cond.Equal, exits.bottom)
+  run a.load(Width.W64, Reg.Rcx, Mem.at(Reg.Rbp, -8))
+  run a.testImm(Width.W32, Reg.Rcx, 3)
+  run a.jcc(Cond.NotEqual, star)
+  run a.load(Width.W64, Reg.R14, Mem.at(Reg.Rbp, -16))
+  a.bind(pop)
+  run a.load(Width.W64, Reg.Rdx, Mem.at(Reg.Rbp, -24))
+  run a.lea(Width.W64, Reg.Rbx, Mem.at(Reg.Rbp, -24))
+  run a.aluImm(Alu.And, Width.W64, Reg.Rcx, -4)
+  run a.mov(Width.W64, Reg.Rbp, Reg.Rcx)
+  run poll(&mut a, exits)
+  run a.jmpReg(Reg.Rdx)
+  // A greedy run's frame: resume at its position, keeping the frame for the next lower one
+  // while that is not below where the run began.
+  a.bind(star)
+  run a.load(Width.W64, Reg.Rax, Mem.at(Reg.Rbp, -16))
+  run a.mov(Width.W32, Reg.R14, Reg.Rax)
+  run a.shiftImm(Shift.Shr, Width.W64, Reg.Rax, 32)
+  run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.Rax)
+  run a.jcc(Cond.BelowOrEqual, pop)
+  run a.aluStoreImm(Alu.Sub, Width.W64, Mem.at(Reg.Rbp, -16), 1)
+  run a.load(Width.W64, Reg.Rdx, Mem.at(Reg.Rbp, -24))
+  run poll(&mut a, exits)
+  run a.jmpReg(Reg.Rdx)
+
+  // No frame left: the search moves on to the next position, or there is no match.
+  a.bind(exits.bottom)
+  if plan.search == exec.SEARCH_PREFIX {
+    run a.load(Width.W64, Reg.R14, work(native.WORK_NEXT))
+    run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+    run a.jcc(Cond.AboveOrEqual, exits.nomatch)
+    run a.aluImm(Alu.Add, Width.W64, Reg.R14, 1)
+    if plan.skips {
+      if plan.skipToEnd { run a.mov(Width.W64, Reg.R14, Reg.R13) }
+      else { run skip(&mut a, &mut sets, &plan.bits) }
+    }
+    run poll(&mut a, exits)
+    run a.jmp(exits.tryAt)
+  } else { run a.jmp(exits.nomatch) }
+
+  // save with check (rcx the register, rdx the value; keeps both, uses rax and rsi): logs
+  // the previous value unless the newest frame's log already holds one for the register.
+  a.bind(exits.saveChecked)
+  let scan = run a.label()
+  let log = run a.label()
+  let store = run a.label()
+  let same = run a.label()
+  run a.load(Width.W64, Reg.Rax, Mem.indexed(Reg.R15, Reg.Rcx, Scale.Eight, usize.toI32(native.WORK_REGISTERS)))
+  run a.alu(Alu.Cmp, Width.W64, Reg.Rax, Reg.Rdx)
+  run a.jcc(Cond.Equal, same)
+  run a.mov(Width.W64, Reg.Rsi, Reg.Rbx)
+  a.bind(scan)
+  run a.alu(Alu.Cmp, Width.W64, Reg.Rsi, Reg.Rbp)
+  run a.jcc(Cond.BelowOrEqual, log)
+  run a.aluImm(Alu.Sub, Width.W64, Reg.Rsi, 16)
+  run a.aluLoad(Alu.Cmp, Width.W64, Reg.Rcx, Mem.at(Reg.Rsi, 0))
+  run a.jcc(Cond.NotEqual, scan)
+  run a.jmp(store)
+  a.bind(log)
+  run room(&mut a, exits)
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 0), Reg.Rcx)
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 8), Reg.Rax)
+  run a.aluImm(Alu.Add, Width.W64, Reg.Rbx, 16)
+  a.bind(store)
+  run a.store(Width.W64, Mem.indexed(Reg.R15, Reg.Rcx, Scale.Eight, usize.toI32(native.WORK_REGISTERS)), Reg.Rdx)
+  a.bind(same)
+  run a.ret()
+
+  // A stop for polling (rax the address to go on at) and the stub that goes on (resume(work)).
+  a.bind(exits.pollExit)
+  run a.store(Width.W64, work(native.WORK_RESUME), Reg.Rax)
+  let mut saved: usize = 0
+  while saved < SAVED_REGS { run a.store(Width.W64, work(native.WORK_SAVED + saved * 8), savedReg(saved)) saved = saved + 1 }
+  run a.leaLabel(Reg.Rax, exits.resume)
+  run a.store(Width.W64, work(native.WORK_ENTRY), Reg.Rax)
+  run a.movImm32(Reg.Rax, u64.wrappingToU32(native.POLLED))
+  run a.jmp(exits.epilogue)
+  a.bind(exits.resume)
+  run a.push(Reg.Rbp) run a.push(Reg.Rbx) run a.push(Reg.R12) run a.push(Reg.R13) run a.push(Reg.R14) run a.push(Reg.R15)
+  run a.aluImm(Alu.Sub, Width.W64, Reg.Rsp, 8)
+  run a.mov(Width.W64, Reg.R15, Reg.Rdi)
+  run a.store(Width.W64, work(native.WORK_STACK), Reg.Rsp)
+  saved = 0
+  while saved < SAVED_REGS { run a.load(Width.W64, savedReg(saved), work(native.WORK_SAVED + saved * 8)) saved = saved + 1 }
+  run a.storeImm(Width.W32, work(native.WORK_POLLS), u32.wrappingToI32(native.POLL_BUDGET))
+  run a.jmpMem(work(native.WORK_RESUME))
+
+  a.bind(exits.nomatch)
+  run a.alu(Alu.Xor, Width.W32, Reg.Rax, Reg.Rax)
+  run a.jmp(exits.epilogue)
+  a.bind(exits.bail)
+  run a.movImm32(Reg.Rax, u64.wrappingToU32(native.BAIL))
+  a.bind(exits.epilogue)
+  run a.load(Width.W64, Reg.Rsp, work(native.WORK_STACK))
+  run a.aluImm(Alu.Add, Width.W64, Reg.Rsp, 8)
+  run a.pop(Reg.R15) run a.pop(Reg.R14) run a.pop(Reg.R13) run a.pop(Reg.R12) run a.pop(Reg.Rbx) run a.pop(Reg.Rbp)
+  run a.ret()
+
+  // The tables: byte u of table t has bit j when unit u is in set 8t + j.
+  let mut table: usize = 0
+  while table < sets.tables.length() {
+    a.bind(sets.tables.get(table))
+    let mut words = List<u32>.make()
+    run words.reserveExact(64)
+    let mut quad: usize = 0
+    while quad < 64 {
+      let mut word: u32 = 0
+      let mut byte: usize = 0
+      while byte < 4 {
+        let unit = quad * 4 + byte
+        let mut bitsOf: u32 = 0
+        let mut j: usize = 0
+        while j < 8 && table * 8 + j < sets.bits.length() {
+          let member = sets.bits.get(table * 8 + j)
+          if has(&member, unit) { bitsOf = bitsOf | u32.shiftLeft(1, usize.toU32(j)) }
+          j = j + 1
+        }
+        word = word | u32.shiftLeft(bitsOf, usize.toU32(byte * 8))
+        byte = byte + 1
+      }
+      run words.append(word)
+      quad = quad + 1
+    }
+    run a.data32s(words.asSlice())
+    table = table + 1
+  }
+  return Option<Code>.some(run a.finish())
+}
+
+/// Bails out when the log has no room for a frame.
+effect fn room(a: &mut Assembler, exits: Exits) -> () ! OutOfMemoryError ? &mut Allocator {
+  run a.aluLoad(Alu.Cmp, Width.W64, Reg.Rbx, work(native.WORK_LIMIT))
+  run a.jcc(Cond.Above, exits.bail)
+}
+
+/// Counts a poll; when the budget is spent, stops for interrupts to be polled and goes on
+/// after it (rax is free here; rcx, rdx and rsi are kept).
+effect fn poll(a: &mut Assembler, exits: Exits) -> () ! OutOfMemoryError ? &mut Allocator {
+  let next = run a.label()
+  run a.aluStoreImm(Alu.Sub, Width.W32, work(native.WORK_POLLS), 1)
+  run a.jcc(Cond.NotEqual, next)
+  run a.leaLabel(Reg.Rax, next)
+  run a.jmp(exits.pollExit)
+  a.bind(next)
+}
+
+/// The registers a stop for polling keeps, in the order of WORK_SAVED's words.
+fn savedReg(index: usize) -> Reg {
+  if index == 0 { return Reg.R12 }
+  if index == 1 { return Reg.R13 }
+  if index == 2 { return Reg.R14 }
+  if index == 3 { return Reg.Rbx }
+  if index == 4 { return Reg.Rbp }
+  if index == 5 { return Reg.Rcx }
+  if index == 6 { return Reg.Rdx }
+  return Reg.Rsi
+}
+const SAVED_REGS: usize = 8
+
+/// Pushes a split frame that resumes at resume with the current position.
+effect fn pushFrame(a: &mut Assembler, resume: Label, exits: Exits) -> () ! OutOfMemoryError ? &mut Allocator {
+  run room(&mut a, exits)
+  run a.leaLabel(Reg.Rax, resume)
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 0), Reg.Rax)
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 8), Reg.R14)
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 16), Reg.Rbp)
+  run a.aluImm(Alu.Add, Width.W64, Reg.Rbx, 24)
+  run a.mov(Width.W64, Reg.Rbp, Reg.Rbx)
+}
+
+/// save without check: the position (or -1 when unset) into register slot, logging the
+/// previous value when it differs.
+effect fn save(a: &mut Assembler, slot: usize, unset: bool, exits: Exits) -> () ! OutOfMemoryError ? &mut Allocator {
+  let same = run a.label()
+  run a.load(Width.W64, Reg.Rax, reg(slot))
+  if unset { run a.aluImm(Alu.Cmp, Width.W64, Reg.Rax, -1) } else { run a.alu(Alu.Cmp, Width.W64, Reg.Rax, Reg.R14) }
+  run a.jcc(Cond.Equal, same)
+  run room(&mut a, exits)
+  run a.storeImm(Width.W64, Mem.at(Reg.Rbx, 0), usize.toI32(slot))
+  run a.store(Width.W64, Mem.at(Reg.Rbx, 8), Reg.Rax)
+  run a.aluImm(Alu.Add, Width.W64, Reg.Rbx, 16)
+  if unset { run a.storeImm(Width.W64, reg(slot), -1) } else { run a.store(Width.W64, reg(slot), Reg.R14) }
+  a.bind(same)
+}
+
+/// One unit of bits at the position, or backtracking.
+effect fn oneUnit(a: &mut Assembler, sets: &mut Sets, bits: &[u64; 4], exits: Exits) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = members(bits)
+  if count == 0 { run a.jmp(exits.backtrack) return () }
+  run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+  run a.jcc(Cond.AboveOrEqual, exits.backtrack)
+  if count == 1 {
+    run a.cmp8MemImm(Mem.indexed(Reg.R12, Reg.R14, Scale.One, 0), usize.toU8(firstMember(bits)))
+    run a.jcc(Cond.NotEqual, exits.backtrack)
+  } else if count < 256 {
+    let set = run sets.index(&mut a, bits)
+    run a.loadZero8(Reg.Rax, Mem.indexed(Reg.R12, Reg.R14, Scale.One, 0))
+    run a.leaLabel(Reg.Rdx, sets.tables.get(usize.shiftRight(set, 3)))
+    run a.test8MemImm(Mem.indexed(Reg.Rdx, Reg.Rax, Scale.One, 0), u8.shiftLeft(1, usize.toU8(set & 7)))
+    run a.jcc(Cond.Equal, exits.backtrack)
+  }
+  run a.aluImm(Alu.Add, Width.W64, Reg.R14, 1)
+}
+
+/// Moves the position past every unit of bits from it on (uses rax and rdx).
+effect fn greedy(a: &mut Assembler, sets: &mut Sets, bits: &[u64; 4]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run scan(&mut a, &mut sets, bits, true)
+}
+
+/// Moves the position to the first unit of bits from it on, or the end (uses rax and rdx).
+effect fn skip(a: &mut Assembler, sets: &mut Sets, bits: &[u64; 4]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run scan(&mut a, &mut sets, bits, false)
+}
+
+/// Moves the position while its unit is in bits (inside) or not in them.
+effect fn scan(a: &mut Assembler, sets: &mut Sets, bits: &[u64; 4], inside: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = members(bits)
+  if (inside && count == 256) || (!inside && count == 0) { run a.mov(Width.W64, Reg.R14, Reg.R13) return () }
+  if (inside && count == 0) || (!inside && count == 256) { return () }
+  let top = run a.label()
+  let done = run a.label()
+  let mut set: usize = 0
+  if count != 1 {
+    set = run sets.index(&mut a, bits)
+    run a.leaLabel(Reg.Rdx, sets.tables.get(usize.shiftRight(set, 3)))
+  }
+  a.bind(top)
+  run a.alu(Alu.Cmp, Width.W64, Reg.R14, Reg.R13)
+  run a.jcc(Cond.AboveOrEqual, done)
+  if count == 1 {
+    run a.cmp8MemImm(Mem.indexed(Reg.R12, Reg.R14, Scale.One, 0), usize.toU8(firstMember(bits)))
+    run a.jcc(if inside { Cond.NotEqual } else { Cond.Equal }, done)
+  } else {
+    run a.loadZero8(Reg.Rax, Mem.indexed(Reg.R12, Reg.R14, Scale.One, 0))
+    run a.test8MemImm(Mem.indexed(Reg.Rdx, Reg.Rax, Scale.One, 0), u8.shiftLeft(1, usize.toU8(set & 7)))
+    run a.jcc(if inside { Cond.Equal } else { Cond.NotEqual }, done)
+  }
+  run a.aluImm(Alu.Add, Width.W64, Reg.R14, 1)
+  run a.jmp(top)
+  a.bind(done)
+}
+
+/// A refusal's name, for --jit-dump.
+pub fn refusalName(why: u8) -> &'static [u8] {
+  if why == REFUSED_SHAPE { return b"program shape" }
+  if why == REFUSED_OPCODE { return b"lookahead, back reference or unknown step" }
+  if why == REFUSED_LITERAL { return b"literal program" }
+  if why == REFUSED_CAPTURES { return b"too many captures or registers" }
+  return b"none"
+}

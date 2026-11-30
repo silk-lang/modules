@@ -1,0 +1,277 @@
+//! Native code for hot regexps. An embedder that compiles regexp bytecode to machine code
+//! lends the runtime a table (CompiledTable.regexps) and two hooks: compile, which turns a
+//! program into code or refuses it, and discard, which frees code an entry lets go of. Latin-1
+//! matches then run the code once a program has run COMPILE_AFTER times; the bytecode matcher
+//! (regexp_exec) runs the rest, and whenever the code bails out. The compiler learns what a
+//! program's steps match from regexp_exec (latinPlan, latinStep, stepLength, latinWordUnits),
+//! so the matching rules stay in one place.
+//!
+//! The code's calling convention (Code): the subject's units, their count, the start and the
+//! work area (WORK_*). It returns MISS, FOUND with the capture offsets as i32 at
+//! WORK_CAPTURES, BAIL: the undo log outgrew the work area, and the bytecode matcher runs
+//! the match again from the start (matching has no side effects), growing its log as it
+//! does; or POLLED after POLL_BUDGET polls, which the caller answers by polling interrupts
+//! and going on (resume8).
+
+import silk.mem.allocator { Allocator }
+import silk.mem.pointer { Pointer }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import js_heap { HeapCell, HeapHeader }
+import js_value { ValueBits }
+import js_core_types { RuntimeState, RegExpNative }
+import js_gc { HeapHooks }
+import js_gc as gc
+import regexp_types { Captures }
+
+/// Code's results.
+pub const MISS: u64 = 0
+pub const FOUND: u64 = 1
+pub const BAIL: u64 = 2
+/// The poll budget ran out: the code saved where it was in the work area, and the stub at
+/// WORK_ENTRY (Resume) goes on from there once interrupts have been polled.
+pub const POLLED: u64 = 3
+
+/// match8's answers besides a match (1) or none (0).
+pub const UNHANDLED: u8 = 2
+/// With CompiledTable.regexpCheck: the code ran and left its result in the work area for
+/// verify; the bytecode matcher runs too.
+pub const CHECKING: u8 = 3
+/// The code stopped to let interrupts be polled: the caller polls, and resume8 goes on.
+pub const POLLING: u8 = 4
+
+/// The work area (CompiledTable.regexpWork), WORK_BYTES, 16-byte aligned. Registers are i64
+/// (-1 unset) as the bytecode matcher keeps them: capture offsets, then the program's own.
+pub const WORK_REGISTERS: usize = 0
+pub const WORK_REGISTER_COUNT: usize = 512
+/// i32 offsets of a match's captures (at most INLINE_CAPTURES of them).
+pub const WORK_CAPTURES: usize = 4096
+/// Words the code keeps for itself: the next start to try, the poll budget left, the undo
+/// log's limit, the stack pointer to return with, and the last result (for verify).
+pub const WORK_NEXT: usize = 4224
+pub const WORK_POLLS: usize = 4232
+pub const WORK_LIMIT: usize = 4240
+pub const WORK_STACK: usize = 4248
+pub const WORK_RESULT: usize = 4256
+/// Where a stop for polling left off (POLLED): the stub that goes on, the address it goes
+/// on at, and the registers it restores.
+pub const WORK_ENTRY: usize = 4264
+pub const WORK_RESUME: usize = 4272
+pub const WORK_SAVED: usize = 4280
+/// The undo log: (register, previous value) pairs and three-word frames (resume address,
+/// position, the previous frame's end | kind), as regexp_exec.Machine keeps them.
+pub const WORK_UNDO: usize = 4352
+pub const UNDO_WORDS: usize = 16384
+pub const WORK_BYTES: usize = 4352 + 16384 * 8
+/// Polls (taken gotos and loops, and resumes from backtracking) between stops for polling
+/// interrupts, as the bytecode matcher counts them.
+pub const POLL_BUDGET: u32 = 10000
+
+/// compile(env, bytecode, length): the program's code, or null when it is refused.
+pub type Compile = extern "C" fn(?*mut u8, ?[*]const u8, usize) -> ?*const u8
+/// discard(env, code): code that no entry runs any more.
+pub type Discard = extern "C" fn(?*mut u8, ?*const u8) -> ()
+/// code(units, count, start, work): MISS, FOUND, BAIL or POLLED.
+pub type Code = extern "C" fn(?[*]const u8, usize, usize, ?*mut u8) -> u64
+/// resume(work): Code's answer for a match that stopped with POLLED.
+pub type Resume = extern "C" fn(?*mut u8) -> u64
+
+/// Matches of a program, counted from its first, before it is compiled (the default; an
+/// embedder can lend another count).
+pub const COMPILE_AFTER: u32 = 3
+
+/// Lends the runtime capacity entries (a power of two, at least 2) for regexp code and the
+/// hooks that make and free it; null storage takes it all back. after is the count of
+/// matches before a compile (0: COMPILE_AFTER). check runs both matchers on every match the
+/// code answers and traps when they differ.
+pub unsafe fn setCompiler(runtime: *mut HeapHeader, storage: ?*mut RegExpNative, capacity: usize, compile: ?*const u8, discard: ?*const u8, env: ?*mut u8, work: ?*mut u8, after: u32, check: bool) -> () {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  if Pointer.isNull<RegExpNative>(storage) || capacity < 2 {
+    state.compiled.regexps = Pointer.null<RegExpNative>()
+    state.compiled.regexpMask = 0
+    return ()
+  }
+  state.compiled.regexps = storage
+  state.compiled.regexpMask = capacity - 1
+  state.compiled.regexpCompile = compile
+  state.compiled.regexpDiscard = discard
+  state.compiled.regexpEnv = env
+  state.compiled.regexpWork = work
+  state.compiled.regexpAfter = if after == 0 { COMPILE_AFTER } else { after }
+  state.compiled.regexpCheck = check
+}
+
+/// The first of the two entries bytecode may be in.
+@inlineAlways
+fn pairOf(mask: usize, cell: *mut HeapHeader) -> usize {
+  let address = Pointer.address<HeapHeader>(cell)
+  return usize.bitAnd(usize.bitXor(usize.shiftRight(address, 4), usize.shiftRight(address, 13)), usize.bitAnd(mask, usize.bitNot(1)))
+}
+
+@inlineAlways
+unsafe fn entryAt(table: ?*mut RegExpNative, index: usize) -> *mut RegExpNative {
+  return unsafe Pointer.atMut<RegExpNative>(unsafe Pointer.assumeManyMut<RegExpNative>(unsafe Intrinsic.pointerRequalify<?*mut RegExpNative, *mut RegExpNative>(table)), index)
+}
+
+/// A Latin-1 match of the program cell (a string whose text is code) in text from start by
+/// native code: 1 with the offsets in out, 0 without a match (out unchanged), UNHANDLED
+/// when the bytecode matcher must answer, or CHECKING (see CompiledTable.regexpCheck).
+@inlineAlways
+pub effect fn match8<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader, cell: *mut HeapHeader, code: &[u8], text: &[u8], start: usize, out: &mut Captures) -> u8 ? &mut Allocator {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = state.compiled.regexps
+  if Pointer.isNull<RegExpNative>(table) { return UNHANDLED }
+  let index = pairOf(state.compiled.regexpMask, cell)
+  let work = state.compiled.regexpWork
+  let check = state.compiled.regexpCheck
+  drop state
+  let mut slot = unsafe entryAt(table, index)
+  if Pointer.address<HeapHeader>((unsafe Pointer.read<RegExpNative>(slot)).bytecode) != Pointer.address<HeapHeader>(cell) {
+    slot = unsafe entryAt(table, usize.wrappingAdd(index, 1))
+  }
+  let entry = unsafe Pointer.read<RegExpNative>(slot)
+  if Pointer.address<HeapHeader>(entry.bytecode) != Pointer.address<HeapHeader>(cell) || Pointer.isNull<u8>(entry.code) {
+    run unsafe admit(&mut hooks, runtime, cell, code)
+    return UNHANDLED
+  }
+  let enter = unsafe Pointer.read<Code>(unsafe Intrinsic.pointerReinterpret<*const ?*const u8, *const Code>(Pointer.fromRef<?*const u8>(&entry.code)))
+  let result = unsafe enter(Pointer.fromSlice<u8>(text), text.length, start, work)
+  return unsafe answer(work, result, check, code, &mut out)
+}
+
+/// After match8 answered POLLING and interrupts were polled: goes on with the match, with
+/// match8's answers.
+@inlineNever
+pub unsafe fn resume8(runtime: *mut HeapHeader, code: &[u8], out: &mut Captures) -> u8 {
+  let anchor = ()
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let work = state.compiled.regexpWork
+  let check = state.compiled.regexpCheck
+  drop state
+  let stub = unsafe Pointer.read<Resume>(unsafe Intrinsic.pointerReinterpret<*mut u64, *mut Resume>(unsafe workWord(work, WORK_ENTRY)))
+  let result = unsafe stub(work)
+  return unsafe answer(work, result, check, code, &mut out)
+}
+
+@inlineAlways
+unsafe fn answer(work: ?*mut u8, result: u64, check: bool, code: &[u8], out: &mut Captures) -> u8 {
+  if result == POLLED { return POLLING }
+  if check {
+    unsafe Pointer.write<u64>(unsafe workWord(work, WORK_RESULT), result)
+    return CHECKING
+  }
+  if result == MISS { return 0 }
+  if result != FOUND { return UNHANDLED }
+  unsafe copyCaptures(work, u8.toUsize(code[2]) * 2, &mut out)
+  return 1
+}
+
+@inlineAlways
+unsafe fn workWord(work: ?*mut u8, offset: usize) -> *mut u64 {
+  let base = unsafe Pointer.assumeManyMut<u8>(unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(work))
+  return unsafe Intrinsic.pointerReinterpret<*mut u8, *mut u64>(unsafe Pointer.atMut<u8>(base, offset))
+}
+
+@inlineAlways
+unsafe fn copyCaptures(work: ?*mut u8, count: usize, out: &mut Captures) -> () {
+  let base = unsafe Pointer.assumeManyMut<u8>(unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(work))
+  let offsets = unsafe Pointer.assumeManyMut<i32>(unsafe Intrinsic.pointerReinterpret<*mut u8, *mut i32>(unsafe Pointer.atMut<u8>(base, WORK_CAPTURES)))
+  let slots = out.placeInline(count)
+  let mut slot: usize = 0
+  while slot < count {
+    slots[slot] = unsafe Pointer.read<i32>(unsafe Pointer.atMut<i32>(offsets, slot))
+    slot = usize.wrappingAdd(slot, 1)
+  }
+}
+
+/// After match8 answered CHECKING and the bytecode matcher answered matched (offsets in
+/// out): traps unless the code found the same, or bailed out.
+pub unsafe fn verify(runtime: *mut HeapHeader, code: &[u8], matched: bool, out: &Captures) -> () {
+  let anchor = ()
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let work = state.compiled.regexpWork
+  drop state
+  let result = unsafe Pointer.read<u64>(unsafe workWord(work, WORK_RESULT))
+  if result == BAIL { return () }
+  if result != FOUND && result != MISS { Intrinsic.trap("regexp code: bad result") }
+  if (result == FOUND) != matched { Intrinsic.trap("regexp code: match differs from the bytecode matcher") }
+  if !matched { return () }
+  let count = u8.toUsize(code[2]) * 2
+  let base = unsafe Pointer.assumeManyMut<u8>(unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(work))
+  let offsets = unsafe Pointer.assumeManyMut<i32>(unsafe Intrinsic.pointerReinterpret<*mut u8, *mut i32>(unsafe Pointer.atMut<u8>(base, WORK_CAPTURES)))
+  let mut slot: usize = 0
+  while slot < count {
+    if unsafe Pointer.read<i32>(unsafe Pointer.atMut<i32>(offsets, slot)) != out.get(slot) { Intrinsic.trap("regexp code: captures differ from the bytecode matcher") }
+    slot = usize.wrappingAdd(slot, 1)
+  }
+}
+
+/// A match of cell without code: counts it in its entry, claiming one for it on a miss (the
+/// other of the pair, or the one with fewer matches, whose program and code go), and has it
+/// compiled once it has run often enough.
+@inlineNever
+unsafe effect fn admit<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader, cell: *mut HeapHeader, code: &[u8]) -> () ? &mut Allocator {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = state.compiled.regexps
+  let index = pairOf(state.compiled.regexpMask, cell)
+  let after = state.compiled.regexpAfter
+  let compile = state.compiled.regexpCompile
+  let discard = state.compiled.regexpDiscard
+  let env = state.compiled.regexpEnv
+  drop state
+  let first = unsafe entryAt(table, index)
+  let second = unsafe entryAt(table, usize.wrappingAdd(index, 1))
+  let a = unsafe Pointer.read<RegExpNative>(first)
+  let b = unsafe Pointer.read<RegExpNative>(second)
+  let mut slot = first
+  let mut entry = a
+  if Pointer.address<HeapHeader>(b.bytecode) == Pointer.address<HeapHeader>(cell) { slot = second entry = b }
+  else if Pointer.address<HeapHeader>(a.bytecode) != Pointer.address<HeapHeader>(cell) {
+    // A miss: the empty entry, else the one that ran less.
+    if !Pointer.isNull<HeapHeader>(a.bytecode) && (Pointer.isNull<HeapHeader>(b.bytecode) || b.calls < a.calls) { slot = second entry = b }
+    if !Pointer.isNull<u8>(entry.code) {
+      let free = unsafe Pointer.read<Discard>(unsafe Intrinsic.pointerReinterpret<*const ?*const u8, *const Discard>(Pointer.fromRef<?*const u8>(&discard)))
+      unsafe free(env, entry.code)
+    }
+    if !Pointer.isNull<HeapHeader>(entry.bytecode) {
+      unsafe gc.release(&mut hooks, runtime, ValueBits.string(unsafe Intrinsic.pointerRequalify<?*mut HeapHeader, *mut HeapHeader>(entry.bytecode)))
+    }
+    entry = RegExpNative { bytecode: unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(cell), code: Pointer.null<u8>(), calls: 0, refused: false }
+    let _retained = unsafe (ValueBits.string(cell)).retained()
+  }
+  if entry.refused { return () }
+  entry.calls = u32.wrappingAdd(entry.calls, 1)
+  if entry.calls >= after {
+    let make = unsafe Pointer.read<Compile>(unsafe Intrinsic.pointerReinterpret<*const ?*const u8, *const Compile>(Pointer.fromRef<?*const u8>(&compile)))
+    entry.code = unsafe make(env, Pointer.fromSlice<u8>(code), code.length)
+    entry.refused = Pointer.isNull<u8>(entry.code)
+  }
+  unsafe Pointer.write<RegExpNative>(slot, entry)
+}
+
+/// Releases every program the table holds and takes the table back (destroyRuntime). The
+/// embedder frees the code with the rest of what it compiled.
+pub unsafe fn releaseAll<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = state.compiled.regexps
+  let capacity = usize.wrappingAdd(state.compiled.regexpMask, 1)
+  state.compiled.regexps = Pointer.null<RegExpNative>()
+  state.compiled.regexpMask = 0
+  drop state
+  if Pointer.isNull<RegExpNative>(table) { return () }
+  let mut index: usize = 0
+  while index < capacity {
+    let slot = unsafe entryAt(table, index)
+    let entry = unsafe Pointer.read<RegExpNative>(slot)
+    if !Pointer.isNull<HeapHeader>(entry.bytecode) {
+      unsafe Pointer.write<RegExpNative>(slot, RegExpNative { bytecode: Pointer.null<HeapHeader>(), code: Pointer.null<u8>(), calls: 0, refused: false })
+      unsafe gc.release(&mut hooks, runtime, ValueBits.string(unsafe Intrinsic.pointerRequalify<?*mut HeapHeader, *mut HeapHeader>(entry.bytecode)))
+    }
+    index = index + 1
+  }
+}

@@ -1,5 +1,12 @@
 # Loops: polls, loop hotness and on-stack replacement (milestone 7, workstream I)
 
+> **Retired, 30 November 2026 (Step 1, increment 0)** with the compiled-entry tier
+> ([compiled-entry.md](compiled-entry.md)). Loop hotness stays: a back-edge poll in a function
+> without baseline code reports it hot (`js_hotness.loopPoll`), and baseline code takes a
+> running loop over at a back edge (`js_vm.baselineLoop`). The OSR artefacts, their engine
+> side (`js_compiled_osr`) and `translateOsr` are deleted; the loop analyses moved to
+> `modules/jit/src/ssa_loops.silk` for Step 2 and Step 4.
+
 Built on [compiled-entry.md](compiled-entry.md) and [tier-seam.md](tier-seam.md). Statements
 here are design unless marked measured or ran; numbers are in the last section.
 

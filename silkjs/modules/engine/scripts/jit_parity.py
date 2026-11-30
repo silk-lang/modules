@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=5, help="timed in-process calls")
     parser.add_argument("--timeout", type=int, default=300, help="seconds per process")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--calls", action="store_true", help="also pass --jit-calls to SilkJS")
+    mode.add_argument("--opt", action="store_true", help="pass --jit-opt to SilkJS instead of --jit")
     mode.add_argument("--interpreter", action="store_true", help="measure the interpreter-only engine")
     parser.add_argument("--json", type=Path, help="write raw times, ratios and provenance")
     args = parser.parse_args()
@@ -131,10 +131,10 @@ def main():
     if busy:
         parser.error(f"compiler running: {busy[0]}")
     commands = {"silkjs": [str(Path(silkjs).resolve())], "v8": [str(Path(node).resolve())]}
-    if not args.interpreter:
+    if args.opt:
+        commands["silkjs"].append("--jit-opt")
+    elif not args.interpreter:
         commands["silkjs"].append("--jit")
-    if args.calls:
-        commands["silkjs"].append("--jit-calls")
     env = environment()
     with tempfile.TemporaryDirectory(prefix="jit-parity-") as scratch:
         results = compare(commands, workloads, args.rounds, args.warmup, args.iterations,

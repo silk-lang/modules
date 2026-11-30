@@ -23,7 +23,8 @@ engine-defined is compared: no timing, no error message text, no stack traces.
     python3 scripts/differential.py                          # 200 programs, plain vs observed
     python3 scripts/differential.py --seed 7 --count 1 --show    # print one program
     python3 scripts/differential.py --configs plain,observed,node
-    python3 scripts/differential.py --configs plain,observed,jit,jit-stress,node
+    python3 scripts/differential.py --configs plain,baseline,opt,opt-eager,node
+    python3 scripts/differential.py --configs plain,opt --flavors aliases,hoists   # those bodies only
     python3 scripts/differential.py --self-test              # check the harness itself
 
 Configurations are command templates; `{engine}` is the engine executable, `{jit}` the JIT
@@ -35,20 +36,14 @@ are compared with.
   plain      {engine} {file}                    the interpreter's ordinary dispatch loop
   observed   {engine} --debug-observed {file}   the instruction-observing loop of the debugger
   node       {node} {file}                      a reference engine ($NODE_REFERENCE or `node`)
-  jit        {jit} --jit ... {file}             hot functions compiled to x86-64 (docs/jit/compiled-entry.md)
-  jit-stress {jit} --jit --jit-stress=3 ...     the same, every function hot at its first entry and
-                                                every third guard check deoptimizing, never unlinked
-  jit-calls  {jit} --jit --jit-calls ...        jit, also compiling functions that make calls
-  jit-calls-stress                              jit-stress with --jit-calls
-  jit-inline-stress                             jit-calls with stressed guards after a warm-up, so
-                                                inlined bodies (docs/jit/inlining.md) leave mid-way
   baseline   {jit} --jit-baseline ...           hot functions compiled by the baseline tier, one
                                                 template per instruction (docs/jit/baseline.md)
   baseline-eager                                the same, every function at its first entry
   opt                                           the optimizer on the baseline tier (--jit-opt), hot after 20 entries
   opt-eager                                     the same, baseline at the first entry and optimized after 2
-  jit-no-hoist, jit-no-borrow, jit-no-unboxed   jit-calls-eager without one code quality pass
-                                                (docs/jit/code-quality.md), to pin a mismatch on it
+
+`--flavors NAME[,NAME]` generates function bodies of the named flavours only (FLAVORS below),
+each keeping its weight, so a run can aim at one area; the default is every flavour.
 
 Adding a configuration: for a one-off run pass `--config NAME=TEMPLATE` (repeatable; the name is
 appended to --configs). To make it permanent, add NAME: TEMPLATE to BUILTIN in this script, and
@@ -83,20 +78,10 @@ BUILTIN = {
     "plain": "{engine} {file}",
     "observed": "{engine} --debug-observed {file}",
     "node": "{node} {file}",
-    "jit": "{jit} --jit --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-stress": "{jit} --jit --jit-threshold=1 --jit-stress=3 --jit-deopt-limit=0 --jit-stats={stats} {file}",
-    "jit-calls": "{jit} --jit --jit-calls --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-eager": "{jit} --jit --jit-profile=0 --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-calls-eager": "{jit} --jit --jit-calls --jit-profile=0 --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-calls-stress": "{jit} --jit --jit-calls --jit-threshold=1 --jit-stress=3 --jit-deopt-limit=0 --jit-stats={stats} {file}",
-    "jit-inline-stress": "{jit} --jit --jit-calls --jit-threshold=20 --jit-stress=5 --jit-deopt-limit=0 --jit-stats={stats} {file}",
     "baseline": "{jit} --jit-baseline --jit-threshold=20 --jit-stats={stats} {file}",
     "baseline-eager": "{jit} --jit-baseline --jit-threshold=1 --jit-stats={stats} {file}",
     "opt": "{jit} --jit-opt=20 --jit-threshold=20 --jit-stats={stats} {file}",
     "opt-eager": "{jit} --jit-opt=2 --jit-threshold=1 --jit-stats={stats} {file}",
-    "jit-no-hoist": "{jit} --jit --jit-calls --jit-profile=0 --jit-no-hoist --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-no-borrow": "{jit} --jit --jit-calls --jit-profile=0 --jit-no-borrow --jit-threshold=20 --jit-stats={stats} {file}",
-    "jit-no-unboxed": "{jit} --jit --jit-calls --jit-profile=0 --jit-no-unboxed --jit-threshold=20 --jit-stats={stats} {file}",
 }
 REFERENCES = {"node"}
 
@@ -231,10 +216,11 @@ AREAS = {
 class Generator:
     """One program per seed. Every statement is one line, so the minimizer can delete lines."""
 
-    def __init__(self, seed: int, hot: int):
+    def __init__(self, seed: int, hot: int, flavors: list[str]):
         self.random = random.Random(seed)
         self.seed = seed
         self.hot = hot
+        self.flavors = flavors  # FLAVORS, or the entries of the flavours a run names
         self.functions = 0
         self.reads: list[str] = []  # variables in scope besides a and b
         self.typed = self.pick(TYPED)  # the element kind of the stable typed-array arguments
@@ -665,7 +651,7 @@ class Generator:
 
     def function(self) -> str:
         name = f"f{self.functions}"
-        flavor = self.pick(FLAVORS)
+        flavor = self.pick(self.flavors)
         body = self.body(flavor)
         if flavor == "throws" or self.random.random() < 0.25:
             # Throws only in the "late throw" phase, after the function has run hot.
@@ -876,7 +862,8 @@ def run(command: list[str], timeout: float) -> tuple[str, str]:
 def outcomes(configs: dict[str, list[str]], path: Path, timeout: float,
              counters: dict[str, dict[str, int]] | None = None) -> dict[str, tuple[str, str]]:
     """Runs path under each configuration. With counters, each configuration's {stats} file is
-    read into counters[name], and counters[name]["programs-compiled"] counts runs with a compiled run."""
+    read into counters[name]; counters[name]["programs-optimized"] counts runs in which a function
+    got optimized code, and ["programs-exited"] those in which optimized code left at a guard."""
     results = {}
     for name, template in configs.items():
         stats = path.with_suffix(f".{name}.stats")
@@ -888,10 +875,10 @@ def outcomes(configs: dict[str, list[str]], path: Path, timeout: float,
             into = counters.setdefault(name, {})
             for key, value in seen.items():
                 into[key] = into.get(key, 0) + value
-            if seen.get("runs", 0) > 0:
-                into["programs-compiled"] = into.get("programs-compiled", 0) + 1
-            if seen.get("deopts", 0) > 0:
-                into["programs-deopted"] = into.get("programs-deopted", 0) + 1
+            if seen.get("optimized", 0) > 0:
+                into["programs-optimized"] = into.get("programs-optimized", 0) + 1
+            if seen.get("frame-exits", 0) > 0:
+                into["programs-exited"] = into.get("programs-exited", 0) + 1
     return results
 
 
@@ -959,7 +946,7 @@ def self_test(engine: Path, timeout: float, programs: int = 40) -> int:
         paths = []
         for seed in range(programs):
             path = work / f"{seed}.js"
-            path.write_text(Generator(seed, 50).program())
+            path.write_text(Generator(seed, 50, FLAVORS).program())
             paths.append(path)
         plain = {"plain": [str(engine), "{file}"]}
         clean = sum(1 for path in paths if not disagreements(outcomes({**plain, "again": plain["plain"]}, path, timeout)))
@@ -990,8 +977,8 @@ def self_test(engine: Path, timeout: float, programs: int = 40) -> int:
                 continue
             print(f"self-test: {area}: planted bug found in {len(found)} of {programs} programs "
                   f"({len(exercising)} exercise the area), reduced {before} lines to {after}")
-        same = Generator(3, 50).program() == Generator(3, 50).program()
-        other = Generator(3, 50).program() != Generator(4, 50).program()
+        same = Generator(3, 50, FLAVORS).program() == Generator(3, 50, FLAVORS).program()
+        other = Generator(3, 50, FLAVORS).program() != Generator(4, 50, FLAVORS).program()
         if not same or not other:
             print("self-test: FAIL generation is not a function of the seed")
             failed = True
@@ -1004,10 +991,12 @@ def main() -> int:
     parser.add_argument("--engine", help="the SilkJS engine executable (default: $SILKJS_ENGINE, else this host's release build)")
     parser.add_argument("--configs", default="plain,observed", help="comma-separated configurations; the first is the baseline")
     parser.add_argument("--config", action="append", default=[], metavar="NAME=TEMPLATE",
-                        help="define a configuration, e.g. jit='{engine} --jit {file}'; repeatable")
+                        help="define a configuration, e.g. opt20='{jit} --jit-opt=20 {file}'; repeatable")
     parser.add_argument("--seed", type=int, default=1, help="first seed (default 1)")
     parser.add_argument("--count", type=int, default=200, help="number of programs (default 200)")
     parser.add_argument("--hot", type=int, default=300, help="iterations of each stable loop (default 300)")
+    parser.add_argument("--flavors", metavar="NAME[,NAME]",
+                        help="generate function bodies of these flavours only, each keeping its weight (default: all)")
     parser.add_argument("--timeout", type=float, default=20.0, help="seconds per run (default 20)")
     parser.add_argument("--out", default=str(ROOT.parents[1] / "build/differential"),
                         help="where failing programs are written (default build/differential)")
@@ -1017,9 +1006,18 @@ def main() -> int:
     parser.add_argument("--self-test-programs", type=int, default=40, help="programs per self-test area (default 40)")
     args = parser.parse_args()
 
+    flavors = FLAVORS
+    if args.flavors:
+        names = args.flavors.split(",")
+        unknown = [name for name in names if name not in FLAVORS]
+        if unknown:
+            print(f"differential.py: unknown flavour {', '.join(unknown)}; known: {', '.join(sorted(set(FLAVORS)))}", file=sys.stderr)
+            return 2
+        flavors = [flavor for flavor in FLAVORS if flavor in names]
+
     if args.show:
         for seed in range(args.seed, args.seed + args.count):
-            sys.stdout.write(Generator(seed, args.hot).program())
+            sys.stdout.write(Generator(seed, args.hot, flavors).program())
         return 0
 
     engine = Path(args.engine or os.environ.get("SILKJS_ENGINE") or default_engine())
@@ -1066,7 +1064,7 @@ def main() -> int:
         work = Path(directory)
         for seed in range(args.seed, args.seed + args.count):
             path = work / f"seed-{seed}.js"
-            path.write_text(Generator(seed, args.hot).program())
+            path.write_text(Generator(seed, args.hot, flavors).program())
             results = outcomes(configs, path, args.timeout, counters)
             endings[results[baseline][0]] = endings.get(results[baseline][0], 0) + 1
             wrong = disagreements(results)
@@ -1095,7 +1093,8 @@ def main() -> int:
             failures.append((seed, kind, wrong, saved))
             print(f"seed {seed}: {kind}: {', '.join(wrong)} differ from {baseline}; {saved}")
 
-    print(f"{args.count} programs, seeds {args.seed}..{args.seed + args.count - 1}, hot {args.hot}, configurations: {', '.join(configs)}")
+    named = f", flavours {args.flavors}" if args.flavors else ""
+    print(f"{args.count} programs, seeds {args.seed}..{args.seed + args.count - 1}, hot {args.hot}{named}, configurations: {', '.join(configs)}")
     for name, reason in skipped.items():
         print(f"skipped {name}: {reason}")
     print(f"baseline endings: {', '.join(f'{count} {ending}' for ending, count in sorted(endings.items()))}")

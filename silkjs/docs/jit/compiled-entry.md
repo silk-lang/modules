@@ -1,5 +1,16 @@
 # Compiled-code entry and deoptimization (milestone 6, part 3)
 
+> **Retired, 30 November 2026 (Step 1, increment 0).** The tier this document describes, the
+> compiled-entry ABI with its call blocks, activation stack, direct calls and OSR entries, is
+> deleted: `--jit` now means `--jit-baseline`, and compiled code runs only on baseline frames
+> (baseline code, and optimized code on the same frame with `--jit-opt`; see
+> [baseline.md](baseline.md) and [optimizer.md](optimizer.md)). The engine keeps only the
+> frame record the optimizer's slow-path helpers read (`engine/src/js_compiled.silk`,
+> `CompiledFrame`). The tier's loop analyses live on in `modules/jit/src/ssa_loops.silk`
+> (`loopHeaders`, `loopRegion`, `osrMarkers`) for on-stack replacement into optimized code in
+> Step 2 and Step 4 (`designs-draft/00-runtime-abi-contract.md`, section 3). What follows is
+> the design as it was, kept for its reasoning and measurements.
+
 Design written before the code, on top of [tier-seam.md](tier-seam.md). It is the smallest
 mechanism that runs one compiled function inside the engine and falls back to the interpreter
 at a bytecode boundary. Measurements are in the last section once they exist; anything not

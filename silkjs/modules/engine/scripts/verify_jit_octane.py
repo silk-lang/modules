@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare the interpreter, JIT and compiled-call JIT on fixed Octane inputs.
+"""Compare the interpreter, baseline code (--jit) and optimized code (--jit-opt) on fixed Octane
+inputs.
 
-Each fresh process runs the suite's setup, the fixed number of iterations used
-by jit_coverage, and its teardown, including application state assertions.
+Each fresh process runs the suite's setup, the fixed number of iterations v8bench.py uses for
+its eight (one for the rest), and its teardown, including application state assertions.
 """
 import argparse
 import os
@@ -11,7 +12,34 @@ import subprocess
 import sys
 import tempfile
 
-from jit_coverage import FIXED, FIXED_RUNNER, OCTANE, source
+OCTANE = {
+    "richards": ["richards"], "deltablue": ["deltablue"], "crypto": ["crypto"], "raytrace": ["raytrace"],
+    "earley-boyer": ["earley-boyer"], "regexp": ["regexp"], "splay": ["splay"], "navier-stokes": ["navier-stokes"],
+    "pdfjs": ["pdfjs"], "mandreel": ["mandreel"], "gbemu": ["gbemu-part1", "gbemu-part2"], "code-load": ["code-load"],
+    "box2d": ["box2d"], "zlib": ["zlib", "zlib-data"], "typescript": ["typescript", "typescript-input", "typescript-compiler"],
+}
+# Fixed iterations: v8bench.py's for its eight, one for the rest.
+FIXED = {"richards": 20, "deltablue": 20, "crypto": 4, "raytrace": 8, "earley-boyer": 2, "regexp": 2,
+         "splay": 4, "navier-stokes": 2}
+PRINT = "var __print = (typeof print === 'function') ? print : console.log.bind(console);\n"
+FIXED_RUNNER = PRINT + """for (var s = 0; s < BenchmarkSuite.suites.length; s++) {
+  var suite = BenchmarkSuite.suites[s];
+  for (var i = 0; i < suite.benchmarks.length; i++) {
+    var b = suite.benchmarks[i];
+    BenchmarkSuite.ResetRNG(); b.Setup();
+    for (var k = 0; k < %d; k++) b.run();
+    b.TearDown();
+  }
+  __print(suite.name + ' done');
+}
+"""
+
+def source(directory, files):
+    out = []
+    for name in ["base"] + files:
+        with open(os.path.join(directory, name + ".js"), encoding="utf-8") as f:
+            out.append(f.read())
+    return "if (typeof read === 'undefined') var read = function(){ throw new Error('no read'); };\n" + "".join(out)
 
 
 def main():
@@ -23,8 +51,8 @@ def main():
     args = parser.parse_args()
     engines = {
         "interpreter": [args.engine.resolve()],
-        "jit": [args.shell.resolve(), "--jit"],
-        "jit-calls": [args.shell.resolve(), "--jit", "--jit-calls"],
+        "baseline": [args.shell.resolve(), "--jit"],
+        "opt": [args.shell.resolve(), "--jit-opt"],
     }
     ok = True
     env = dict(os.environ, SILKJS_PREPARSE_THREADS="0")

@@ -1,7 +1,10 @@
 # Evidence for the plan of 30 November 2026
 
 Everything the plan in [`../plan-2026-11-30.md`](../plan-2026-11-30.md) rests on, with the sources to
-rerun it. Measured on 30 November 2026 (America/Sao_Paulo) on a 4-core Intel Xeon at 2.1 GHz, 15 GB,
+rerun it.
+
+These numbers are the record of 30 November on `lib-silkjs` `d74b8e9`. The Step 0.5 re-baseline on the
+ported shell, the spikes and the decisions taken on them are in [`../step05/`](../step05/memo.md). Measured on 30 November 2026 (America/Sao_Paulo) on a 4-core Intel Xeon at 2.1 GHz, 15 GB,
 Linux 6.18, node v22.23.5, a release build of the JIT shell from `silk-lang/lib-silkjs` at
 `d74b8e9` (branch `claude/project-thread-4okpcj`), Silk 0.1.0-dev.88, clang 22.1.8. Every run is
 pinned to one core (`taskset -c 1`) and timed as user plus system CPU of the whole process, as

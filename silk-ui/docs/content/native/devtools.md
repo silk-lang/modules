@@ -25,7 +25,7 @@ While they are enabled, F12 opens and closes them. So do Cmd+Option+I on macOS a
 The devtools have three columns.
 
 - **On the left, the tree.** Every node of the app, with its role, label and text. Point at one and it is washed in the app's window. Press Pick, click something in the app, and it is selected, as in a browser's devtools.
-- **In the middle, what the app is doing.** The Program panel lists every message the program handled, what sent it, the commands `update` returned, and the model after each step with the lines that changed. Next to it are the log of events, the frame timeline with layout and paint times, and an accessibility audit.
+- **In the middle, what the app is doing.** The Program panel lists every message a component handled, what sent it, spawned fibers, and the model after each step with the lines that changed. Next to it are the log of events, the frame timeline with layout and paint times, and an accessibility audit.
 - **On the right, the selected node.** Design has fields for the common properties, edited in place. Declarations lists the node's styles for each of its looks, with its box model. Change a value and the app changes at once.
 
 The Program panel is the one to open when something is wrong. Since `update` is the only code that changes the model, the list of messages is the complete history of how the app got into its current state.

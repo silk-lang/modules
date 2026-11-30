@@ -9,7 +9,7 @@ Silk has four brands, and each does one job. Silk compiles, SilkJS runs JavaScri
 | **Silk** | `silk` | The programming language and its toolchain |
 | **SilkJS** | `silkjs` | JavaScript, written in Silk: an embeddable engine and a Node-compatible runtime |
 | **Silk UI** | `silkui`, `@silkui/*` | The platform for apps: the UI tree, the targets an app runs on, the JS adapters and the DevTools |
-| **Loom** | `loom` | An Elm-style UI framework written in Silk: a model, messages, `update` and `view` |
+| **Loom** | `loom` | A component-based UI framework written in Silk: state, messages, `update`, `view`, and fibers |
 
 ## Silk
 
@@ -48,7 +48,7 @@ JavaScript apps in a window run on SilkJS, embedded in the app: the lean SilkJS 
 
 | Product | Package | What it is |
 | --- | --- | --- |
-| Loom | `loom` | The Elm-style framework written in Silk. A peer of React and Foldkit: it reaches Silk UI only through the protocol. |
+| Loom | `loom` | The Silk-native component framework: stateful components, chained `View` builders, `Cx` fibers and declarative subscriptions. A peer of React and Foldkit: it reaches Silk UI only through the protocol. |
 | Loom Components | `loom-components` | Buttons, fields, menus, dialogs and a theme for Loom apps. |
 
 Both live in their own repository, [silk-lang/loom](https://github.com/silk-lang/loom), with the window that shows the DevTools (itself a Loom app).

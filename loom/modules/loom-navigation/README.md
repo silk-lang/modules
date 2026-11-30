@@ -1,88 +1,133 @@
 # Loom Navigation
 
-A stack of screens for Loom apps: push, pop, back, sheets and transitions, as a native
-navigation controller or React Navigation's stack.
+A stack of screens for Loom components: push, pop, modals, sheets, links, and CSS transitions,
+modeled after native navigation controllers.
 
 ```silk
-import loom_navigation.lib { Stack, Screen, Action, Presentation, Message, Owned, Out, header }
+import loom_navigation.lib {
+  Action,
+  LeavingProps,
+  LeavingSlot,
+  NavMessage,
+  Out,
+  Presentation,
+  Screen,
+  ScreenSlot,
+  SlotOut,
+  SlotProps,
+  Stack,
+  closeReply,
+  header,
+  navReply,
+}
 ```
 
 ## Screens
 
-A screen is a model that implements `Screen<M, C>`: `start` (its loader), `update`, `view` and
-`subscriptions`, like a `Submodel`. Its `update` moves the stack by reporting an `Action`:
+A screen type implements `Screen<M>`: `start` (for initial async loading), `update`, `view`,
+`cloneScreen`, and optional `subscriptions`, `presentation`, `back`, `shown`, `covered`, `path`,
+and `open`.
+
+Inside `start` and `update`, a screen has a `Cx<M, O>` handle (`cx.latest`, `cx.spawn`,
+`cx.queue`, etc.) and returns `Option<Action<Self>>` to drive the stack:
 
 ```silk
-PageMessage.Opened { id } => Step.of(move model).reporting(
-  Action<Page>.Push { screen: Page.Article { id: id, loaded: false } },
-)
-PageMessage.Closed => Step.of(move model).reporting(Action<Page>.Pop)
+PageMsg.Opened { id } => {
+  return Option<Action<Self>>.Some {
+    value: Action<Self>.Push { screen: Page.Article { id: id, loaded: false } },
+  }
+}
+PageMsg.Closed => {
+  return Option<Action<Self>>.Some { value: Action<Self>.Pop }
+}
 ```
 
-`Push`, `Pop`, `PopTo { key }`, `PopToRoot`, `Replace` and `Reset` are the actions. Optional
-methods say how a screen presents (`Push`, `Modal`, `Sheet`, `Instant`), what back does inside
-it (`back`: unsaved changes to ask about, a stack of its own), and give it a message when it
-is covered or shows again.
+Supported actions are `Push`, `Pop`, `PopTo { key }`, `PopToRoot`, `Replace`, and `Reset`.
+Optional `Screen` hooks specify how a screen presents (`Presentation.Push`, `Modal`, `Sheet`,
+or `Instant`), intercept back presses inside the screen (`back`, e.g. unsaved edits), and react
+when covered (`covered`) or revealed again (`shown`).
 
-A screen's root should fill its frame (`flex-grow: 1`) and paint a background: screens lie
-over each other while they move.
+A screen's root node should expand to fill its frame (`css.flexGrow(1.0)`,
+`css.minHeight(px(0.0))`), and modals/sheets should paint an explicit background because screens
+overlap during transitions. The `header(h, title, back)` helper renders a standard header row
+with a title heading (`Role.Heading`, level 1) and an optional Back button.
 
-## The stack
+## Screen Slots
 
-`Stack<S>` is a value in the app's model and a `Submodel<Message<M>, Owned<C>, Out>`, so the
-parent holds it like any child: `Submodel.start`, `fold`, `h.submodel`, `subs.submodel`.
+Each live screen on the stack runs inside its own child `Component`, isolated by entry key. To
+mount `Screen<M>` entries with concrete `Component` types, define thin slot wrappers delegating
+to `ScreenSlot<S, M>` and `LeavingSlot<S, M>`:
+
+- `PageSlot`: implements `Component<SlotProps<Page>, PageMsg, SlotOut<Page>>` delegating `init`,
+  `update`, `propsChanged`, `view`, and `subscriptions` to `ScreenSlot<Page, PageMsg>`.
+- `PageLeaving`: implements `Component<LeavingProps<Page>, PageMsg, ()>` delegating `init`,
+  `update`, and `view` to `LeavingSlot<Page, PageMsg>`.
+
+Every live entry keeps its component state, nodes (scroll, focus), subscriptions, and `Cx` fibers
+until popped or reset; popping unmounts its slot and cancels any active fibers on it, while
+`LeavingSlot` renders a frozen snapshot for the duration of the exit animation. Screens fully
+covered under a settled opaque screen remain mounted with `Visibility.Hidden` and `.inert(true)`.
+Screens under a `Presentation.Sheet` remain visible and `.inert(true)`.
+
+## The Stack
+
+`Stack<S, M>` is stored directly in the parent `Component`'s state:
 
 ```silk
-let stack = run Stack<Page>.of(1, Page.Feed { loaded: false }, Presentation.Push)
-let commands = run Submodel<Msg, Cmd, Out>.start(&stack)
+let stack = Stack<Page, PageMsg>.of(Page.Feed { loaded: false }).withLinks()
+stack.syncLocation(&mut cx)
 ```
 
-- Every screen on the stack stays live until it leaves: model, nodes (scroll, focus),
-  subscriptions and commands. A fully covered screen is not painted and its view is not
-  rebuilt until it shows again. The screen under a sheet stays visible, out of reach.
-- A screen's commands run as `Owned<C>` under the screen's key. When the screen leaves, the
-  ones that wait are dropped and the message of one that runs is discarded.
-- `Message.Back` goes back: the top screen's own `back` first, else a pop. On the first screen
-  the stack reports `Out.Exit` to its parent. Alt+Left (Cmd+[ on a Mac) and the mouse's back
-  button send it: the tree turns them into a navigate request that starts at the focused node,
-  or the node last pressed, and bubbles (`h.onNavigate`). So each of two stacks side by side
-  answers for itself, a stack inside a screen answers before the one around it, and a stack
-  that cannot go back lets the request go on. Escape is a close request (`h.onCloseRequest`):
-  it closes a sheet or a modal, and `withEscape` makes it go back from any screen. A screen
-  that wants a say first handles the request below the stack and stops it, or the app takes
-  it above the stack with `h.onCapture`.
-- A screen slides with a `translate` transition, which a Silk UI window's render thread runs
-  by itself: the slide goes on while the UI thread is busy with the screen that opens. The
-  demo's last article holds the UI thread for 1.2 seconds to show it.
-- `withoutMotion` turns the transitions off.
+Wire the parent `Component` to `Stack` across its four hooks:
+
+- `update`: forward child outputs (`h.childOn<PageSlot>(...)`) with
+  `self.stack.slot(move event, &mut cx)`, control messages (`Back`, `Escape`, `Settled`,
+  `Located`) with `self.stack.deliver(move nav, &mut cx)`, and direct actions with
+  `self.stack.perform(move action, &mut cx)`. When `Back` or `Pop` happens on the root entry,
+  the stack returns `Option<Out>.Some { value: Out.Exit }`.
+- `view`: call `self.stack.view(h, mountLive, mountLeaving, onBack, onNav, onClose)` where
+  `mountLive` mounts `h.childOn<PageSlot>(...)` and `mountLeaving` mounts `h.child<PageLeaving>(...)`.
+- `subscriptions`: call `self.stack.subscriptions(&mut subs, onSettle, onLocation)` so the stack
+  receives transition-settle timers (`DURATION = 0.28`s, settle window `320ms`) and route
+  location updates.
+
+Navigation input & transitions:
+
+- `NavMessage.Back` triggers the top screen's `back()` message if present; otherwise it pops
+  (or returns `Out.Exit` on the root screen).
+- When `entries.length() > 1`, `Stack.view` attaches `.onNavigate(onNav)` using `navReply`,
+  handling `detail == 0` navigate requests (such as `Alt+Left` / `Cmd+[` or mouse back) and
+  stopping propagation at the stack that handles it. Nested or adjacent stacks answer from the
+  innermost target outward.
+- When `withEscape` is enabled (the default) and the top entry is a `Presentation.Sheet`,
+  `Stack.view` attaches `.onCloseRequest(onClose)` using `closeReply` so `Escape` requests go
+  through `back()` / `Pop` (`.withEscape(false)` disables Escape closing).
+- Screens animate with CSS `translate` and `opacity` transitions (`transition` + `starting`),
+  which run on the render thread independently of UI-thread stalls. `.withoutMotion()` disables
+  transitions and clears leaving snapshots immediately.
 
 ## Links
 
-A stack made `withLinks` keeps the location and the stack together. A screen says where it
-lives with `path`, and `open` makes the screen a path names:
+Calling `.withLinks()` keeps Loom's router location and the stack synchronized:
 
 ```silk
-effect fn path(model: &Page) -> Option<String> { ... }   // "/article/7"; None for a sheet
-effect fn open(path: string) -> Option<Page> { ... }      // "/article/7" is Page.Article
+fn path(self: &Self) -> Option<String> { ... }   // e.g. Some("/article/7"); None for a sheet
+fn open(path: string) -> Option<Page> { ... }    // parse path into an initial Page
 ```
 
-- `h.link("/article/7", ...)` pushes the article. On a document backend it is an `a`, so it
-  opens in a new tab and shows its address like any link.
-- The location follows the top screen that has a path: a push or a pop moves it. A screen
-  with no path (a sheet) leaves it at the screen under it.
-- When the location changes from outside (the browser's back and forward, the address the app
-  starts at), the stack pops to the screen that has that path if one is on the stack, else it
-  pushes the screen `open` makes. A path that opens nothing changes nothing.
-- A pop from inside the app (the header's back button, the back key) adds a history entry for
-  the screen it lands on. It does not rewind the browser's history.
+- `h.link("/article/7")` navigates to a route when clicked.
+- The reported location tracks the topmost screen whose `path()` returns `Some` (so a sheet
+  returning `None` leaves the underlying screen's path active).
+- When `Subscriptions.location` fires from browser history or `Runtime.navigate`, the stack pops
+  back to an existing entry matching that path, or pushes the screen returned by `open(path)` if
+  it does not already match. Unknown paths (`open` returning `None`) are ignored.
 
-## Slow work
+## Demo
 
-Run the app with `loom_window.program.showWithWorkers` (the `withCommands` front door of
-`silkui-window-loom` does): commands run on worker threads, so a click shows the next screen's
-loading shell at once and the window stays live while the loader runs. `demo` is a reader
-that shows it, and `silk task native navigation` drives it in a window.
+`demo/src/main.silk` implements a Reader app backed by `loom_window.program` (`Window.make`,
+`systemFonts`, `show`, `failed`, `launch`) and `loom.pool.compute` + `loom.cancel.Cancel`:
 
-The inspector's Program panel (and `silk-ui.program`) shows the stack in the model, and under
-`work` the commands that run or wait now, each with the screen it belongs to:
-`running Owned<PageCommand> { ... } for 1:6` is a command of the screen with key 6 on stack 1.
+- Feed and article loaders run on worker threads inside `cx.latest(...)`, keeping the window
+  interactive while loading and cancelling cleanly on early `Back`.
+- Article `31` intentionally stalls the UI thread for `1.2` seconds on open so you can watch
+  the render-thread slide transition continue smoothly.

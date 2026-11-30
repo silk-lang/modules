@@ -74,12 +74,12 @@ export function describeFunction(module, item, parameters) {
   };
 }
 
-/** `[package]` fields of a silk.toml that matter here: kind, source and exports. */
+/** `[package]` fields of a silk.toml that matter here: source and exports. */
 export function packageFields(toml) {
   const section = /^\[package\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(toml)?.[1] ?? "";
   const string = (key) => new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, "m").exec(section)?.[1];
   const list = /^exports\s*=\s*\[([^\]]*)\]/m.exec(section)?.[1] ?? "";
-  return { kind: string("kind") ?? "executable", source: string("source") ?? "src", exports: [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]) };
+  return { source: string("source") ?? "src", exports: [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]) };
 }
 
 /** The nearest directory at or above `from` with a silk.toml, or null. */
@@ -116,7 +116,7 @@ export async function silkDoc(root, silk = process.env.SILK ?? "silk") {
  */
 export async function describeProject(root, doc) {
   const fields = packageFields(readFileSync(join(root, "silk.toml"), "utf8"));
-  const description = { version: 1, root, library: fields.kind === "library", modules: [] };
+  const description = { version: 1, root, modules: [] };
   if (fields.exports.length === 0) return description;
   doc ??= await silkDoc(root);
   for (const module of doc.modules) {
@@ -351,7 +351,6 @@ export async function writeNatives(root) {
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, "natives.json"), `${JSON.stringify(description, null, 2)}\n`);
   if (hasFunctions(description)) {
-    if (!description.library) throw new Error("silk.toml exports modules to JavaScript, so the package must be a library: set `kind = \"library\"` and give the tasks their own profile (`[profiles.tasks] main = \"tasks.silk\"`)");
     writeFileSync(join(out, "natives.silk"), silkGlue(description));
   }
   for (const module of description.modules) {

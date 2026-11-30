@@ -4,11 +4,11 @@ A Silk UI program runs in a web page as WebAssembly. The page gives it real DOM 
 
 > **Note:** This is the host side of the picture in [Silk UI at a glance](/core/): the program stays the same, and the page provides the screen and the services.
 
-This page builds the dice program from [Commands](/core/commands/) for the web. It is four files.
+This page builds the dice component from [Fibers and services](/core/commands/) for the web. It is four files.
 
-## The program
+## The component
 
-The program is `dice.silk`, unchanged. It asks for the standard library's `Random` service and knows nothing about browsers.
+The component is `dice.silk`, unchanged. It uses `OsRandom` when no test `RandomEnv` is provided, and knows nothing about browsers.
 
 ## The entry point
 
@@ -16,16 +16,16 @@ The program is `dice.silk`, unchanged. It asks for the standard library's `Rando
 
 This file is everything that is specific to the browser.
 
-- `open` and `call` are the two functions the page calls. `open` runs once and makes the program. `call` runs for everything after: an event, a timer, a new location. You write them once and never touch them again. The three type arguments are your model, message and command types.
-- `OsRandom` is the real die. It is the standard library's provider of `Random`, the same one a native program uses: in a page it asks the browser's `crypto.getRandomValues`. Nothing about it is specific to the browser.
+- `open` and `call` are the two functions the page calls. `open` runs once and mounts the root component. `call` runs for everything after: an event, a timer, a new location. You write them once and never touch them again. The two type arguments are your component and message types (`<Dice, Message>`).
+- `OsRandom` (used inside `dice.silk`) is the standard library's provider of `Random`, the same one a native app uses: in a page it asks the browser's `crypto.getRandomValues`. Nothing about it is specific to the browser.
 - The `static if` around the two functions keeps them out of any build that is not WebAssembly, because only a page calls them.
-- `Effect.provideMut<Random>(&mut random)` hands the program its service. A program with more services has one such line for each.
+- `Allocator.systemAllocatorProvider()` gives the WebAssembly runtime its allocator.
 
 ## The page
 
 ::source examples/apps/dice-web/web/index.html
 
-`mount` loads the program into an element. It supplies the functions the standard library's providers import, such as the random bytes `OsRandom` asks for, so this page passes nothing else. A program that calls functions of its own page passes them as `imports`, as the next section shows.
+`mount` loads the program into an element. It supplies the functions the standard library's providers import, such as the random bytes `OsRandom` asks for, so this page passes nothing else. A component that calls functions of its own page passes them as `imports`, as the next section shows.
 
 | Option | What it is |
 | --- | --- |
@@ -54,51 +54,36 @@ The build makes three files: the program as `dice.wasm`, the page, and `silk-ui-
 
 ## Talking to JavaScript
 
-There are two directions.
-
-**The program calls the page** through a service. When the standard library has the service, such as `Random` above or a clock, its provider already works in a page. For something only your page can do, declare a service of your own and an implementation that calls an imported function:
+When the standard library has the capability, such as `Random` or a clock, its provider already works in a page. For something only your page can do, import a host function into a Silk service and call it from a fiber spawned on `cx`:
 
 ```silk
 unsafe extern "C" fn hostShare(bytes: ?[*]const u8, length: usize) -> () as "app#share"
 ```
 
-and pass the function in `imports` as `app: { share: (pointer, length) => ... }`.
-
-**The page calls the program** through a port. `mount` returns a handle, and `page.post(name, text)` sends text to the program's `subs.port` of that name:
+and pass the implementation in `mount(...)` via `imports`:
 
 ```js
-const page = await mount({
+await mount({
   wasm: "./app.wasm",
   root: document.getElementById("app"),
   imports: {
     app: {
-      // Start the request and return. The answer comes back through the port.
-      load: (id) =>
-        fetch(`/items/${id}`)
-          .then((response) => response.text())
-          .then((text) => page.post("item", text)),
+      share: (pointer, length) => { ... },
     },
   },
 });
 ```
 
-```silk
-subs.port(1, "item", |text| Message.LoadedItem { text: move text })
-```
-
-That pair is how every slow thing works in a page: the command starts it and returns, and the result arrives as a message when it is ready.
-
 ## Pages that are there before the program
 
-A program can be drawn to markup ahead of time, on a server or at build time, and the page can show that markup while the program loads. When it has loaded, `mount` adopts the nodes that are already there instead of making new ones.
+A component can be drawn to markup ahead of time, on a server or at build time, and the page can show that markup while WebAssembly loads. When it has loaded, `mount` adopts the nodes that are already there instead of making new ones.
 
 ```silk
 let mut html = Html.make()
-let markup = run render<Dice, Message, Command>(&mut html, "/")
-  |> Effect.provideMut<Random>(&mut random)
+let markup = run render<Dice, Message>(&mut html, "/")
 ```
 
-`render` runs the program up to its first view at a path and returns the markup. Put it inside the element that `mount` gets as `root`.
+`render<Component, Message>(&mut html, path)` mounts the root component up to its first view at `path` and returns the markup. Put it inside the element that `mount` gets as `root`.
 
 This site is built that way. Every page is an `index.html` with its content already in it, so it shows at once, works without JavaScript for reading, and is taken over by the program when that arrives. The site's source is in `docs/` of the repository, and `docs/src/main.silk` is its entry point.
 

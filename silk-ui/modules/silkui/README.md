@@ -130,7 +130,7 @@ slots, shapes, functions and their source text, atoms and the allocator's arenas
 
 | Setting | Choices | Notes |
 | --- | --- | --- |
-| `App.framework` | `Framework.loom("app")`, `Framework.loomWithCommands("app", "Command")`, `Framework.react(".")`, `Framework.foldkit(".")`, `Framework.js(".")` | For Loom, the project module that has `Model` (a `Program<Message, C>`) and `Message`; the project's manifest exports it. For the others, the Vite project's directory (`.` for the project root), whose config has `@silkui/vite`; silkui has it bundle into `.silk/bundle/` |
+| `App.framework` | `Framework.loom("app")`, `Framework.react(".")`, `Framework.foldkit(".")`, `Framework.js(".")` | For Loom, the project module that has `Model` (a `Component<(), Message, never>`) and `Message`; the project's manifest exports it. For the others, the Vite project's directory (`.` for the project root), whose config has `@silkui/vite`; silkui has it bundle into `.silk/bundle/` |
 | `App.prebuilt(path)` | The app's `app.js`, relative to the project | Takes a bundle another tool built (with `@silkui/vite`), with its `app.sheet` beside it, instead of running `npm ci` and Vite in a copy of the web project: for a pnpm workspace or a custom build script. Build it before `silk task build` |
 | `App.runtimeStylesheets()` | Optional | Includes the CSS text compiler in a release Loom host, native or canvas; development and JavaScript hosts always include it |
 | `App.stylesheet(path)` | A CSS file relative to the project root | Repeatable; declaration order is adoption order. Native and canvas hosts embed compiled bytes; DOM pages link copied CSS files |
@@ -228,7 +228,7 @@ repository layout.
 
 A JavaScript project's entry point is `tasks.silk`. It lists `silkui`, the window hosts,
 `ui_tree`, `ui_inspect_server`, `silkjs` and `node_runtime`. A Loom project is a library
-with `main = "app.silk"` and `exports = ["app"]`; it also lists the Loom window and web hosts
+with `exports = ["app"]`; it also lists the Loom window and web hosts
 and their platform dependencies. The examples pin compatible Git revisions so each package
 has one identity throughout the graph.
 
@@ -240,7 +240,6 @@ and hands the bridge their dispatcher. [examples/native](examples/native) is one
 ## Limits
 
 - JavaScript apps run in a window only: on `web-canvas` they come next, `web-dom` later.
-- A Loom app with commands (`Framework.loomWithCommands`) cannot target `web-dom` yet: the page has no shell for them.
 - The web targets read the page scripts from Silk's checkouts of silkui, Loom and lib-native, so
   Git dependencies on silkui and loom must be pinned with `rev`.
 - Under `silk dev`, an edit to the Silk modules a JavaScript app imports rebuilds the host

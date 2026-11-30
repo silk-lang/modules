@@ -24,7 +24,7 @@ Turning a path into a route is an ordinary function. Make the route an enum or a
 
 ::source examples/src/core/pages.silk "fn tab"
 
-`h.link(path, attributes, children)` is a link to a path of your program. A click moves the location and nothing else. The subscription hears about it and `update` puts the new route in the model.
+`h.link(path)` creates a link to a path of your program; chain `.selected(...)`, `.style(...)`, and `.children(&[...])` onto it. A click moves the location and nothing else. The subscription hears about it and `update` puts the new route in the model.
 
 In a page, a link is a real `a` element with a real `href`: it can be opened in a new tab, copied, and followed by a crawler. The browser's back and forward buttons move the program too.
 
@@ -32,7 +32,7 @@ In a page, a link is a real `a` element with a real `href`: it can be opened in 
 
 ::source examples/src/core/pages.silk "effect fn update"
 
-Sometimes the program decides to go somewhere: after a form is saved, or when a button is not a link. `navigating(path)` on what `update` returns moves the location, exactly as a click on a link to that path would. The location subscription hears of it next.
+Sometimes the component decides to go somewhere: after a form is saved, or when a button is not a link. Calling `cx.navigate(path)` inside `update` moves the location, exactly as clicking a link to that path would. The location subscription hears of it next.
 
 ## Testing it
 

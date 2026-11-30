@@ -36,25 +36,23 @@ Name messages as facts, in the past tense: `ClickedIncrement`, not `Increment`. 
 
 ::source examples/src/core/counter.silk "effect fn update"
 
-`update` takes the model and one message, and returns the next model. It is the only code that changes the model, so when a value is wrong there is exactly one place to look.
+`update` takes `&mut Self`, the component's props (`_props`), one `Message`, and `cx: &mut Cx<Message, never>`. It is the only code that changes the model, so when a value is wrong there is exactly one place to look.
 
-`Next.of(model)` means "this is the next model, and there is nothing else to do". Later pages return more than that: [commands](/core/commands/) to run, or a new [location](/core/routing/).
-
-> **Note:** `update` takes the model by value and gives it back. Silk moves it in and out, so nothing is copied, and no other code can be holding on to the old one.
+Simple updates mutate `self` directly. When a message needs asynchronous work or navigation, `update` calls methods on `cx`: spawning [fibers](/core/commands/) or calling `cx.navigate(...)` (see [Routing](/core/routing/)).
 
 ## Init
 
 ::source examples/src/core/counter.silk "effect fn init"
 
-`init` makes the first model. It runs once, when the program starts.
+`init` returns the initial model. It runs once, when the component mounts.
 
 ## View
 
 ::source examples/src/core/counter.silk "fn view"
 
-`view` describes the screen for a model. It is a plain function: the same model always gives the same screen. It never changes anything, it only describes.
+`view` takes `&Self`, `&()`, and `h: &View<Message>`, and returns a `Node<Message>`. It is a pure function: the same model always gives the same screen. It never changes anything, it only describes.
 
-`h` is the builder you describe the screen with. `h.row` is a box that lays its children out in a row, and `h.number` is a number as text. The count sits in a row of its own so that it can be centered in a fixed width, which keeps the buttons still while the number grows. Each takes a list of attributes and a list of children.
+`h` is the builder you describe the screen with. `h.row()` creates a box that lays its children out in a row, and `h.number(self.count)` shows a number as text. Methods chain directly on the returned `Node<Message>`: `.testId("count")`, `.style(&[...])`, and `.children(&[...])`. The count sits in a row of its own so that it can be centered in a fixed width, keeping the buttons still while the number grows.
 
 The view is called again after every update. That sounds expensive and is not: Silk UI compares the new description with the last one and changes only what differs. Clicking `+` changes one text node.
 
@@ -62,23 +60,23 @@ The view is called again after every update. That sounds expensive and is not: S
 
 ::source examples/src/core/counter.silk "fn button"
 
-There are no components to learn. When a piece of the screen repeats, write a function that returns a `Node`. This one takes a label and the message a click sends.
+For reusable pieces that need no private state of their own, write a plain function returning `Node<Message>`. This one takes `h`, a label, and the message a click sends.
 
-`h.onClick(message)` is how the screen talks back: it says which message the program gets when this node is clicked. `h.style` is the node's look, and `h.hover` is its look while the pointer is over it.
+`.onClick(move message)` attaches an event handler to the button: it says which message the runtime delivers when this node is clicked. `.style(&[...])` sets the base look, and `.hover(&[...])` sets the look while the pointer is over it.
 
 ## The whole loop
 
 | Part | What it is | When it runs |
 | --- | --- | --- |
-| `init` | The first model | Once, at the start |
+| `init` | The initial model | Once, at mount |
 | `view` | The screen, for a model | After every update |
-| `update` | The next model, after a message | For every message |
+| `update` | How a message changes the model | For every message |
 
-The user clicks, a message goes to `update`, `update` returns a model, `view` shows it. Then the program waits for the next message. [How a program runs](/core/how-it-runs/) follows one click all the way around.
+The user clicks, a message goes to `update`, `update` mutates `self`, and `view` draws the updated state. Then the component waits for the next message. [How a program runs](/core/how-it-runs/) follows one click all the way around.
 
 ## Run it yourself
 
-The program above knows nothing about where it runs. The quickest way to run one is the Loom template, whose `silk/app.silk` is this counter:
+The component above knows nothing about where it runs. The quickest way to run one is the Loom template, whose `silk/app.silk` is this counter:
 
 ```sh
 silk init my-app -t ui-loom
@@ -88,7 +86,7 @@ silk dev
 
 The window restarts when you change `silk/app.silk`. [Get started](/start/) has the rest: building, and running the same app in a browser page.
 
-The template's tasks write the host for you: the few lines that open a window or mount the program in a page. To see what is in one, [your first window](/native/) writes it by hand, and [in the browser](/core/browser/) does the same for a web page.
+The template's tasks write the host for you: the few lines that open a window or mount the component in a page. To see what is in one, [your first window](/native/) writes it by hand, and [in the browser](/core/browser/) does the same for a web page.
 
 To use Loom in a package of your own, add it to `silk.toml`:
 
@@ -101,9 +99,9 @@ Loom lives in its own repository, [silk-lang/loom](https://github.com/silk-lang/
 
 ## Recap
 
-- A program is a **model** and three functions: `init`, `update`, `view`.
-- **Messages** are the only way the model changes, and `update` is the only place it does.
-- `view` describes the screen for a model. It never changes anything.
-- A piece of UI is a function that returns a `Node`.
+- A `Component<(), Message, never>` holds state in `Self` and implements `init`, `update`, and `view`.
+- **Messages** are the only way state changes, and `update` is the only place it does.
+- `view` describes the screen with chained builders on `View<Message>` and `Node<Message>`. It never mutates anything.
+- Reusable stateless UI is a function that returns a `Node`.
 
 Next: [build something bigger](/core/tutorial/), or see [how the loop runs](/core/how-it-runs/).

@@ -24,12 +24,13 @@ for components. Notes and Showcase above are external application examples.
 
 ## Writing an app
 
-An app is a model, a message union, and three functions. A small one, all of it:
+An app is a model (`Component<(), Message, never>`), a message union, and `init`, `update`, and `view`. A small one, all of it:
 
 ```silk
-import loom_components.lib { Theme, surface, heading, button, primaryButton }
-import loom.app { App, Context, NoCommand }
-import loom.ui { Ui }
+import loom.component { Component }
+import loom.cx { Cx }
+import loom.view { Node, View }
+import loom_components.lib { Theme, heading, surfaceNode }
 
 pub struct Counter {
   pub theme: Theme,
@@ -41,22 +42,33 @@ pub union Message {
   Reset,
 }
 
-impl App<Message, NoCommand> for Counter {
+impl Component<(), Message, never> for Counter {
+  effect fn init(_props: &(), _cx: &mut Cx<Message, never>) -> Counter
+    ! OutOfMemoryError ? &mut Allocator {
+    return Counter { theme: Theme.light(1), count: 0 }
+  }
+
   /// What the window shows, from the model alone. Called again after every update; the
   /// runtime diffs the result into tree mutations.
-  fn view(self: &Self, ui: &mut Ui<Message>) -> () {
+  fn view(self: &Self, _props: &(), h: &View<Message>) -> Node<Message> {
     let theme = self.theme
-    surface(&mut ui, &theme)
-    ui.padding(16.0)
-    ui.gap(8.0)
-    heading(&mut ui, &theme, 1, "Counter")
-    ui.box(|ui| { ui.testId("count"); ui.number(self.count) })
-    primaryButton(&mut ui, &theme, "Add one", || Message.Increment)
-    button(&mut ui, &theme, "Reset", || Message.Reset)
+    return surfaceNode(
+      h,
+      &theme,
+      &[
+        h.padding(16.0),
+        h.gap(8.0),
+        heading(h, &theme, 1, "Counter"),
+        h.box().testId("count").children(&[h.number(self.count)]),
+        h.button("Add one").onClick(Message.Increment),
+        h.button("Reset").onClick(Message.Reset),
+      ],
+    )
   }
 
   /// The only code that changes the model.
-  fn update(self: &mut Self, message: Message, cx: &mut Context<NoCommand>) -> () {
+  effect fn update(self: &mut Self, _props: &(), message: Message, _cx: &mut Cx<Message, never>) -> ()
+    ! OutOfMemoryError ? &mut Allocator {
     match move message {
       Message.Increment => { self.count = self.count + 1 }
       Message.Reset => { self.count = 0 }
@@ -71,16 +83,16 @@ runtime and the `harness` functions, which is how the tests drive apps.
 
 The rules that shape everything else:
 
-- **Handlers are never stored.** `|| Message.Increment` is called while the runtime dispatches
+- **Handlers are never stored.** `.onClick(Message.Increment)` is resolved while the runtime dispatches
   an event, by running `view` again along the event's path. A handler sees the model as it is
   when the event arrives.
 - **The model owns values, the tree owns interaction.** An input's text is in the model, but
   its caret, selection, undo and input method state are in the tree, as are focus, hover and
   scroll offsets.
-- **Effects are data.** `update` returns commands (`cx.command(...)`), and `perform` is the
-  only effectful code. It runs against services the host provides, so a test swaps a file for
-  memory. Timers, animation frames, key bindings and resizes are subscriptions the model asks
-  for and stops asking for.
+- **Effects run on fibers with injected services.** `update` uses `cx.spawn(...)` or
+  `cx.require<S>(...)` against services registered in the `FiberScheduler`, so a test swaps a file
+  store for memory. Timers, animation frames, key bindings and resizes are subscriptions the model
+  declares in `subscriptions`.
 - **Everything is inspectable.** The tree is plain data, so `describe` gives a text snapshot,
   `CpuSnapshot` a PNG, and in debug builds `SILK_UI_INSPECT` serves the inspector protocol to
   ui-inspect-cli, ui-inspect-mcp and the devtools window.
@@ -90,13 +102,14 @@ The rules that shape everything else:
 The harness drives the app through the tree's real input path, by what a person sees:
 
 ```silk
-let mut app = Runtime<Counter, Message, NoCommand>.make(Counter { theme: Theme.light(1), count: 0 })
-run app.start(&mut tree, 0.0)
-drop run clickRole(&mut app, &mut tree, viewport, Role.Button, "Add one")
-run press(&mut app, &mut tree, viewport, "Tab", 0)
-run typeText(&mut app, &mut tree, viewport, "hello")
-run tick(&mut app, &mut tree, 1.5, false)          // timers due by then
-let text = run snapshot(&mut tree, viewport)        // the describe snapshot
+let mut clock = VirtualClock.make()
+let mut app = run Runtime.mount<Counter, Message, VirtualClock>(&mut clock)
+run app.start(&mut tree)
+drop run clickRole(&mut app, &mut tree, &mut clock, viewport, Role.Button, "Add one")
+run press(&mut app, &mut tree, &mut clock, viewport, "Tab", 0)
+run typeText(&mut app, &mut tree, &mut clock, viewport, "hello")
+run tick(&mut app, &mut tree, &mut clock, 1.5, false)  // timers due by then
+let text = run snapshot(&mut tree, viewport)            // the describe snapshot
 ```
 
 Golden tests render a scene with `CpuSnapshot` and compare its PNG and `describe` text; see

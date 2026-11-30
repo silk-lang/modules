@@ -39,10 +39,10 @@ sudo apt-get install libx11-dev libxkbcommon-dev libwayland-dev wayland-protocol
 ::source examples/apps/hello/src/main.silk "effect fn counter"
 
 - `Window.make(title, width, height)` describes the window. Nothing opens yet.
-- `systemFonts()` loads the fonts installed on the machine: the ones text uses unless the program declares its own (see [Images and fonts](/core/images-and-fonts/#fonts)).
-- `show` opens the window and runs the program in it. It returns when the window closes, with the exit code.
+- `systemFonts()` loads the fonts installed on the machine: the ones text uses unless the component declares its own (see [Images and fonts](/core/images-and-fonts/#fonts)).
+- `show` opens the window and runs the component in it. It returns when the window closes, with the exit code.
 
-The four type arguments of `show` are the model, the message type, the command type, and what the commands need. The counter has no commands, so those are `NoCommand` and `never`.
+The two type arguments of `show` are the root component and its message type (`<Counter, Message>`).
 
 ## Two threads
 
@@ -52,7 +52,7 @@ Desktop systems want their event loop on the main thread. `launch` keeps it ther
 
 ::source examples/apps/hello/src/main.silk "fn app"
 
-`app` is where the program gets what it needs. Here that is memory, and a handler that turns a failure into an exit code. An app with [commands](/core/commands/) provides their services in the same place, as the next page shows.
+`app` is where the runtime gets what it needs: here a system allocator and top-level error handling (`failed`). An app that registers extra scheduler capabilities (`DiskEnv`, `WorkerEnv`) uses `showWith`, as the next pages show.
 
 ## A bigger program, the same way
 

@@ -22,8 +22,8 @@ pub const HEART: string<'static> = "icons/heart.svg"
 
 | In the view | What it shows | The file |
 | --- | --- | --- |
-| `h.image("photos/dusk.png", attrs)` | A raster image | A PNG or JPEG |
-| `h.icon("icons/heart.svg", attrs)` | A vector icon | An SVG |
+| `h.image("photos/dusk.png")` | A raster image | A PNG or JPEG |
+| `h.icon("icons/heart.svg")` | A vector icon | An SVG |
 | `css.fontFamily(DISPLAY)` | Text in a font | TTF or OTF files (WOFF2 on a page) |
 
 The URL's scheme says how it loads:
@@ -35,11 +35,11 @@ The URL's scheme says how it loads:
 | `file:///home/me/a.png` | A local file (native only) |
 | `data:image/png;base64,...` | The URL itself, base64 or percent-encoded (`data:image/svg+xml,%3Csvg...`) |
 
-Each URL loads once, however many nodes show it. Until it has loaded, the node shows nothing. `h.onLoad(message)` and `h.onError(message)` say when it is ready or could not be loaded, as the DOM's `load` and `error` events do.
+Each URL loads once, however many nodes show it. Until it has loaded, the node shows nothing. `.onLoad(message)` and `.onError(message)` say when it is ready or could not be loaded, as the DOM's `load` and `error` events do.
 
 ## Raster images
 
-`h.image` is the `<img>` of Silk UI. It takes the URL and the usual attributes. Give it a label, which is its alt text.
+`h.image(url)` is the `<img>` of Silk UI. Chain `.label(...)` (its alt text) and `.style(...)` on the returned node.
 
 ::source examples/src/core/album.silk "fn viewer"
 
@@ -60,7 +60,7 @@ Draw an icon's shapes with `fill="currentColor"` or `stroke="currentColor"`. In 
 
 An icon scales without blurring, so size it with `css.width` and `css.height` and use the same file everywhere. Without a size it takes the `width` and `height` of its `<svg>`, as an inline `<svg>` does, and a square of the font size when the file gives none.
 
-`h.image` takes an SVG file too, as an `<img>` does, and draws it the same way. A small icon can live in the view as a `data:` URL: `h.icon("data:image/svg+xml,<svg ...>...</svg>", attrs)`.
+`h.image` takes an SVG file too, as an `<img>` does, and draws it the same way. A small icon can live in the view as a `data:` URL: `h.icon("data:image/svg+xml,<svg ...>...</svg>").style(...)`.
 
 ## Fonts
 
@@ -85,7 +85,7 @@ The program says where its fonts come from in `fonts`, the way a page has `@font
 ::source examples/src/core/album.silk "pub fn declareFonts"
 
 ```silk
-fn fonts(model: &Album, fonts: &mut Fonts) -> () {
+fn fonts(self: &Self, _props: &(), fonts: &mut Fonts) -> () {
   declareFonts(&mut fonts)
 }
 ```
@@ -132,9 +132,9 @@ Run it with `silk run --manifest-path docs/examples/apps/album/silk.toml`.
 
 ## Recap
 
-- A view names images and icons by URL: `h.image("photos/dusk.png", attrs)`, `h.icon("icons/heart.svg", attrs)`. The scheme picks the loader; relative URLs are the app's own files.
+- A view names images and icons by URL: `h.image("photos/dusk.png")`, `h.icon("icons/heart.svg")`. The scheme picks the loader; relative URLs are the app's own files.
 - A page loads them like any `<img>` or `@font-face`. A native window serves the files the program carries with `window.file`, and loads `https:`, `file:` and `data:` URLs itself.
-- `h.onLoad` and `h.onError` say when a picture is ready or failed.
+- `.onLoad` and `.onError` say when a picture is ready or failed.
 - Icons are SVGs whose `currentColor` is the text color. Images are PNGs or JPEGs, sized with CSS and fitted with `object-fit`.
 - A `Font` constant is a `font-family` list. `fonts` declares where each face comes from (`fonts.face`, `fonts.stylesheet`) and the families of installed fonts (`fonts.family`).
 - `css.fontWeight` takes any weight a font has. A variable font has all of them in one file.

@@ -38,6 +38,11 @@ MF45 adds no field. Its engine change is two functions only a compiler calls
 (`js_compiled_inline.recordFromCache`, `js_shapes.hashedShapeOf`); budget on the merging engine
 `56864af` (with M3): worst Splay +0.37%, every benchmark within 0.5% (`f45/README.md`).
 
+M5a adds no field. Its engine change is `FieldLayout` (a compiler's view of the field caches
+and the polyFields table, not engine state) and the named constants `POLY_ATOM_SHIFT`,
+`POLY_HASH_MULTIPLIER`, `POLY_HASH_SHIFT` and `FIELD_SPARE` in `js_core_types`; budget on the
+merging engine `bcc8ce7`: worst Splay +0.37%, every benchmark within 0.5% (`5a/README.md`).
+
 
 MCD totals: `RuntimeState` +8 bytes (in `CompiledTable`). `VarRef.isConst` (bool) became
 `VarRef.flags` (u8) in the same byte: the fast write paths test `VARREF_CONST | VARREF_WATCHED`

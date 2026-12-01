@@ -1,0 +1,1000 @@
+//! Representation selection (step 1 design 5.4): on the uncounted form, every value takes the
+//! narrowest of `i32`, `f64`, `bool`, `ref`, `optref` and `value` that holds its content, so the
+//! register backend keeps it in one register (two for a `value`) and guards stay rare.
+//!
+//! `narrow` runs before the second hoist, `finish` after it (the design's decisions of
+//! increment 2):
+//!
+//! - **optref** (5.4 part 6): reads that are compared with null and used as objects, and the
+//!   loop parameters they reach, become nullable object pointers (`to.optref` after the read,
+//!   `is.null` for the tests, `nonnull.ref` for the object uses).
+//! - **ref** (part 1): `check.tag v, -1` becomes `to.ref v`; an operation that takes an object
+//!   gets a `to.ref` of its operand in front of it, with its own exit (common values keeps the
+//!   dominating one).
+//! - **edge unboxing** (part 2): a block parameter whose uses unbox it (or narrow it to a `ref`)
+//!   takes the unboxed value; boxes on its edges pass their operand, other arguments get the
+//!   guard on the edge with an exit at the loop header's state.
+//! - **array checks** (part 4): a plain element access reads through `check.array` of its
+//!   object, unless earlier code of the function left at its pc.
+//! - **dead locals** (part 3): a guard's exit writes `undefined` for a local the bytecode does not
+//!   read again from the exit's offset; dead parameter elimination (ssa_simplify) then drops
+//!   what only those slots named (`l`, `h`, `m` in `am3`).
+//! - `finish`: exit slots name the dominating `ref` of a value, `is.callee`, `inline.frame` and
+//!   `get.length` take it (and `get.length` a dominating `check.array`), and a value whose every
+//!   use a `to.ref` dominates is passed on as `box.ref` so it dies at the guard.
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import ssa { Function, Inst, Type, Own, RootKind, Op, Imm, NONE, FIELD_STEPS, ELEM_TRY, readsK }
+import ssa
+import ssa_translate { FunctionInput }
+import ssa_verify { readsA, readsB }
+import ssa_simplify { Forward, removeInst, defOp, defOperand, terminatorIndex, fixSlots, pointOf }
+import ssa_state { Graph, Liveness, graphOf, dominates, headerOf, livenessOf, through, exitWith, split, undefinedValue }
+
+/// The edge-argument marker in a use list (`Uses.at`): the rest is a position in `Function.edgeArgs`.
+const EDGE_USE: u32 = 0x80000000
+
+/// The uses of every value: those of value v are `at[first[v] .. first[v + 1]]`, each an
+/// instruction index times 4 plus the operand (0 `a`, 1 `b`, 2 `k`), or EDGE_USE plus the
+/// position of an edge argument. Exit slots are not listed.
+struct Uses { first: List<u32>, at: List<u32>, edgeOf: List<u32> }
+
+effect fn usesOf(f: &Function) -> Uses ! OutOfMemoryError ? &mut Allocator {
+  let n = f.values.length()
+  let mut count = List<u32>.make()
+  run count.appendRepeated(0, n + 1)
+  let mut i: usize = 0
+  while i < f.insts.length() {
+    let inst = f.insts.get(i)
+    if inst.op != Op.Removed {
+      if readsA(inst.op) { bump(&mut count, inst.a) }
+      if readsB(inst.op) { bump(&mut count, inst.b) }
+      if readsK(inst.op) { bump(&mut count, i32.wrappingToU32(inst.k)) }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < f.edgeArgs.length() { bump(&mut count, f.edgeArgs.get(i)) i = i + 1 }
+  let mut first = List<u32>.make()
+  run first.appendRepeated(0, n + 1)
+  let mut v: usize = 0
+  while v < n { let c = first.get(v) + count.get(v + 1) first.set(v + 1, c) v = v + 1 }
+  let mut next = List<u32>.make()
+  run next.appendSlice(first.asSlice())
+  let mut at = List<u32>.make()
+  run at.appendRepeated(0, u32.toUsize(first.get(n)))
+  i = 0
+  while i < f.insts.length() {
+    let inst = f.insts.get(i)
+    if inst.op != Op.Removed {
+      let base = usize.toU32(i) * 4
+      if readsA(inst.op) { place(&mut next, &mut at, inst.a, base) }
+      if readsB(inst.op) { place(&mut next, &mut at, inst.b, base + 1) }
+      if readsK(inst.op) { place(&mut next, &mut at, i32.wrappingToU32(inst.k), base + 2) }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < f.edgeArgs.length() { place(&mut next, &mut at, f.edgeArgs.get(i), u32.bitOr(EDGE_USE, usize.toU32(i))) i = i + 1 }
+  // The edge each argument position belongs to.
+  let mut edgeOf = List<u32>.make()
+  run edgeOf.appendRepeated(NONE, f.edgeArgs.length())
+  let mut e: usize = 0
+  while e < f.edges.length() {
+    let edge = f.edges.get(e)
+    let mut g: u32 = 0
+    while g < edge.argCount { edgeOf.set(u32.toUsize(edge.firstArg + g), usize.toU32(e)) g = g + 1 }
+    e = e + 1
+  }
+  return Uses { first: move first, at: move at, edgeOf: move edgeOf }
+}
+fn bump(count: &mut List<u32>, v: u32) -> () {
+  if u32.toUsize(v) + 1 >= count.length() { return () }
+  let c = count.get(u32.toUsize(v) + 1) + 1
+  count.set(u32.toUsize(v) + 1, c)
+}
+fn place(next: &mut List<u32>, at: &mut List<u32>, v: u32, entry: u32) -> () {
+  if u32.toUsize(v) + 1 >= next.length() { return () }
+  let slot = next.get(u32.toUsize(v))
+  at.set(u32.toUsize(slot), entry)
+  next.set(u32.toUsize(v), slot + 1)
+}
+fn operandOf(inst: Inst, which: u32) -> u32 {
+  if which == 0 { return inst.a }
+  if which == 1 { return inst.b }
+  return i32.wrappingToU32(inst.k)
+}
+fn withOperand(inst: Inst, which: u32, v: u32) -> Inst {
+  let mut out = inst
+  if which == 0 { out.a = v } else if which == 1 { out.b = v } else { out.k = u32.wrappingToI32(v) }
+  return out
+}
+
+/// Lists by key (a value): the items of key v are `items[first[v] .. first[v + 1]]`, in the
+/// order they were added (instruction order).
+struct Lists { first: List<u32>, items: List<u32> }
+effect fn group(n: usize, keys: &List<u32>, items: &List<u32>) -> Lists ! OutOfMemoryError ? &mut Allocator {
+  let mut first = List<u32>.make()
+  run first.appendRepeated(0, n + 1)
+  let mut i: usize = 0
+  while i < keys.length() { bump(&mut first, keys.get(i)) i = i + 1 }
+  let mut v: usize = 0
+  while v < n { let c = first.get(v) + first.get(v + 1) first.set(v + 1, c) v = v + 1 }
+  let mut next = List<u32>.make()
+  run next.appendSlice(first.asSlice())
+  let mut out = List<u32>.make()
+  run out.appendRepeated(NONE, u32.toUsize(first.get(n)))
+  i = 0
+  while i < keys.length() { place(&mut next, &mut out, keys.get(i), items.get(i)) i = i + 1 }
+  return Lists { first: move first, items: move out }
+}
+
+fn has(list: &List<u32>, value: u32) -> bool {
+  let mut i: usize = 0
+  while i < list.length() { if list.get(i) == value { return true } i = i + 1 }
+  return false
+}
+fn isImm(f: &Function, v: u32, tag: Imm) -> bool {
+  let def = f.value(v).def
+  if def == NONE { return false }
+  let inst = f.inst(def)
+  return inst.op == Op.Imm && inst.k == u8.toI32(Imm.value(tag)) && f.value(v).ty == Type.Value
+}
+/// Whether instruction `i` comes before instruction `j` on every path to `j` (compacted, or
+/// both from before the last insertion).
+fn instDominates(f: &Function, graph: &Graph, i: u32, j: u32) -> bool {
+  let bi = f.inst(i).block
+  let bj = f.inst(j).block
+  if bi == bj { return i < j }
+  return dominates(&graph.idom, bi, bj)
+}
+/// Inserts `op` of `a` with a result of type `ty` in front of instruction `before`, with
+/// `exit` (NONE for none) and the pc of `pc`.
+effect fn insert(f: &mut Function, before: u32, op: Op, ty: Type, a: u32, exit: u32, pc: u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let mut own = Own.Unboxed
+  if ty == Type.Value {
+    own = Own.Held
+    if op == Op.BoxI32 || op == Op.BoxBool || op == Op.BoxF64 { own = Own.Imm }
+  }
+  let v = run f.insertBefore(before, op, true, ty, own, a, NONE, 0)
+  let at = usize.toU32(f.insts.length() - 1)
+  let mut made = f.inst(at)
+  made.exit = exit
+  made.pc = pc
+  f.setInst(at, made)
+  return v
+}
+/// Whether `inst` takes a `ref` as its object operand `a` (the verifier's list; `get.elem`
+/// of a for-of step that leaves Uninitialized for other iterables takes a `value`).
+fn takesObject(inst: Inst) -> bool {
+  let op = inst.op
+  return op == Op.GetField || op == Op.PutField || (op == Op.GetElem && inst.k != ELEM_TRY) || op == Op.PutElem || op == Op.CheckShape || op == Op.CheckCallee
+}
+/// Whether operand `which` of `inst` is one an `optref` or a boxed value can feed as a value:
+/// a store's value, a call's operand, `return`, the generic operations.
+fn valueUse(inst: Inst, which: u32) -> bool {
+  let op = inst.op
+  if (op == Op.PutField || op == Op.PutElem) && which == 1 { return true }
+  if op == Op.GetElem && inst.k == ELEM_TRY && which == 0 { return true }
+  return op == Op.PutVar || op == Op.PutScope || op == Op.CallArg || op == Op.Call || op == Op.Return || op == Op.GetKey
+    || op == Op.InstanceOf || op == Op.Equals || op == Op.IsCallee || op == Op.InlineFrame || op == Op.GetLength
+}
+
+/// The guards a step of `narrow` places on edges. Per edge as the step's compaction numbered
+/// it: its target, whether a guard can go on it (0 not asked yet, 1 yes, 2 no) and the
+/// values of the loop header's state as it carries it (`values[first[e] ..]`, worked out
+/// before any argument changes: a back edge whose argument is rewritten no longer names
+/// what its poll's state names), the edge that carries its arguments once split, and the
+/// jump a guard goes in front of.
+struct EdgeGuards { target: List<u32>, ok: List<u8>, first: List<u32>, values: List<u32>, carrier: List<u32>, jump: List<u32>, scratch: List<u32> }
+effect fn edgeGuards(f: &Function) -> EdgeGuards ! OutOfMemoryError ? &mut Allocator {
+  let edges = f.edges.length()
+  let mut target = List<u32>.make()
+  let mut e: usize = 0
+  while e < edges { run target.append(f.edges.get(e).target) e = e + 1 }
+  let mut ok = List<u8>.make() run ok.appendRepeated(0, edges)
+  let mut first = List<u32>.make() run first.appendRepeated(NONE, edges)
+  let mut carrier = List<u32>.make() run carrier.appendRepeated(NONE, edges)
+  let mut jump = List<u32>.make() run jump.appendRepeated(NONE, edges)
+  return EdgeGuards { target: move target, ok: move ok, first: move first, values: List<u32>.make(), carrier: move carrier, jump: move jump, scratch: List<u32>.make() }
+}
+
+/// Whether a guard can go on edge `e`: its target heads a loop whose latch polls, at an offset
+/// earlier code did not deoptimize at, and the header's state as `e` carries it is known
+/// (then kept for guardEdge). Asked before any argument of the step changes.
+effect fn guardable(f: &mut Function, graph: &Graph, guards: &mut EdgeGuards, e: u32, sites: &List<u32>, liveness: &Liveness, undefined: &mut u32) -> bool
+  ! OutOfMemoryError ? &mut Allocator {
+  let known = guards.ok.get(u32.toUsize(e))
+  if known != 0 { return known == 1 }
+  guards.ok.set(u32.toUsize(e), 2)
+  let header = headerOf(&f.*, graph, guards.target.get(u32.toUsize(e)))
+  if header.poll == NONE { return false }
+  let state = f.exit(f.inst(header.poll).exit)
+  if has(sites, state.pc) { return false }
+  if !run through(&mut f, graph, state, header.back, e, graph.source.get(u32.toUsize(e)), liveness, &mut undefined, &mut guards.scratch) { return false }
+  guards.first.set(u32.toUsize(e), usize.toU32(guards.values.length()))
+  let mut i: usize = 0
+  while i < guards.scratch.length() { run guards.values.append(guards.scratch.get(i)) i = i + 1 }
+  guards.ok.set(u32.toUsize(e), 1)
+  return true
+}
+
+/// Places guard `op` (result type `ty`) of argument `g` of edge `e`, which guardable accepted,
+/// on the edge: in front of the jump that ends its source when that is the edge's only way
+/// out, else in a new block on the edge. Its exit is the loop header's state guardable kept;
+/// the edge passes the guard's result.
+effect fn guardEdge(f: &mut Function, graph: &Graph, guards: &mut EdgeGuards, e: u32, g: u32, op: Op, ty: Type) -> () ! OutOfMemoryError ? &mut Allocator {
+  let h = guards.target.get(u32.toUsize(e))
+  let from = graph.source.get(u32.toUsize(e))
+  let header = headerOf(&f.*, graph, h)
+  let state = f.exit(f.inst(header.poll).exit)
+  let mut carrier = guards.carrier.get(u32.toUsize(e))
+  if carrier == NONE { carrier = e }
+  let mut jump = guards.jump.get(u32.toUsize(e))
+  if jump == NONE {
+    let term = terminatorIndex(&f.*, from)
+    if f.inst(term).op == Op.Jump { jump = term }
+    else {
+      drop run split(&mut f, e, h)
+      carrier = usize.toU32(f.edges.length() - 1)
+      jump = usize.toU32(f.insts.length() - 1)
+      guards.carrier.set(u32.toUsize(e), carrier)
+    }
+    guards.jump.set(u32.toUsize(e), jump)
+  }
+  let edge = f.edge(carrier)
+  let a = f.edgeArg(edge, g)
+  let v = run insert(&mut f, jump, op, ty, a, NONE, state.pc)
+  let at = usize.toU32(f.insts.length() - 1)
+  guards.scratch.clear()
+  let base = u32.toUsize(guards.first.get(u32.toUsize(e)))
+  let mut i: usize = 0
+  while i < u32.toUsize(f.slotCount(state)) { run guards.scratch.append(guards.values.get(base + i)) i = i + 1 }
+  drop run exitWith(&mut f, at, state, &guards.scratch)
+  f.setEdgeArg(edge.firstArg + g, v)
+}
+
+/// The shared constant an `optref` null argument passes (the end of the entry block).
+effect fn nullConstant(f: &mut Function, cached: &mut u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  if cached.* != NONE { return cached.* }
+  let entry = f.blocks.get(0)
+  let v = run f.insertBefore(entry.firstInst + entry.instCount - 1, Op.Imm, true, Type.OptRef, Own.Unboxed, NONE, NONE, u8.toI32(Imm.value(Imm.Null)))
+  cached.* = v
+  return v
+}
+
+fn find(parent: &mut List<u32>, v: u32) -> u32 {
+  let mut x = v
+  while parent.get(u32.toUsize(x)) != x { x = parent.get(u32.toUsize(x)) }
+  let mut y = v
+  while parent.get(u32.toUsize(y)) != x { let next = parent.get(u32.toUsize(y)) parent.set(u32.toUsize(y), x) y = next }
+  return x
+}
+
+// ---- optref (part 6) ----
+
+/// What a use of a candidate `optref` is (optrefFits).
+const USE_NONE: u8 = 0
+const USE_NULL: u8 = 1
+const USE_OBJECT: u8 = 2
+const USE_VALUE: u8 = 3
+fn optrefUse(f: &Function, inst: Inst, which: u32, v: u32) -> u8 {
+  let op = inst.op
+  if op == Op.TagIs { if (inst.k & 2) != 0 { return USE_NULL } return USE_NONE }
+  if op == Op.Equals {
+    let other = if which == 0 { inst.b } else { inst.a }
+    if other != v && (isImm(f, other, Imm.Null) || (isImm(f, other, Imm.Undefined) && inst.k == 0)) { return USE_NULL }
+    return USE_VALUE
+  }
+  if op == Op.CheckTag { if inst.k == -1 { return USE_OBJECT } return USE_NONE }
+  if takesObject(inst) && which == 0 { return USE_OBJECT }
+  if valueUse(inst, which) { return USE_VALUE }
+  return USE_NONE
+}
+
+/// Narrows the reads and parameters of the optref rule (design 5.4 part 6). `f` compacted.
+effect fn optrefs(f: &mut Function, sites: &List<u32>, liveness: &Liveness) -> () ! OutOfMemoryError ? &mut Allocator {
+  let n = f.values.length()
+  let graph = run graphOf(&f.*)
+  let uses = run usesOf(&f.*)
+  let mut undefined = NONE
+  let mut guards = run edgeGuards(&f.*)
+  let mut member = List<bool>.make()
+  run member.appendRepeated(false, n)
+  let count = f.insts.length()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    let read = (inst.op == Op.GetField && (inst.k & FIELD_STEPS) == 0) || (inst.op == Op.GetElem && inst.k == 0)
+    if read && inst.result != NONE && f.value(inst.result).ty == Type.Value && !has(sites, f.exit(inst.exit).pc) { member.set(u32.toUsize(inst.result), true) }
+    i = i + 1
+  }
+  let mut b: u32 = 0
+  while b < f.blockCount() {
+    let block = f.blocks.get(u32.toUsize(b))
+    let mut g: u32 = 0
+    while g < block.paramCount { let p = f.paramAt(block, g) if f.value(p).ty == Type.Value { member.set(u32.toUsize(p), true) } g = g + 1 }
+    b = b + 1
+  }
+  let mut settled = false
+  while !settled {
+    settled = true
+    let mut changed = true
+    while changed {
+      changed = false
+      let mut v: usize = 0
+      while v < n {
+        if member.get(v) {
+          let mut k = uses.first.get(v)
+          while k < uses.first.get(v + 1) {
+            let entry = uses.at.get(u32.toUsize(k))
+            if (entry & EDGE_USE) == 0 && optrefUse(&f.*, f.inst(entry / 4), entry % 4, usize.toU32(v)) == USE_NONE { member.set(v, false) changed = true break }
+            k = k + 1
+          }
+        }
+        v = v + 1
+      }
+      b = 1
+      while b < f.blockCount() {
+        let block = f.blocks.get(u32.toUsize(b))
+        let mut g: u32 = 0
+        while g < block.paramCount {
+          let p = f.paramAt(block, g)
+          if member.get(u32.toUsize(p)) {
+            let mut k = graph.first.get(u32.toUsize(b))
+            while k < graph.first.get(u32.toUsize(b) + 1) {
+              let e = graph.edges.get(u32.toUsize(k))
+              let a = f.edgeArg(f.edge(e), g)
+              if !member.get(u32.toUsize(a)) && !isImm(&f.*, a, Imm.Null) {
+                // An immediate other than null would fail the guard every time.
+                let fits = f.value(a).ty == Type.Value && defOp(&f.*, a) != Op.Imm && run guardable(&mut f, &graph, &mut guards, e, sites, liveness, &mut undefined)
+                if !fits { member.set(u32.toUsize(p), false) changed = true break }
+              }
+              k = k + 1
+            }
+          }
+          g = g + 1
+        }
+        b = b + 1
+      }
+    }
+    // Each set of members joined by edges needs a null test among its uses.
+    let mut parent = List<u32>.make()
+    let mut v: usize = 0
+    while v < n { run parent.append(usize.toU32(v)) v = v + 1 }
+    let mut e: usize = 0
+    while e < f.edges.length() {
+      let edge = f.edges.get(e)
+      let target = f.blocks.get(u32.toUsize(edge.target))
+      let mut g: u32 = 0
+      while g < edge.argCount {
+        let a = f.edgeArg(edge, g) let p = f.paramAt(target, g)
+        if member.get(u32.toUsize(a)) && member.get(u32.toUsize(p)) {
+          let x = find(&mut parent, a) let y = find(&mut parent, p)
+          if x != y { parent.set(u32.toUsize(x), y) }
+        }
+        g = g + 1
+      }
+      e = e + 1
+    }
+    let mut tested = List<bool>.make()
+    run tested.appendRepeated(false, n)
+    v = 0
+    while v < n {
+      if member.get(v) {
+        let mut k = uses.first.get(v)
+        while k < uses.first.get(v + 1) {
+          let entry = uses.at.get(u32.toUsize(k))
+          if (entry & EDGE_USE) == 0 && optrefUse(&f.*, f.inst(entry / 4), entry % 4, usize.toU32(v)) == USE_NULL {
+            let root = find(&mut parent, usize.toU32(v))
+            tested.set(u32.toUsize(root), true)
+          }
+          k = k + 1
+        }
+      }
+      v = v + 1
+    }
+    v = 0
+    while v < n {
+      if member.get(v) && !tested.get(u32.toUsize(find(&mut parent, usize.toU32(v)))) { member.set(v, false) settled = false }
+      v = v + 1
+    }
+  }
+  // Rewrite. Each read's `to.optref` right after it, with the read's exit.
+  let mut rep = List<u32>.make()
+  run rep.appendRepeated(NONE, n)
+  let mut found = false
+  i = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    if inst.result != NONE && member.get(u32.toUsize(inst.result)) && inst.op != Op.Removed {
+      let x = run insert(&mut f, usize.toU32(i) + 1, Op.ToOptRef, Type.OptRef, inst.result, inst.exit, inst.pc)
+      rep.set(u32.toUsize(inst.result), x)
+      found = true
+    }
+    i = i + 1
+  }
+  b = 0
+  while b < f.blockCount() {
+    let block = f.blocks.get(u32.toUsize(b))
+    let mut g: u32 = 0
+    while g < block.paramCount {
+      let p = f.paramAt(block, g)
+      if member.get(u32.toUsize(p)) {
+        f.setType(p, Type.OptRef) f.setOwnership(p, Own.Unboxed, RootKind.None, NONE)
+        rep.set(u32.toUsize(p), p)
+        found = true
+      }
+      g = g + 1
+    }
+    b = b + 1
+  }
+  if !found { return () }
+  // Instruction uses.
+  let mut v: usize = 0
+  while v < n {
+    if member.get(v) {
+      let x = rep.get(v)
+      let mut k = uses.first.get(v)
+      while k < uses.first.get(v + 1) {
+        let entry = uses.at.get(u32.toUsize(k))
+        k = k + 1
+        if (entry & EDGE_USE) != 0 { continue }
+        let at = entry / 4
+        let which = entry % 4
+        let inst = f.inst(at)
+        let kind = optrefUse(&f.*, inst, which, usize.toU32(v))
+        if kind == USE_NULL {
+          let mut test = inst test.op = Op.IsNull test.a = x test.b = NONE test.k = 0 test.exit = NONE
+          f.setInst(at, test)
+        } else if kind == USE_OBJECT && inst.op == Op.CheckTag {
+          drop run insert(&mut f, at, Op.NonNullRef, Type.Ref, x, inst.exit, inst.pc)
+          removeInst(&mut f, u32.toUsize(at))
+        } else if kind == USE_OBJECT {
+          let r = run insert(&mut f, at, Op.NonNullRef, Type.Ref, x, inst.exit, inst.pc)
+          let changed = withOperand(f.inst(at), which, r)
+          f.setInst(at, changed)
+        } else {
+          let point = pointOf(&f.*, at)
+          let boxed = run insert(&mut f, point, Op.BoxOptRef, Type.Value, x, NONE, inst.pc)
+          let changed = withOperand(f.inst(at), which, boxed)
+          f.setInst(at, changed)
+        }
+      }
+    }
+    v = v + 1
+  }
+  // Edges: into members, a member's optref, the null constant, or a guard; from members into
+  // other parameters, a box.
+  let mut nullValue = NONE
+  let mut pending = List<u32>.make()
+  let edgeCountNow = f.edges.length()
+  let mut e: usize = 0
+  while e < edgeCountNow {
+    let edge = f.edges.get(e)
+    let target = f.blocks.get(u32.toUsize(edge.target))
+    let mut g: u32 = 0
+    while g < edge.argCount {
+      let a = f.edgeArg(edge, g)
+      let p = f.paramAt(target, g)
+      if member.get(u32.toUsize(p)) {
+        if member.get(u32.toUsize(a)) { f.setEdgeArg(edge.firstArg + g, rep.get(u32.toUsize(a))) }
+        else if isImm(&f.*, a, Imm.Null) { let c = run nullConstant(&mut f, &mut nullValue) f.setEdgeArg(edge.firstArg + g, c) }
+        else { run pending.append(usize.toU32(e)) run pending.append(g) }
+      } else if member.get(u32.toUsize(a)) {
+        let from = graph.source.get(e)
+        let term = terminatorIndex(&f.*, from)
+        let pc = f.inst(term).pc
+        let boxed = run insert(&mut f, term, Op.BoxOptRef, Type.Value, rep.get(u32.toUsize(a)), NONE, pc)
+        f.setEdgeArg(edge.firstArg + g, boxed)
+      }
+      g = g + 1
+    }
+    e = e + 1
+  }
+  // Exit slots name the optref.
+  let mut s: usize = 0
+  while s < f.slots.length() {
+    let mut slot = f.slots.get(s)
+    if member.get(u32.toUsize(slot.value)) && rep.get(u32.toUsize(slot.value)) != slot.value { slot.value = rep.get(u32.toUsize(slot.value)) f.slots.set(s, slot) }
+    s = s + 1
+  }
+  let mut q: usize = 0
+  while q < pending.length() {
+    run guardEdge(&mut f, &graph, &mut guards, pending.get(q), pending.get(q + 1), Op.ToOptRef, Type.OptRef)
+    q = q + 2
+  }
+  f.work = f.work + usize.toU64(f.insts.length() + f.slots.length())
+}
+
+// ---- ref (part 1) ----
+
+/// `check.tag v, -1` becomes `to.ref v`; an operation that takes an object gets a `to.ref` of
+/// a `value` operand in front of it, with its own exit.
+effect fn refs(f: &mut Function) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = f.insts.length()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    let at = usize.toU32(i)
+    if inst.op == Op.CheckTag && inst.k == -1 && f.value(inst.a).ty == Type.Value {
+      drop run insert(&mut f, at, Op.ToRef, Type.Ref, inst.a, inst.exit, inst.pc)
+      removeInst(&mut f, i)
+    } else if takesObject(inst) && f.value(inst.a).ty == Type.Value {
+      let r = run insert(&mut f, at, Op.ToRef, Type.Ref, inst.a, inst.exit, inst.pc)
+      let mut user = f.inst(at) user.a = r f.setInst(at, user)
+    }
+    i = i + 1
+  }
+  f.work = f.work + usize.toU64(count)
+}
+
+// ---- edge unboxing (part 2) ----
+
+const KIND_NONE: u8 = 0
+const KIND_I32: u8 = 1
+const KIND_F64: u8 = 2
+const KIND_BOOL: u8 = 3
+const KIND_REF: u8 = 4
+const KIND_MIXED: u8 = 5
+fn kindOfUse(op: Op) -> u8 {
+  if op == Op.Unbox { return KIND_I32 }
+  if op == Op.UnboxF64 { return KIND_F64 }
+  if op == Op.UnboxBool { return KIND_BOOL }
+  if op == Op.ToRef { return KIND_REF }
+  return KIND_NONE
+}
+fn unboxOf(kind: u8) -> Op {
+  if kind == KIND_I32 { return Op.Unbox }
+  if kind == KIND_F64 { return Op.UnboxF64 }
+  if kind == KIND_BOOL { return Op.UnboxBool }
+  return Op.ToRef
+}
+fn boxOf(kind: u8) -> Op {
+  if kind == KIND_I32 { return Op.BoxI32 }
+  if kind == KIND_F64 { return Op.BoxF64 }
+  if kind == KIND_BOOL { return Op.BoxBool }
+  return Op.BoxRef
+}
+fn typeOf(kind: u8) -> Type {
+  if kind == KIND_I32 { return Type.I32 }
+  if kind == KIND_F64 { return Type.F64 }
+  if kind == KIND_BOOL { return Type.Bool }
+  return Type.Ref
+}
+fn merge(a: u8, b: u8) -> u8 {
+  if a == KIND_NONE { return b }
+  if b == KIND_NONE || a == b { return a }
+  return KIND_MIXED
+}
+
+/// What argument `a` passes to a parameter of `kind` from block `from`: the box's operand, a
+/// guard's result available at the end of `from`, or NONE when it needs a guard on the edge.
+fn passed(f: &Function, graph: &Graph, guards: &Lists, kind: u8, a: u32, from: u32) -> u32 {
+  let o = defOp(f, a)
+  if o == boxOf(kind) { return defOperand(f, a) }
+  let mut k = guards.first.get(u32.toUsize(a))
+  while k < guards.first.get(u32.toUsize(a) + 1) {
+    let g = f.inst(guards.items.get(u32.toUsize(k)))
+    if g.op == unboxOf(kind) && dominates(&graph.idom, g.block, from) { return g.result }
+    k = k + 1
+  }
+  return NONE
+}
+
+/// Unboxes the block parameters whose uses unbox them or narrow them to `ref` (design 5.4
+/// part 2). `f` compacted.
+effect fn unboxEdges(f: &mut Function, sites: &List<u32>, liveness: &Liveness) -> () ! OutOfMemoryError ? &mut Allocator {
+  let n = f.values.length()
+  let graph = run graphOf(&f.*)
+  let uses = run usesOf(&f.*)
+  let mut undefined = NONE
+  let mut edgeGuardsOf = run edgeGuards(&f.*)
+  // The guards of each value, for an argument a guard in front of the edge already proved.
+  let mut keys = List<u32>.make()
+  let mut items = List<u32>.make()
+  let count = f.insts.length()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    if kindOfUse(inst.op) != KIND_NONE && inst.op != Op.Removed { run keys.append(inst.a) run items.append(usize.toU32(i)) }
+    i = i + 1
+  }
+  let guardsOf = run group(n, &keys, &items)
+  // Each value parameter's kind from its uses, then joined over the parameters edges connect.
+  let mut kind = List<u8>.make()
+  run kind.appendRepeated(KIND_NONE, n)
+  let mut parent = List<u32>.make()
+  let mut v: usize = 0
+  while v < n { run parent.append(usize.toU32(v)) v = v + 1 }
+  let mut isParam = List<bool>.make()
+  run isParam.appendRepeated(false, n)
+  let mut b: u32 = 1
+  while b < f.blockCount() {
+    let block = f.blocks.get(u32.toUsize(b))
+    let mut g: u32 = 0
+    while g < block.paramCount {
+      let p = f.paramAt(block, g)
+      if f.value(p).ty == Type.Value {
+        isParam.set(u32.toUsize(p), true)
+        let mut k = uses.first.get(u32.toUsize(p))
+        while k < uses.first.get(u32.toUsize(p) + 1) {
+          let entry = uses.at.get(u32.toUsize(k))
+          if (entry & EDGE_USE) == 0 && entry % 4 == 0 { let joined = merge(kind.get(u32.toUsize(p)), kindOfUse(f.inst(entry / 4).op)) kind.set(u32.toUsize(p), joined) }
+          k = k + 1
+        }
+      }
+      g = g + 1
+    }
+    b = b + 1
+  }
+  let mut e: usize = 0
+  while e < f.edges.length() {
+    let edge = f.edges.get(e)
+    let target = f.blocks.get(u32.toUsize(edge.target))
+    let mut g: u32 = 0
+    while g < edge.argCount {
+      let a = f.edgeArg(edge, g) let p = f.paramAt(target, g)
+      if isParam.get(u32.toUsize(a)) && isParam.get(u32.toUsize(p)) {
+        let x = find(&mut parent, a) let y = find(&mut parent, p)
+        if x != y { parent.set(u32.toUsize(x), y) }
+      }
+      g = g + 1
+    }
+    e = e + 1
+  }
+  // The kind of each set, then whether every argument from outside it fits.
+  let mut setKind = List<u8>.make()
+  run setKind.appendRepeated(KIND_NONE, n)
+  v = 0
+  while v < n {
+    if isParam.get(v) { let r = u32.toUsize(find(&mut parent, usize.toU32(v))) let joined = merge(setKind.get(r), kind.get(v)) setKind.set(r, joined) }
+    v = v + 1
+  }
+  e = 0
+  while e < f.edges.length() {
+    let edge = f.edges.get(e)
+    let target = f.blocks.get(u32.toUsize(edge.target))
+    let from = graph.source.get(e)
+    let mut g: u32 = 0
+    while g < edge.argCount {
+      let p = f.paramAt(target, g)
+      if isParam.get(u32.toUsize(p)) {
+        let r = u32.toUsize(find(&mut parent, p))
+        let k = setKind.get(r)
+        let a = f.edgeArg(edge, g)
+        if k != KIND_NONE && k != KIND_MIXED && !isParam.get(u32.toUsize(a)) {
+          let mut fits = passed(&f.*, &graph, &guardsOf, k, a, from) != NONE || (k == KIND_F64 && defOp(&f.*, a) == Op.BoxI32)
+          // An immediate would fail the guard every time.
+          if !fits && defOp(&f.*, a) != Op.Imm { fits = run guardable(&mut f, &graph, &mut edgeGuardsOf, usize.toU32(e), sites, liveness, &mut undefined) }
+          if !fits { setKind.set(r, KIND_MIXED) }
+        }
+      }
+      g = g + 1
+    }
+    e = e + 1
+  }
+  // Rewrite each chosen set: the parameters' type, their uses, their edges.
+  let mut chosen = List<u8>.make()
+  run chosen.appendRepeated(KIND_NONE, n)
+  let mut any = false
+  v = 0
+  while v < n {
+    if isParam.get(v) {
+      let k = setKind.get(u32.toUsize(find(&mut parent, usize.toU32(v))))
+      if k != KIND_NONE && k != KIND_MIXED { chosen.set(v, k) any = true }
+    }
+    v = v + 1
+  }
+  if !any { return () }
+  let mut forward = run Forward.make(&f.*)
+  v = 0
+  while v < n {
+    let k = chosen.get(v)
+    if k != KIND_NONE {
+      let p = usize.toU32(v)
+      f.setType(p, typeOf(k)) f.setOwnership(p, Own.Unboxed, RootKind.None, NONE)
+      let mut u = uses.first.get(v)
+      while u < uses.first.get(v + 1) {
+        let entry = uses.at.get(u32.toUsize(u))
+        u = u + 1
+        if (entry & EDGE_USE) != 0 { continue }
+        let at = entry / 4
+        let which = entry % 4
+        let inst = f.inst(at)
+        if which == 0 && inst.op == unboxOf(k) { run forward.replace(inst.result, p) removeInst(&mut f, u32.toUsize(at)) }
+        else {
+          let point = pointOf(&f.*, at)
+          let boxed = run insert(&mut f, point, boxOf(k), Type.Value, p, NONE, inst.pc)
+          let changed = withOperand(f.inst(at), which, boxed)
+          f.setInst(at, changed)
+        }
+      }
+    }
+    v = v + 1
+  }
+  let mut pending = List<u32>.make()
+  let edgeTotal = f.edges.length()
+  e = 0
+  while e < edgeTotal {
+    let edge = f.edges.get(e)
+    let target = f.blocks.get(u32.toUsize(edge.target))
+    let from = graph.source.get(e)
+    let mut g: u32 = 0
+    while g < edge.argCount {
+      let p = f.paramAt(target, g)
+      let k = chosen.get(u32.toUsize(p))
+      let a = f.edgeArg(edge, g)
+      if k != KIND_NONE && chosen.get(u32.toUsize(a)) == KIND_NONE {
+        let given = passed(&f.*, &graph, &guardsOf, k, a, from)
+        if given != NONE { f.setEdgeArg(edge.firstArg + g, given) }
+        else if k == KIND_F64 && defOp(&f.*, a) == Op.BoxI32 {
+          let term = terminatorIndex(&f.*, from)
+          let operand = defOperand(&f.*, a)
+          let pc = f.inst(term).pc
+          let converted = run insert(&mut f, term, Op.ToF64, Type.F64, operand, NONE, pc)
+          f.setEdgeArg(edge.firstArg + g, converted)
+        } else { run pending.append(usize.toU32(e)) run pending.append(g) run pending.append(u8.toU32(k)) }
+      }
+      g = g + 1
+    }
+    e = e + 1
+  }
+  let mut q: usize = 0
+  while q < pending.length() {
+    let k = u32.toU8(pending.get(q + 2))
+    run guardEdge(&mut f, &graph, &mut edgeGuardsOf, pending.get(q), pending.get(q + 1), unboxOf(k), typeOf(k))
+    q = q + 3
+  }
+  forward.apply(&mut f)
+}
+
+// ---- array checks (part 4) ----
+
+/// A plain element access (`get.elem` k 0, `put.elem`) reads through `check.array` of its
+/// object, with its own exit, unless earlier code of the function left at its pc: then the
+/// access keeps its own class tests. No element feedback reaches the optimizer since increment 0
+/// (the compiled-entry tier's recording fed `FunctionInput.elementKinds`), so the check is a
+/// speculation that a miss turns off for the next compilation (`sites`).
+effect fn arrays(f: &mut Function, sites: &List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let count = f.insts.length()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    let access = (inst.op == Op.GetElem && inst.k == 0) || inst.op == Op.PutElem
+    if access && f.value(inst.a).ty == Type.Ref && defOp(&f.*, inst.a) != Op.CheckArray && !has(sites, f.exit(inst.exit).pc) {
+      let at = usize.toU32(i)
+      let checked = run insert(&mut f, at, Op.CheckArray, Type.Ref, inst.a, inst.exit, inst.pc)
+      let mut user = f.inst(at) user.a = checked f.setInst(at, user)
+    }
+    i = i + 1
+  }
+}
+
+// ---- dead locals (part 3) ----
+
+/// Whether the exit of `inst` resumes in baseline code at a guard (HOW_DEOPT, HOW_DECLINED):
+/// not a poll, a call's throw exit or an instruction the interpreter may step on the frame.
+fn guardExit(inst: Inst) -> bool {
+  if inst.op == Op.Poll || inst.op == Op.Call || inst.op == Op.PutField { return false }
+  return !(inst.op == Op.GetField && (inst.k & FIELD_STEPS) != 0)
+}
+
+/// A guard's exit writes `undefined` for each local the code does not read again from its pc.
+effect fn deadLocals(f: &mut Function, liveness: &Liveness) -> () ! OutOfMemoryError ? &mut Allocator {
+  if !liveness.tracked { return () }
+  let mut undefined = NONE
+  let count = f.insts.length()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    if inst.exit != NONE && inst.op != Op.Removed && guardExit(inst) {
+      let exit = f.exit(inst.exit)
+      let mut s: u32 = 0
+      while s < f.localCount {
+        if liveness.dead(exit.pc, s) {
+          let slot = f.slot(exit, s)
+          if !isImm(&f.*, slot.value, Imm.Undefined) {
+            let u = run undefinedValue(&mut f, &mut undefined)
+            let mut dead = slot dead.value = u
+            f.setSlot(exit.firstSlot + s, dead)
+          }
+        }
+        s = s + 1
+      }
+    }
+    i = i + 1
+  }
+  f.work = f.work + usize.toU64(count)
+}
+
+/// Representation selection before the second hoist: optref, ref, edge unboxing, array checks,
+/// dead locals. `f` is compacted and uncounted; it is left compacted, for ssa_simplify (dead
+/// parameters, repeated guards) and the hoist.
+pub effect fn narrow(f: &mut Function, input: &FunctionInput, sites: &List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let liveness = run livenessOf(input)
+  run optrefs(&mut f, sites, &liveness)
+  run f.compact()
+  run refs(&mut f)
+  run f.compact()
+  run unboxEdges(&mut f, sites, &liveness)
+  run f.compact()
+  run arrays(&mut f, sites)
+  run f.compact()
+  run deadLocals(&mut f, &liveness)
+  run fixSlots(&mut f)
+}
+
+// ---- after the hoist ----
+
+/// The result of the first instruction of `list` (Lists items of one key) that comes before
+/// instruction `at` on every path to it, or NONE.
+fn dominating(f: &Function, graph: &Graph, list: &Lists, key: u32, at: u32) -> u32 {
+  if u32.toUsize(key) + 1 >= list.first.length() { return NONE }
+  let mut k = list.first.get(u32.toUsize(key))
+  while k < list.first.get(u32.toUsize(key) + 1) {
+    let g = list.items.get(u32.toUsize(k))
+    if g != at && instDominates(f, graph, g, at) { return f.inst(g).result }
+    k = k + 1
+  }
+  return NONE
+}
+/// The same for the end of block `from` (an edge argument).
+fn dominatingAtEnd(f: &Function, graph: &Graph, list: &Lists, key: u32, from: u32) -> u32 {
+  if u32.toUsize(key) + 1 >= list.first.length() { return NONE }
+  let mut k = list.first.get(u32.toUsize(key))
+  while k < list.first.get(u32.toUsize(key) + 1) {
+    let g = list.items.get(u32.toUsize(k))
+    if dominates(&graph.idom, f.inst(g).block, from) { return f.inst(g).result }
+    k = k + 1
+  }
+  return NONE
+}
+
+/// Representation selection after the second hoist: exit slots and the operations that take a
+/// `ref` where one dominates them get it, and a value every use of which a `to.ref` dominates
+/// is passed on boxed from the `ref` (design 5.4 part 1). `f` compacted; left compacted.
+pub effect fn finish(f: &mut Function) -> () ! OutOfMemoryError ? &mut Allocator {
+  let n = f.values.length()
+  let graph = run graphOf(&f.*)
+  let count = f.insts.length()
+  let mut refKeys = List<u32>.make() let mut refItems = List<u32>.make()
+  let mut nonNullKeys = List<u32>.make() let mut nonNullItems = List<u32>.make()
+  let mut arrayKeys = List<u32>.make() let mut arrayItems = List<u32>.make()
+  let mut i: usize = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    if inst.op == Op.ToRef { run refKeys.append(inst.a) run refItems.append(usize.toU32(i)) }
+    else if inst.op == Op.NonNullRef { run nonNullKeys.append(inst.a) run nonNullItems.append(usize.toU32(i)) }
+    else if inst.op == Op.CheckArray { run arrayKeys.append(inst.a) run arrayItems.append(usize.toU32(i)) }
+    i = i + 1
+  }
+  if refKeys.length() == 0 && nonNullKeys.length() == 0 { return () }
+  let refsOf = run group(n, &refKeys, &refItems)
+  let nonNullOf = run group(n, &nonNullKeys, &nonNullItems)
+  let arraysOf = run group(n, &arrayKeys, &arrayItems)
+  // Exit slots.
+  i = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    if inst.exit != NONE {
+      let exit = f.exit(inst.exit)
+      let mut s: u32 = 0
+      while s < f.slotCount(exit) {
+        let slot = f.slot(exit, s)
+        if f.value(slot.value).ty == Type.Value {
+          let r = dominating(&f.*, &graph, &refsOf, slot.value, usize.toU32(i))
+          if r != NONE { let mut named = slot named.value = r f.setSlot(exit.firstSlot + s, named) }
+        }
+        s = s + 1
+      }
+    }
+    i = i + 1
+  }
+  // The operations that take a ref where one dominates them.
+  i = 0
+  while i < count {
+    let inst = f.insts.get(i)
+    let at = usize.toU32(i)
+    let either = inst.op == Op.IsCallee || inst.op == Op.InlineFrame || inst.op == Op.GetLength || (inst.op == Op.GetElem && inst.k == ELEM_TRY)
+    if either && f.value(inst.a).ty == Type.Value {
+      let mut r = dominating(&f.*, &graph, &refsOf, inst.a, at)
+      if r == NONE && defOp(&f.*, inst.a) == Op.BoxOptRef { r = dominating(&f.*, &graph, &nonNullOf, defOperand(&f.*, inst.a), at) }
+      if r == NONE && defOp(&f.*, inst.a) == Op.BoxRef { r = defOperand(&f.*, inst.a) }
+      if r != NONE && inst.op == Op.GetLength {
+        let checked = dominating(&f.*, &graph, &arraysOf, r, at)
+        if checked != NONE { r = checked }
+      }
+      if r != NONE { let mut user = inst user.a = r f.setInst(at, user) }
+    }
+    i = i + 1
+  }
+  // Values whose every other use a to.ref dominates: passed on as box.ref of it.
+  let uses = run usesOf(&f.*)
+  let mut v: usize = 0
+  while v < n {
+    if refsOf.first.get(v) != refsOf.first.get(v + 1) && f.value(usize.toU32(v)).ty == Type.Value {
+      let mut all = true
+      let mut some = false
+      let mut k = uses.first.get(v)
+      while k < uses.first.get(v + 1) && all {
+        let entry = uses.at.get(u32.toUsize(k))
+        if (entry & EDGE_USE) != 0 {
+          let e = uses.edgeOf.get(u32.toUsize(entry & ~EDGE_USE))
+          some = true
+          all = dominatingAtEnd(&f.*, &graph, &refsOf, usize.toU32(v), graphSource(&graph, e)) != NONE
+        } else if f.inst(entry / 4).op != Op.ToRef {
+          some = true
+          all = dominating(&f.*, &graph, &refsOf, usize.toU32(v), entry / 4) != NONE
+        }
+        k = k + 1
+      }
+      if all && some {
+        k = uses.first.get(v)
+        while k < uses.first.get(v + 1) {
+          let entry = uses.at.get(u32.toUsize(k))
+          k = k + 1
+          if (entry & EDGE_USE) != 0 {
+            let position = entry & ~EDGE_USE
+            let from = graphSource(&graph, uses.edgeOf.get(u32.toUsize(position)))
+            let r = dominatingAtEnd(&f.*, &graph, &refsOf, usize.toU32(v), from)
+            let term = terminatorIndex(&f.*, from)
+            let pc = f.inst(term).pc
+            let boxed = run insert(&mut f, term, Op.BoxRef, Type.Value, r, NONE, pc)
+            f.setEdgeArg(position, boxed)
+          } else if f.inst(entry / 4).op != Op.ToRef {
+            let at = entry / 4
+            let r = dominating(&f.*, &graph, &refsOf, usize.toU32(v), at)
+            let point = pointOf(&f.*, at)
+            let pc = f.inst(at).pc
+            let boxed = run insert(&mut f, point, Op.BoxRef, Type.Value, r, NONE, pc)
+            let changed = withOperand(f.inst(at), entry % 4, boxed)
+            f.setInst(at, changed)
+          }
+        }
+      }
+    }
+    v = v + 1
+  }
+  f.work = f.work + usize.toU64(f.insts.length() + f.slots.length())
+  run f.compact()
+  run fixSlots(&mut f)
+}
+fn graphSource(graph: &Graph, e: u32) -> u32 { return graph.source.get(u32.toUsize(e)) }
+
+// ---- the report ----
+
+/// How many values of each representation a function has.
+pub struct Counts { pub ints: u32, pub doubles: u32, pub bools: u32, pub refs: u32, pub optrefs: u32, pub values: u32 }
+
+pub fn counts(f: &Function) -> Counts {
+  let mut out = Counts { ints: 0, doubles: 0, bools: 0, refs: 0, optrefs: 0, values: 0 }
+  let mut v: usize = 0
+  while v < f.values.length() {
+    let ty = f.values.get(v).ty
+    if ty == Type.I32 { out.ints = out.ints + 1 }
+    else if ty == Type.F64 { out.doubles = out.doubles + 1 }
+    else if ty == Type.Bool { out.bools = out.bools + 1 }
+    else if ty == Type.Ref { out.refs = out.refs + 1 }
+    else if ty == Type.OptRef { out.optrefs = out.optrefs + 1 }
+    else { out.values = out.values + 1 }
+    v = v + 1
+  }
+  return move out
+}
+
+/// The `--jit-dump` line: `jit: repr i32 n f64 n bool n ref n optref n value n`.
+pub effect fn report(f: &Function, out: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let c = counts(f)
+  run ssa.text(&mut out, b"jit: repr i32 ") run ssa.number(&mut out, c.ints)
+  run ssa.text(&mut out, b" f64 ") run ssa.number(&mut out, c.doubles)
+  run ssa.text(&mut out, b" bool ") run ssa.number(&mut out, c.bools)
+  run ssa.text(&mut out, b" ref ") run ssa.number(&mut out, c.refs)
+  run ssa.text(&mut out, b" optref ") run ssa.number(&mut out, c.optrefs)
+  run ssa.text(&mut out, b" value ") run ssa.number(&mut out, c.values)
+  run ssa.text(&mut out, b"\n")
+}

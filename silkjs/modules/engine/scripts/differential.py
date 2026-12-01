@@ -200,7 +200,7 @@ FLAVORS = ["plain", "loop", "branch", "closure", "closures", "writes", "writes",
             "calls", "calls", "fields", "elements", "globals", "method", "literals", "operators", "classes", "tests", "shuffles", "instanceof",
             "protos", "protos", "protos", "tries", "tries", "tdz", "frames", "frames",
             "lazyargs", "lazyargs", "equality", "iteration", "iteration", "iteration",
-            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites"]
+            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites", "deadlocals"]
 
 # Each area of the generator: a pattern that marks a program exercising it, and a source
 # rewrite that stands in for a miscompile there. The self-test runs the rewrite as a broken
@@ -653,6 +653,25 @@ class Generator:
                               "if (i & 1) a = b;", "a = a + b;"])
             return (f"{first} var s = 0; for (var i = 0; i < {self.pick([2, 5, 20])}; i++) {{ {step} s = s + i; }} "
                     f"return [a, b, s];")
+        if flavor == "deadlocals":
+            # A local dead at the loop header (each turn writes it before reading it) that ends
+            # each turn holding the value of a live local the loop does not change, which has no
+            # block parameter of its own: a guard on the loop's entry edge (ssa_repr) must exit
+            # with the live local's value, not the dead one's first value (results/3,
+            # verification; tests/baseline/t50.js). Integer code, so the register backend takes
+            # it; the changed argument types make the entry guards fail.
+            decl = self.pick(["let", "var"])
+            keep = self.pick(["a", "b"])
+            work = self.pick(["(z << 1) + 3", "z ^ i", "z * 3 + i", "z - y", "(z >> 1) + i"])
+            mix = self.pick(["(z + x) & 0xffff", "(z ^ x) & 0xfff", "(z + i + x) | 0", "z + 1"])
+            extra = self.pick(["", "w = z; w = y; ", f"w = x - 1; w = {keep}; ", "w = i; "])
+            dead = self.pick(["y", keep])
+            bound = self.pick(["n", "3", "(b & 7)"])
+            result = self.pick(["x + y + z", "y + z", "y - z + x", "(x ^ y) + z + w", "[x, y, z, w]"])
+            return (f"{decl} x = {self.integer()}; {decl} y = {keep}; {decl} z = {self.pick(['a', 'b', '0', self.integer()])}; "
+                    f"{decl} w = {self.integer()}; var n = b; if (n > 9) n = {self.pick([2, 9])}; "
+                    f"for ({decl} i = 0; i < {bound}; i = i + 1) {{ x = {work}; z = {mix}; {extra}x = {dead}; }} "
+                    f"return {result};")
         raise ValueError(flavor)
 
     def function(self) -> str:

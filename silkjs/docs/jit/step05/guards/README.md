@@ -49,6 +49,8 @@ multiplies, load CSE, bounds-check hoisting over the counted loop and elements-p
 21. It is decided by a polymorphic call the recompile left general (plus `jitGetField`, G2), not by
 guards or slots. A register backend moves it to about 566; F1 to F6 to about 419. Step 1 cannot
 change DeltaBlue's standing; the work is polymorphic inlining and site shapes.
+Reproduced exactly on 1 December (section 5.1); at the branch head `14e650d` the loop runs 599 per
+iteration, with the general call and its 191.7 of `jitGetField` unchanged.
 
 ## 2. What was run
 
@@ -88,6 +90,9 @@ Tools (`tools/`):
 - `cclass.py` does the same role split for a C model's machine code (non-PIE build, callgrind).
 - `richards_counters.py` adds counters to `model/richards.c` (results in `results/richards-model-A.txt`).
 - `callers.py` sums a function's inclusive cost by the JIT call site that called it.
+- `deltablue_loop.py` gives section 5's per-iteration split of `Plan.execute` in one run (follow-up
+  U4): the loop region's own code, the inclusive cost of every call it makes by SSA instruction,
+  and the general call split into the callee's code and the rest.
 
 Iterations: Richards' schedule loop ran 4,268,800 times over 400 runs (counted in the model); 3,830,889
 of them in function 9 (`runRichards` with `schedule()` and every task body inlined, 1,353.7M), the
@@ -323,6 +328,38 @@ call, the existing hoist pass moves `this.v`, `elms` and the length out; (D4) fi
 drop the `v1`/`v2` shape tests V8 does not have. With D1 to D3 and F1 to F6 the loop would be a few
 tens of instructions; that is Step 4's and Step 2's business more than Step 1's.
 
+### 5.1 Reproduced, and the branch at `14e650d` (follow-up U4, 1 December 2026)
+
+The verification of 30 November did not rerun this section. A fresh callgrind run of the same
+`ece792f` release shell (sha256 `083afd90...4e0b35`, kept as `~/bin/sjs-u4-ece792f`), with the
+section 2 command line on `x20-deltablue.js`, reproduces it exactly: the run is 6,868,160,829
+instructions, 4,042.6M in optimized code; `opclass.py --region 29` and `--region 24` and
+`callers.py ... jitGetField` print files identical to `results/deltablue-r29-opclass.txt`,
+`results/deltablue-r24-opclass.txt` and `results/deltablue-jitGetField-callers.txt`. The loop ran
+4,046,603 iterations again. `tools/deltablue_loop.py cg.err cg.out` gives the split in one step:
+
+| Part, per iteration | `ece792f` (Step 0.5) | `ece792f`, rerun | `14e650d` (branch head, M3 and MF45) |
+| --- | ---: | ---: | ---: |
+| Plan.execute's own code (SSA map ranges, `opclass.py`) | 270.1 | 270.1 | 191.7 |
+| the same with its out-of-line exit code | | 270.4 | 192.1 |
+| `jitGetField` for the general `c.execute` read | 191.7 | 191.7 | 191.7 |
+| the call: callee's code (EqualityConstraint.execute, function 27) | 259.8 | 259.8 | 187.7 |
+| the call: stubs and the rest | 27.0 | 27.0 | 27.0 |
+| the back edge's call into the engine (`js_libc_services`) | not counted | 0.6 | 0.6 |
+| **Total** | **748.6** | **749.5** | **599.2** |
+
+So the 749 holds: it is 748.6 by the four parts the section names and 749.5 counting everything
+the loop region executes or calls. On the branch head the loop is 599 per iteration: increment
+F45 (records from the site cache for probed method reads, F4, and callee tests folded after a
+known read, F5) removed the cache-probe compares (6.0 per iteration in `Plan.execute`, 5.9 of 6.9
+in the callee) and the callee tests (4.0 in each), and the probed reads became method reads with
+a prototype-watch test (holder checks 2.0 to 4.0 in `Plan.execute`, 0 to 4.0 in the callee).
+`get.field` in `Plan.execute` fell from 167.6 to 103.3 per iteration. The run is 6,083.4M instructions, 3,300.4M in optimized code.
+What section 5 calls decisive is unchanged: `Plan.execute` is still compiled three times, its
+`c.execute` read and call are still kept general (`jit: kept general: 29`, `34`), and
+`jitGetField` from that one site is still 775,845,915 instructions (191.7 per iteration, 12.8% of
+the whole run at `14e650d`). That is the figure G2 (increment 5a) is sized against.
+
 ## 6. What Step 1 must include
 
 Front-end items, by size of saving on Richards:
@@ -360,6 +397,7 @@ what Step 1 builds (about 2.2x of KINDCHK=1).
 - `dumps/`: the trimmed dumps quoted above.
 - `results/`: tool outputs (`*-opclass.txt` per SSA op and check kind; `*-register-*.txt`,
   `*-frontend.txt`, `richards-sensitivity.txt` the model; `richards-model-A.txt` the C model's roles,
-  checks and operation counters).
+  checks and operation counters; `deltablue-loop-*.txt` the split of section 5.1 at `ece792f` and
+  `14e650d`, `deltablue-14e650d-*-opclass.txt` the branch head's two regions).
 - `tools/`: the scripts; they need `pip install capstone` (5.0.7 here) and read the evidence pack's
   conventions (`--jit-dump` stderr plus callgrind `--dump-instr=yes`).

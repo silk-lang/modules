@@ -2,7 +2,8 @@
 """Run the JIT kernels (bench/kernels) under silkjs, silkjs-jit, V8, JSC and QuickJS.
 
 Each kernel is fixed work with one feature (integer loop, calls, method calls, doubles, arrays,
-typed arrays). One `kernel()` call is timed inside the process, so startup is excluded and
+typed arrays, and five RegExp workloads: short execs, global replaces, a long scan, backtracking,
+split and match). One `kernel()` call is timed inside the process, so startup is excluded and
 compilation and warmup are included. Rounds are processes, interleaved across engines. Every
 engine must return the same checksum. silkjs-jit (baseline code, --jit) and silkjs-jit-opt
 (optimized code, --jit-opt) also run with --jit-stats, whose counters are printed beside their
@@ -11,6 +12,7 @@ times so a non-result can be explained.
     python3 scripts/jit_kernels.py                       # every installed engine, 5 rounds
     python3 scripts/jit_kernels.py --rounds 3 --only sum-calls,calls --engines silkjs,silkjs-jit,v8-jit
     python3 scripts/jit_kernels.py --json out.json
+    python3 scripts/jit_kernels.py --only regexp-exec-short,regexp-replace-global,regexp-scan-long,regexp-backtrack,regexp-split-match
 
 Engines are found as the benchmark harness finds them: $SILKJS_ENGINE or this host's release
 build, $SILKJS_JIT or silkjs-jit-shell beside it, $NODE_REFERENCE or node, $JSC or jsc, and
@@ -30,7 +32,8 @@ import toolchain  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNELS = os.path.join(ROOT, "bench", "kernels")
-ORDER = ["sum-calls", "sum-long", "nested", "calls", "method", "doubles", "array-sum", "typed-array"]
+ORDER = ["sum-calls", "sum-long", "nested", "calls", "method", "doubles", "array-sum", "typed-array",
+         "regexp-exec-short", "regexp-replace-global", "regexp-scan-long", "regexp-backtrack", "regexp-split-match"]
 ENGINES = ["silkjs", "silkjs-jit", "silkjs-jit-opt", "v8-jitless", "v8-jit", "jsc-nojit", "jsc-jit", "qjs"]
 
 PRELUDE = """var __now = (typeof preciseTime === 'function') ? function () { return preciseTime() * 1000; }
@@ -162,12 +165,13 @@ def main():
                     stats[kernel][column] = line
         print("round %d of %d done" % (round_index + 1, args.rounds), file=sys.stderr)
 
+    name = "%%-%ds" % max(12, max(len(k) for k in kernels) + 1)
     print()
     print("ms per kernel() call: median [min, max] of %d processes; ns/unit from the median" % args.rounds)
-    head = "%-12s" % "kernel" + "".join("%22s" % c for c in columns)
+    head = name % "kernel" + "".join("%22s" % c for c in columns)
     print(head)
     for kernel in kernels:
-        line = "%-12s" % kernel
+        line = name % kernel
         for column in columns:
             values = times[kernel][column]
             if values:
@@ -178,10 +182,10 @@ def main():
         print(line)
     print()
     print("ns per unit (median) and ratio to v8-jit / jsc-jit (above 1 means slower than that engine)")
-    print("%-12s" % "kernel" + "".join("%22s" % c for c in columns))
+    print(name % "kernel" + "".join("%22s" % c for c in columns))
     for kernel in kernels:
         units = paths[kernel + "/units"]
-        line = "%-12s" % kernel
+        line = name % kernel
         v8 = statistics.median(times[kernel]["v8-jit"]) if times[kernel].get("v8-jit") else None
         jsc = statistics.median(times[kernel]["jsc-jit"]) if times[kernel].get("jsc-jit") else None
         for column in columns:
@@ -197,7 +201,7 @@ def main():
     print()
     for kernel in kernels:
         for column, line in sorted(stats[kernel].items()):
-            print("%s %-12s %s" % (column, kernel, line))
+            print("%s " % column + name % kernel + line)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"rounds": args.rounds, "commands": {c: found[c] for c in columns}, "omitted": {c: missing[c] for c in chosen if c in missing},

@@ -120,6 +120,70 @@ from 561 to 787 ms in the port (the polyFields miss path, G2 in the earlier inte
 Splay from 620 to 383 ms. The other six are 1 to 10% slower (Crypto 1,865 to 2,046, RegExp 1,590
 to 1,733), which the old 3-round medians on a noisy host cannot tell apart from noise.
 
+### Reproduced (follow-up U4, 1 December 2026)
+
+The verification of 30 November did not rerun this table. Rerun on 1 December, 09:41 to 09:54 UTC,
+under the measurement lock with both build slots held, on the same `ece792f` shell (sha256
+`083afd90...4e0b35`, kept as `~/bin/sjs-u4-ece792f`), the same node binaries and the same
+`engines.py` command with two more columns (the warm V8 columns below), 15 rounds on core 1
+(`u4/cold.json`). Median / fastest / IQR:
+
+| Benchmark | opt | baseline | interp | node22 | node24-maglev | opt / node22 | opt / node24 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 154 / 145 / 37 | 670 / 631 / 75 | 858 / 745 / 109 | 85 / 77 / 16 | 103 / 92 / 19 | 1.81x | 1.49x |
+| DeltaBlue | 752 / 656 / 108 | 1,497 / 1,385 / 175 | 1,270 / 1,122 / 155 | 159 / 138 / 29 | 202 / 178 / 43 | 4.74x | 3.73x |
+| Crypto | 1,967 / 1,850 / 107 | 2,470 / 2,261 / 254 | 4,222 / 3,832 / 438 | 353 / 332 / 46 | 350 / 314 / 82 | 5.58x | 5.63x |
+| RayTrace | 2,250 / 2,056 / 185 | 2,797 / 2,679 / 273 | 1,860 / 1,757 / 186 | 345 / 299 / 25 | 346 / 316 / 33 | 6.53x | 6.50x |
+| EarleyBoyer | 2,267 / 1,959 / 247 | 2,809 / 2,447 / 482 | 2,069 / 1,751 / 446 | 477 / 411 / 97 | 528 / 458 / 77 | 4.75x | 4.30x |
+| RegExp | 1,857 / 1,684 / 562 | 1,818 / 1,637 / 213 | 1,389 / 1,167 / 277 | 719 / 631 / 149 | 697 / 652 / 109 | 2.58x | 2.66x |
+| Splay | 438 / 389 / 77 | 439 / 408 / 59 | 369 / 321 / 49 | 375 / 342 / 53 | 319 / 249 / 130 | 1.17x | 1.37x |
+| NavierStokes | 1,107 / 977 / 119 | 1,104 / 969 / 227 | 1,695 / 1,502 / 318 | 219 / 203 / 18 | 259 / 226 / 31 | 5.05x | 4.27x |
+
+Geometric mean of opt / V8 cold CPU: **3.50x against node22 and 3.29x against node24-maglev**
+(30 November: 3.60x and 3.41x). The standing reproduces; single cells do not, to the 5% the plan
+asks of a timing check. Against 30 November the medians moved by -18.5% (opt NavierStokes) to
++14.2% (opt Splay), and V8's by -14.1% to +11.6%; this session's IQRs are two to four times
+30 November's (opt Richards 37 against 9 ms). The work did not change: whole-process instructions
+of `opt` (cachegrind without cache simulation, `u4/counts.json`) equal the Step 0.5 counts of
+`cachegrind.json` to within 0.01% on six benchmarks; Crypto reads +0.59% and RayTrace -0.63%,
+which is the same order as the path effect seen on RegExp at M0 (the shell ran from `~/bin` here,
+from the build directory then) and far smaller than their time changes (-3.9%, -9.2%). Splay,
+whose count is equal to 0.0001%, is the outlier: opt 438 ms here and 469 ms in a second 15-round
+session (`u4/cold-splay-2.json`; baseline 480, interp 376, node22 379, node24 345), against 383.
+`wait4()` over 7 rounds (`u4/rusage.json`) puts the growth in user time (opt 328 to 403 ms, node22
+272 to 301, node24 231 to 268) with system time, peak RSS and page faults unchanged, so it is the
+host running the same memory-heavy work more slowly today, for both engines, and more for SilkJS.
+Read cold cells as good to about 15% between sessions on this host, the geometric mean to about
+3%, and compare engines only within one session.
+
+### Warm or cached whole-process CPU, V8 (follow-up U6)
+
+The plan's third table. `engines.py` now has phases (step 6 design, section 14): an engine named
+`NAME@warm` gets one untimed training run per benchmark from an empty `{cache}`, the trained cache
+is put back before every timed run, and a timed run that changes it is counted as `rewrote`.
+The V8 columns are `node22@warm='env NODE_COMPILE_CACHE={cache} /opt/node22/bin/node'` and the
+same for node 24, measured in the session above. Node reads the cache for the x20 runner
+(`NODE_DEBUG_NATIVE=COMPILE_CACHE`: "cache ... was accepted") and no timed run rewrote it.
+Median / fastest, ms:
+
+| Benchmark | node22 | node22@warm | warm / cold | node24-maglev | node24-maglev@warm | warm / cold |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 85 / 77 | 90 / 77 | 1.055 | 103 / 92 | 100 / 85 | 0.971 |
+| DeltaBlue | 159 / 138 | 158 / 144 | 0.996 | 202 / 178 | 203 / 163 | 1.005 |
+| Crypto | 353 / 332 | 349 / 324 | 0.990 | 350 / 314 | 341 / 319 | 0.977 |
+| RayTrace | 345 / 299 | 343 / 294 | 0.993 | 346 / 316 | 333 / 317 | 0.964 |
+| EarleyBoyer | 477 / 411 | 482 / 416 | 1.009 | 528 / 458 | 542 / 464 | 1.027 |
+| RegExp | 719 / 631 | 690 / 614 | 0.960 | 697 / 652 | 722 / 626 | 1.036 |
+| Splay | 375 / 342 | 397 / 337 | 1.059 | 319 / 249 | 345 / 267 | 1.084 |
+| NavierStokes | 219 / 203 | 226 / 202 | 1.031 | 259 / 226 | 245 / 223 | 0.945 |
+
+Geometric mean warm / cold: 1.011 (node 22) and 1.000 (node 24). `NODE_COMPILE_CACHE` buys V8
+nothing measurable here: it caches bytecode of one 10 KB script (9,640 bytes on node 22, 10,284 on
+node 24, for Richards), whose parse and bytecode compile are a small part of a run of 85 ms or
+more, and it holds no optimized code. Every cell is within its own IQR of the cold one. So the
+warm V8 column equals the cold one, and a SilkJS warm column (Step 6 Part A, `ours@warm`) is
+compared with V8's cold whole-process CPU, as the Step 6 gate already states.
+
 ## 3. Micro models
 
 The evidence pack's `model/calls.js` (exact divisor 635,621), `model/alloc.js` and
@@ -237,6 +301,24 @@ Reference counting gives SilkJS a third of V8's RMS pause on this runner. The sa
 Octane's (it runs for a second, so V8 takes thousands of samples), so compare the engines with each
 other, not with published scores.
 
+**Reproduced (follow-up U4, 1 December 2026).** Two more sessions of 15 interleaved runs each on
+core 1, under the measurement lock, same shell and runner (`w-splay-rms.js` 099fb680), with the
+driver now kept as `tools/rms.py` (`u4/splay-rms.json`, `u4/splay-rms-2.json`):
+
+| | 30 November | 1 December, session 1 | 1 December, session 2 |
+| --- | ---: | ---: | ---: |
+| opt, RMS pause ms, median (min to max) | 0.957 (0.916 to 1.326) | 1.269 (1.040 to 1.915) | 1.365 (1.052 to 1.792) |
+| node22 | 2.765 (2.569 to 3.836) | 3.266 (2.717 to 3.993) | 3.306 (2.910 to 4.273) |
+| node24-maglev | 3.264 (1.747 to 4.854) | 3.804 (2.134 to 5.961) | 3.470 (1.907 to 5.298) |
+| opt / node22 | 0.35 | 0.39 | 0.41 |
+| opt / node24-maglev | 0.29 | 0.33 | 0.39 |
+| SplayRMS (opt / node22 / node24), median run | 9,574 / 27,648 / 32,640 | 12,686 / 32,663 / 38,045 | 13,645 / 33,058 / 34,701 |
+
+The finding holds: SilkJS's RMS pause is a third to two fifths of V8's on this runner. The
+absolute pauses are 6 to 43% longer than on 30 November for every engine, in the same sessions
+where Splay's whole-process CPU is 6 to 23% higher with an unchanged instruction count (section 2,
+reproduction), so they move with the host. Compare engines within a session, not across days.
+
 ## Files
 
 | File | Contents |
@@ -250,6 +332,7 @@ other, not with published scores.
 | `v8-splay-gc.json` | V8 Splay `--trace-gc` pauses and per-thread CPU |
 | `splay-rms.json`, `splay-phases.json` | SplayRMS and Splay Setup / run / TearDown times |
 | `maglev-verify.txt` | Maglev compilations per benchmark on node 24, and node 22 refusing `--maglev` |
+| `u4/` | Follow-ups U4 and U6, 1 December: `cold.json` (with the warm V8 columns), `cold-splay-2.json`, `splay-rms.json`, `splay-rms-2.json`, `rusage.json`, `counts.json` (opt instructions against `cachegrind.json`) |
 | `tools/` | The drivers below |
 
 ## Commands
@@ -281,10 +364,23 @@ python3 $R/tools/rusage.py --rounds 7 --cpu 1 --fixed modules/jit/prof/bench/fix
 python3 $R/tools/tables.py $R
 ```
 
-Splay extras (15 runs each, engines interleaved per run):
+Splay extras (15 runs each, engines interleaved per run). SplayRMS, with the driver added at U4
+(the 30 November runs used the same loop by hand):
 
 ```sh
-taskset -c 1 $SH --jit-opt=20 --jit-threshold=20 /tmp/warm/w-splay-rms.js     # and node22, node24; also w-splay-phases.js
+python3 $R/tools/rms.py --rounds 15 --cpu 1 --warm /tmp/warm --out $R/u4/splay-rms.json \
+  opt="$SH --jit-opt=20 --jit-threshold=20" node22=/opt/node22/bin/node node24-maglev=$N24
+```
+
+The U4 cold table and the warm V8 columns (U6) in one session:
+
+```sh
+FIXED=modules/jit/prof/bench/fixed python3 $E/tools/engines.py --rounds 15 --cpu 1 --out $R/u4/cold.json "${ENGINES[@]}" \
+  node22@warm="env NODE_COMPILE_CACHE={cache} /opt/node22/bin/node" node24-maglev@warm="env NODE_COMPILE_CACHE={cache} $N24"
+```
+
+```sh
+taskset -c 1 $SH --jit-opt=20 --jit-threshold=20 /tmp/warm/w-splay-phases.js   # and node22, node24
 taskset -c 1 node --trace-gc --require $R/tools/threadcpu.js modules/jit/prof/bench/fixed/x20-splay.js
 taskset -c 1 node --single-threaded-gc --require $R/tools/threadcpu.js modules/jit/prof/bench/fixed/x20-splay.js
 valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=cg.splay $SH --jit-opt=20 --jit-threshold=20 --jit-dump \

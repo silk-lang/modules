@@ -1,0 +1,414 @@
+// The register backend's allocator (x64_ra) on random functions: straight-line integer
+// code, diamonds that join through block parameters, loops with a poll on the back edge,
+// calls (hard safepoints) and shifts that block rcx. On each: no two values live at once
+// share a register, no temporary shares one with a value live at its instruction, no value
+// is in a register its instruction blocks, every value live across a call has a home it is
+// stored to at its definition, and every exit names a place that holds its value there.
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.core.effect { Effect }
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.testing.testing { AssertionError, Testing }
+import asm_x64 { Reg }
+import ssa { Function, Op, Type, Own, SlotMode, NONE }
+import x64_ra { Assignment, Need, SAFEPOINT_NONE, SAFEPOINT_SOFT, SAFEPOINT_HARD, HINT_A, HINT_NONE, allocate }
+import x64_moves { Word, WORD_GPR, WORD_XMM, WORD_STACK }
+import silkjs.cli_io as io
+import silk.io.writer_native { StderrWriter }
+import silk.text.string { String }
+import silkjs.js_atomics_native { SynchronizationError }
+import silkjs.js_exceptions { JsException }
+import ssa_tests
+import x64_opt
+
+struct Random { state: u64 }
+impl Random {
+  fn next(self: &mut Self, bound: u32) -> u32 {
+    self.state = u64.wrappingAdd(u64.wrappingMultiply(self.state, 6364136223846793005), 1442695040888963407)
+    return u64.wrappingToU32(u64.shiftRight(self.state, 33)) % bound
+  }
+}
+
+/// Bit 1 of a need's `blocked`: rcx (register number 1).
+const RCX: u16 = 2
+
+/// What the test's instructions ask of the allocator.
+fn needOf(op: Op, k: i32) -> Need {
+  if op == Op.Call { return Need { safepoint: SAFEPOINT_HARD, temps: 0, blocked: 0, hint: HINT_NONE } }
+  if op == Op.Poll { return Need { safepoint: SAFEPOINT_SOFT, temps: 0, blocked: 0, hint: HINT_NONE } }
+  if op == Op.Add || op == Op.Sub || op == Op.BitAnd { return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_A } }
+  if op == Op.Mul { return Need { safepoint: SAFEPOINT_NONE, temps: 1, blocked: 0, hint: HINT_NONE } }
+  if op == Op.Shl { return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: RCX, hint: HINT_A } }
+  return Need.none()
+}
+
+/// A random function in the shape the translator makes: the entry unboxes the argument;
+/// then `pieces` pieces, each straight-line arithmetic, a diamond, a loop or a call, over the
+/// integers defined so far that dominate it; it returns the last one boxed. Every guard and
+/// call has an exit that names a few of those integers.
+struct Gen { f: Function, r: Random, ints: List<u32>, current: u32, pc: u32 }
+impl Gen {
+  fn pick(self: &mut Self) -> u32 { return self.ints.get(u32.toUsize(self.r.next(usize.toU32(self.ints.length())))) }
+  effect fn exitHere(self: &mut Self, inst: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    let depth = self.r.next(4)
+    let pc = self.pc
+    drop run self.f.exitFor(inst, pc, depth)
+    let mut s: u32 = 0
+    while s < depth { let v = self.pick() run self.f.slotAt(v, SlotMode.Int, NONE) s = s + 1 }
+  }
+  effect fn arithmetic(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    let count = 1 + self.r.next(6)
+    let mut n: u32 = 0
+    while n < count {
+      let which = self.r.next(6)
+      self.pc = self.pc + 1
+      if which == 0 {
+        let v = run self.f.emit(self.current, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, u32.wrappingToI32(self.r.next(100)), self.pc)
+        run self.ints.append(v)
+      } else {
+        let mut op = Op.Add
+        if which == 2 { op = Op.Sub } else if which == 3 { op = Op.Mul } else if which == 4 { op = Op.BitAnd } else if which == 5 { op = Op.Shl }
+        let a = self.pick()
+        let b = self.pick()
+        let v = run self.f.emit(self.current, op, true, Type.I32, Own.Unboxed, a, b, 0, self.pc)
+        if op == Op.Add || op == Op.Sub || op == Op.Mul { let last = self.f.lastInst() run self.exitHere(last) }
+        run self.ints.append(v)
+      }
+      n = n + 1
+    }
+  }
+  /// A diamond: a compare, two arms with arithmetic of their own, a join with one parameter.
+  effect fn diamond(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    let a = self.pick()
+    let b = self.pick()
+    self.pc = self.pc + 1
+    let test = run self.f.emit(self.current, Op.Cmp, true, Type.Bool, Own.Unboxed, a, b, 0, self.pc)
+    let left = run self.f.block()
+    let right = run self.f.block()
+    let join = run self.f.block()
+    let toLeft = run self.f.newEdge(left)
+    let toRight = run self.f.newEdge(right)
+    drop toRight
+    run self.f.terminate(self.current, Op.Branch, test, toLeft, self.pc)
+    let before = self.ints.length()
+    let mut arm: u32 = 0
+    while arm < 2 {
+      if arm == 0 { self.current = left } else { self.current = right }
+      run self.arithmetic()
+      let out = self.pick()
+      let edge = run self.f.newEdge(join)
+      run self.f.edgeArgument(out)
+      run self.f.terminate(self.current, Op.Jump, NONE, edge, self.pc)
+      self.ints.truncate(before)
+      arm = arm + 1
+    }
+    self.current = join
+    let joined = run self.f.addParam(join, Type.I32, Own.Unboxed)
+    run self.ints.append(joined)
+  }
+  /// A loop: two parameters, a compare in the header, a body with arithmetic and a poll on
+  /// the back edge, and an exit block.
+  effect fn loop(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    let header = run self.f.block()
+    let body = run self.f.block()
+    let latch = run self.f.block()
+    let after = run self.f.block()
+    let entry = run self.f.newEdge(header)
+    let x = self.pick()
+    let y = self.pick()
+    run self.f.edgeArgument(x) run self.f.edgeArgument(y)
+    run self.f.terminate(self.current, Op.Jump, NONE, entry, self.pc)
+    let p = run self.f.addParam(header, Type.I32, Own.Unboxed)
+    let q = run self.f.addParam(header, Type.I32, Own.Unboxed)
+    self.current = header
+    run self.ints.append(p) run self.ints.append(q)
+    let before = self.ints.length()
+    self.pc = self.pc + 1
+    let test = run self.f.emit(header, Op.Cmp, true, Type.Bool, Own.Unboxed, p, q, 0, self.pc)
+    let toBody = run self.f.newEdge(body)
+    let toAfter = run self.f.newEdge(after)
+    drop toAfter
+    run self.f.terminate(header, Op.Branch, test, toBody, self.pc)
+    self.current = body
+    run self.arithmetic()
+    if self.r.next(3) == 0 { run self.call() }
+    let next1 = self.pick()
+    let next2 = self.pick()
+    let toLatch = run self.f.newEdge(latch)
+    run self.f.terminate(self.current, Op.Jump, NONE, toLatch, self.pc)
+    drop run self.f.emit(latch, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, self.pc)
+    self.current = latch
+    let polled = self.f.lastInst()
+    run self.exitHere(polled)
+    let back = run self.f.newEdge(header)
+    run self.f.edgeArgument(next1) run self.f.edgeArgument(next2)
+    run self.f.terminate(latch, Op.Jump, NONE, back, self.pc)
+    self.ints.truncate(before)
+    self.current = after
+  }
+  /// A call (a hard safepoint) of a boxed integer with a boxed receiver, its result unboxed.
+  effect fn call(self: &mut Self) -> () ! OutOfMemoryError ? &mut Allocator {
+    self.pc = self.pc + 1
+    let x = self.pick()
+    let y = self.pick()
+    let callee = run self.f.emit(self.current, Op.BoxI32, true, Type.Value, Own.Imm, x, NONE, 0, self.pc)
+    let receiver = run self.f.emit(self.current, Op.BoxI32, true, Type.Value, Own.Imm, y, NONE, 0, self.pc)
+    let result = run self.f.emit(self.current, Op.Call, true, Type.Value, Own.Held, callee, receiver, 0, self.pc)
+    let called = self.f.lastInst()
+    run self.exitHere(called)
+    let unboxed = run self.f.emit(self.current, Op.Unbox, true, Type.I32, Own.Unboxed, result, NONE, 0, self.pc)
+    let checked = self.f.lastInst()
+    run self.exitHere(checked)
+    run self.ints.append(unboxed)
+  }
+}
+
+effect fn randomFunction(seed: u64) -> Function ! OutOfMemoryError ? &mut Allocator {
+  let mut g = Gen { f: Function.make(1, 0), r: Random { state: seed }, ints: List<u32>.make(), current: 0, pc: 0 }
+  g.f.uncounted = true
+  let entry = run g.f.block()
+  g.current = entry
+  let argument = run g.f.emit(entry, Op.Arg, true, Type.Value, Own.Held, NONE, NONE, 0, 0)
+  let first = run g.f.emit(entry, Op.Unbox, true, Type.I32, Own.Unboxed, argument, NONE, 0, 0)
+  let unboxing = g.f.lastInst()
+  drop run g.f.exitFor(unboxing, 0, 0)
+  run g.ints.append(first)
+  let pieces = 2 + g.r.next(6)
+  let mut n: u32 = 0
+  while n < pieces {
+    let kind = g.r.next(4)
+    if kind == 0 { run g.arithmetic() } else if kind == 1 { run g.diamond() } else if kind == 2 { run g.loop() } else { run g.call() }
+    n = n + 1
+  }
+  let last = g.pick()
+  let boxed = run g.f.emit(g.current, Op.BoxI32, true, Type.Value, Own.Imm, last, NONE, 0, g.pc)
+  run g.f.terminate(g.current, Op.Return, boxed, NONE, g.pc)
+  run g.f.compact()
+  return move g.f
+}
+
+effect fn needsOf(f: &Function) -> List<Need> ! OutOfMemoryError ? &mut Allocator {
+  let mut needs = List<Need>.make()
+  let mut i: usize = 0
+  while i < f.insts.length() { let inst = f.insts.get(i) run needs.append(needOf(inst.op, inst.k)) i = i + 1 }
+  return move needs
+}
+
+/// Whether value v (with units) is live at position p.
+fn liveAt(places: &Assignment, v: u32, p: u32) -> bool {
+  let start = places.starts.get(u32.toUsize(v))
+  return start != NONE && places.roots.get(u32.toUsize(v)) == v && start <= p && places.ends.get(u32.toUsize(v)) >= p
+}
+fn sameRegister(a: Word, b: Word) -> bool {
+  return (a.kind == WORD_GPR || a.kind == WORD_XMM) && a.kind == b.kind && a.reg == b.reg
+}
+
+/// The first property `places` breaks on f, or an empty text.
+fn broken(f: &Function, needs: &List<Need>, places: &Assignment) -> &'static [u8] {
+  let last = places.order.last()
+  let values = f.valueCount()
+  let mut p: u32 = 1
+  while p <= last {
+    let mut v: u32 = 0
+    while v < values {
+      if liveAt(&places, v, p) {
+        let mut w: u32 = v + 1
+        while w < values {
+          if liveAt(&places, w, p) {
+            let mut a: u8 = 0
+            while a < places.unitsOf(v) {
+              let mut b: u8 = 0
+              while b < places.unitsOf(w) {
+                if sameRegister(places.wordAt(v, a, p), places.wordAt(w, b, p)) { return b"two values live at once share a register" }
+                b = b + 1
+              }
+              a = a + 1
+            }
+          }
+          w = w + 1
+        }
+        let mut a: u8 = 0
+        while a < places.unitsOf(v) {
+          let word = places.wordAt(v, a, p)
+          let inst = places.order.instAt(p)
+          if inst != NONE {
+            let need = needs.get(u32.toUsize(inst))
+            if word.kind == WORD_GPR && (u16.toU32(need.blocked) & u32.shiftLeft(1, u8.toU32(word.reg))) != 0 { return b"a value is in a register its instruction blocks" }
+            let mut t: u8 = 0
+            while t < need.temps {
+              let temp = places.temp(inst, t)
+              if word.kind == WORD_GPR && word.reg == Reg.value(temp) { return b"a temporary shares a register with a live value" }
+              t = t + 1
+            }
+          }
+          if word.kind == WORD_STACK && !places.storedAtDef.get(u32.toUsize(v)) { return b"a value read from a home it is not stored to" }
+          a = a + 1
+        }
+      }
+      v = v + 1
+    }
+    p = p + 1
+  }
+  let mut i: u32 = 0
+  while i < usize.toU32(f.insts.length()) {
+    let need = needs.get(u32.toUsize(i))
+    if need.safepoint == SAFEPOINT_HARD {
+      let mut v: u32 = 0
+      while v < values {
+        let start = places.starts.get(u32.toUsize(v))
+        if start != NONE && places.roots.get(u32.toUsize(v)) == v && start < places.order.pos(i) && places.ends.get(u32.toUsize(v)) > places.order.pos(i) {
+          if places.homeOf(v) == NONE || !places.storedAtDef.get(u32.toUsize(v)) { return b"a value live across a call has no home stored at its definition" }
+        }
+        v = v + 1
+      }
+    }
+    if need.temps > 1 && places.temp(i, 0) == places.temp(i, 1) { return b"two temporaries share a register" }
+    i = i + 1
+  }
+  return b""
+}
+
+test effect fn randomFunctionsAllocate() -> () ! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let mut seed: u64 = 1
+  let mut spilled: u32 = 0
+  let mut calls: u32 = 0
+  while seed <= 300 {
+    let f = run randomFunction(seed) |> Effect.provideMut<Allocator>(&mut allocator)
+    let needs = run needsOf(&f) |> Effect.provideMut<Allocator>(&mut allocator)
+    let places = run allocate(&f, &needs, 16) |> Effect.provideMut<Allocator>(&mut allocator)
+    let why = broken(&f, &needs, &places)
+    if why.length != 0 {
+      let mut text = List<u8>.make()
+      run places.print(&f, &needs, &mut text) |> Effect.provideMut<Allocator>(&mut allocator)
+      run f.print(&mut text) |> Effect.provideMut<Allocator>(&mut allocator)
+      io.stderr(text.asSlice())
+    }
+    run Testing.expect(why.length == 0, "the allocation keeps the allocator's properties")
+    spilled = spilled + places.spills
+    let mut i: usize = 0
+    while i < f.insts.length() { if f.insts.get(i).op == Op.Call { calls = calls + 1 } i = i + 1 }
+    seed = seed + 1
+  }
+  run Testing.expect(calls > 50, "the functions call out")
+}
+
+/// A loop with more integers live through it than there are registers: some spill, and the
+/// properties still hold.
+effect fn crowdedLoop() -> Function ! OutOfMemoryError ? &mut Allocator {
+  let mut f = Function.make(1, 0)
+  f.uncounted = true
+  let entry = run f.block()
+  let header = run f.block()
+  let body = run f.block()
+  let after = run f.block()
+  let mut ints = List<u32>.make()
+  let mut n: i32 = 0
+  while n < 16 { run ints.append(run f.emit(entry, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, n, 0)) n = n + 1 }
+  let mut sums = List<u32>.make()
+  let mut k: usize = 0
+  while k < 16 { run sums.append(run f.emit(entry, Op.Add, true, Type.I32, Own.Unboxed, ints.get(k), ints.get((k + 1) % 16), 0, 1)) let added = f.lastInst() drop run f.exitFor(added, 1, 0) k = k + 1 }
+  let toHeader = run f.newEdge(header)
+  run f.terminate(entry, Op.Jump, NONE, toHeader, 2)
+  let test = run f.emit(header, Op.Cmp, true, Type.Bool, Own.Unboxed, sums.get(0), sums.get(1), 0, 3)
+  let toBody = run f.newEdge(body)
+  let toAfter = run f.newEdge(after)
+  drop toAfter
+  run f.terminate(header, Op.Branch, test, toBody, 3)
+  let mut total = sums.get(0)
+  // Read in the loop only: the after block takes sums[15], which the entry defines.
+  k = 1
+  while k < 16 { total = run f.emit(body, Op.Add, true, Type.I32, Own.Unboxed, total, sums.get(k), 0, 4) let summed = f.lastInst() drop run f.exitFor(summed, 4, 0) k = k + 1 }
+  drop run f.emit(body, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, 3)
+  let polled = f.lastInst()
+  drop run f.exitFor(polled, 3, 0)
+  let back = run f.newEdge(header)
+  run f.terminate(body, Op.Jump, NONE, back, 3)
+  let result = run f.emit(after, Op.BoxI32, true, Type.Value, Own.Imm, sums.get(15), NONE, 0, 5)
+  run f.terminate(after, Op.Return, result, NONE, 5)
+  run f.compact()
+  return move f
+}
+
+test effect fn crowdedLoopSpillsAndStaysSound() -> () ! OutOfMemoryError | AssertionError<'static> {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let f = run crowdedLoop() |> Effect.provideMut<Allocator>(&mut allocator)
+  let needs = run needsOf(&f) |> Effect.provideMut<Allocator>(&mut allocator)
+  let places = run allocate(&f, &needs, 16) |> Effect.provideMut<Allocator>(&mut allocator)
+  run Testing.expect(places.spills > 0, "sixteen integers live through a loop do not fit in eleven registers")
+  run Testing.expect(broken(&f, &needs, &places).length == 0, "the allocation keeps the allocator's properties")
+}
+
+// ---- the register model on real functions ----
+
+/// The allocation's text (Assignment.print) of the function `source` evaluates to, after
+/// the uncounted pipeline, with x64_opt's needs.
+effect fn allocationOf(source: &[u8]) -> List<u8> ! OutOfMemoryError | SynchronizationError | JsException | AssertionError<'static> {
+  let f = run ssa_tests.uncountedFunction(source)
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let needs = run x64_opt.needsOf(&f) |> Effect.provideMut<Allocator>(&mut allocator)
+  let places = run allocate(&f, &needs, 16) |> Effect.provideMut<Allocator>(&mut allocator)
+  let mut out = List<u8>.make()
+  run places.print(&f, &needs, &mut out) |> Effect.provideMut<Allocator>(&mut allocator)
+  return move out
+}
+effect fn expectAllocation(source: &[u8], expected: &[u8], message: string<'static>) -> () ! OutOfMemoryError | SynchronizationError | JsException | AssertionError<'static> {
+  let got = run allocationOf(source)
+  if got.asSlice() != expected {
+    StderrWriter.print("{}\n--- got:\n{}\n--- expected:\n{}\n", &.(unsafe String.fromUtf8Unchecked(source),
+      unsafe String.fromUtf8Unchecked(got.asSlice()), unsafe String.fromUtf8Unchecked(expected)))
+  }
+  run Testing.expect(got.asSlice() == expected, message)
+}
+
+const SUM_ALLOCATION: &[u8] = b"""v2 i32: rax [13, 34] home 16
+v3 bool: rcx [15, 16]
+v4 i32: rcx [19, 20]
+v5 i32: rdx [19, 24]
+v6 i32: rcx [21, 34] home 24
+v8 i32: rdx [25, 34] home 32
+v9 bool: rbx [27, 28]
+v10 i32: rcx [37, 40]
+homes 24 spills 0 gprs rax rcx rdx rbx xmms
+e0 @12 [i32 v1 const, i32 v1 const, i32 v1 const, value v0 cell]
+e1 @20 [i32 v4 rcx, i32 v5 rdx, i32 v5 rdx]
+e2 @24 [i32 v6 rcx, i32 v5 rdx]
+sp @32 soft live [i32 v2 home 16, i32 v6 home 24, i32 v8 home 32] map []
+e3 @32 [i32 v6 home 24, i32 v8 home 32]
+"""
+
+test effect fn goldenSumLoopAllocation() -> () ! OutOfMemoryError | SynchronizationError | JsException | AssertionError<'static> {
+  run expectAllocation(b"function sum(n){var s=0;for(var i=0;i<n;i++)s+=i;return s} sum(3); sum", SUM_ALLOCATION,
+    "the sum loop: no spill, the back edge's arguments in their parameters' registers, the poll's map empty")
+}
+
+/// The integer kernels of the register model's assumption (step 0.5 memo, verification note):
+/// no spill inside their loops. Bit-mixing, a triangle sum and a Collatz count.
+const KERNELS: [&[u8]; 3] = [
+  b"function mix(n){var a=1,b=2,c=3,d=4,e=5;for(var i=0;i<n;i++){a=(a^(b<<3))&0xffff;b=(b+(c>>1))|0;c=(c^d)&0x3fff;d=(d*3+e)&0xfff;e=(e+a)&0xff}return a+b+c+d+e} mix(3); mix",
+  b"function tri(n){var t=0;for(var i=0;i<n;i++){for(var j=0;j<i;j++){t=(t+(i*j))&0xfffff}}return t} tri(3); tri",
+  b"function collatz(n){var steps=0;for(var k=1;k<n;k++){var x=k;while(x!=1){if((x&1)==0){x=x>>1}else{x=x*3+1}steps=steps+1}}return steps} collatz(3); collatz"
+]
+
+test effect fn integerKernelsSpillNothing() -> () ! OutOfMemoryError | SynchronizationError | JsException | AssertionError<'static> {
+  let mut k: usize = 0
+  while k < 3 {
+    let f = run ssa_tests.uncountedFunction(KERNELS[k])
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let needs = run x64_opt.needsOf(&f) |> Effect.provideMut<Allocator>(&mut allocator)
+    let places = run allocate(&f, &needs, 16) |> Effect.provideMut<Allocator>(&mut allocator)
+    if places.spills != 0 {
+      let mut text = List<u8>.make()
+      run places.print(&f, &needs, &mut text) |> Effect.provideMut<Allocator>(&mut allocator)
+      run f.print(&mut text) |> Effect.provideMut<Allocator>(&mut allocator)
+      io.stderr(text.asSlice())
+    }
+    run Testing.expect(places.spills == 0, "an integer kernel keeps every value in a register")
+    run Testing.expect(broken(&f, &needs, &places).length == 0, "and keeps the allocator's properties")
+    k = k + 1
+  }
+}

@@ -23,7 +23,7 @@ engine-defined is compared: no timing, no error message text, no stack traces.
     python3 scripts/differential.py                          # 200 programs, plain vs observed
     python3 scripts/differential.py --seed 7 --count 1 --show    # print one program
     python3 scripts/differential.py --configs plain,observed,node
-    python3 scripts/differential.py --configs plain,baseline,opt,opt-eager,node
+    python3 scripts/differential.py --configs plain,baseline,opt,opt-eager,opt-stress,opt-reconcile,node
     python3 scripts/differential.py --configs plain,opt --flavors aliases,hoists   # those bodies only
     python3 scripts/differential.py --self-test              # check the harness itself
 
@@ -41,6 +41,10 @@ are compared with.
   baseline-eager                                the same, every function at its first entry
   opt                                           the optimizer on the baseline tier (--jit-opt), hot after 20 entries
   opt-eager                                     the same, baseline at the first entry and optimized after 2
+  opt-stress                                    opt-eager with every third guard of register-backend code failing
+                                                (--jit-opt-stress=3; step 1 design 6.7)
+  opt-reconcile                                 opt-eager with a reconcile at every safepoint of register-backend
+                                                code (--jit-reconcile-every-safepoint; contract 7)
 
 `--flavors NAME[,NAME]` generates function bodies of the named flavours only (FLAVORS below),
 each keeping its weight, so a run can aim at one area; the default is every flavour.
@@ -82,6 +86,8 @@ BUILTIN = {
     "baseline-eager": "{jit} --jit-baseline --jit-threshold=1 --jit-stats={stats} {file}",
     "opt": "{jit} --jit-opt=20 --jit-threshold=20 --jit-stats={stats} {file}",
     "opt-eager": "{jit} --jit-opt=2 --jit-threshold=1 --jit-stats={stats} {file}",
+    "opt-stress": "{jit} --jit-opt=2 --jit-threshold=1 --jit-opt-stress=3 --jit-stats={stats} {file}",
+    "opt-reconcile": "{jit} --jit-opt=2 --jit-threshold=1 --jit-reconcile-every-safepoint --jit-stats={stats} {file}",
 }
 REFERENCES = {"node"}
 

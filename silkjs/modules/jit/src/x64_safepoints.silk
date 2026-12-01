@@ -1,0 +1,219 @@
+//! The register backend's calls (step 1 design 3.5, contract 1.1, D5). There are exactly two
+//! call forms, and x64_opt emits no call of its own:
+//!
+//! - `callOut` makes a safepoint: it links the frame's safepoint block (BaselineFrame.site and
+//!   link) onto CompiledTable.safepoints with the address of the call's call-site record
+//!   (x64_callsites), whose map names what the frame holds without a count, calls, and
+//!   unlinks right after the call, on every way back. It is the only form that may reach
+//!   engine code that drains, collects, frees or runs JavaScript.
+//! - `callLeaf` calls a member of `Leaf`, a helper that never drains, collects, frees an
+//!   Object-family cell or runs JavaScript, so it links nothing; it saves and restores the
+//!   caller-saved registers that hold live values.
+//!
+//! Stack maps: one u32 entry count, then one u32 per entry, `kind << 30 | (offset &
+//! 0x3fffffff)` with a signed 30-bit offset from the safepoint block (defaults item 5), among
+//! the code bytes after the exit tables; equal maps are stored once. `jitHeld`, the engine's
+//! scan in held mode (js_gc.HeldScan), walks the linked blocks and holds or releases every
+//! cell their maps name.
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import asm_x64 { Assembler, Label, Mem, Reg, Width }
+import silkjs.js_heap { HeapHeader, HeapCell }
+import silkjs.js_value { ValueBits }
+import silkjs.js_core_types { RuntimeState }
+import silkjs.js_gc as gc
+import silkjs.js_baseline as frames
+import x64_frame { Frame, signed }
+import x64_frame
+import x64_callsites { Sites, SITE_OUT }
+import x64_moves { Move, Word }
+import x64_moves
+import jit_helpers as helpers
+import baseline_env
+
+/// Map entry kinds: an 8-byte Object pointer, a 16-byte ValueBits (the cell when it is an
+/// Object, FunctionBytecode or Module), an 8-byte Object pointer or 0.
+pub const MAP_REF: u32 = 1
+pub const MAP_VALUE: u32 = 2
+pub const MAP_OPTREF: u32 = 3
+/// One map entry: what kind of word lies `offset` bytes from the safepoint block.
+pub fn entry(kind: u32, offset: i32) -> u32 { return u32.bitOr(u32.shiftLeft(kind, 30), i32.wrappingToU32(offset) & 0x3fffffff) }
+
+/// The stack maps of one function's code, each distinct one once: its words (count, then
+/// entries) from starts[k] in `words`, and its label.
+pub struct Maps { words: List<u32>, starts: List<u32>, labels: List<Label> }
+impl Maps {
+  pub fn make() -> Maps { return Maps { words: List<u32>.make(), starts: List<u32>.make(), labels: List<Label>.make() } }
+  /// The label of the map whose entries are `entries`.
+  pub effect fn intern(self: &mut Self, a: &mut Assembler, entries: &List<u32>) -> Label ! OutOfMemoryError ? &mut Allocator {
+    let mut k: usize = 0
+    while k < self.starts.length() {
+      let start = u32.toUsize(self.starts.get(k))
+      if self.words.get(start) == usize.toU32(entries.length()) {
+        let mut i: usize = 0
+        while i < entries.length() && self.words.get(start + 1 + i) == entries.get(i) { i = i + 1 }
+        if i == entries.length() { return self.labels.get(k) }
+      }
+      k = k + 1
+    }
+    run self.starts.append(usize.toU32(self.words.length()))
+    run self.words.append(usize.toU32(entries.length()))
+    run self.words.appendSlice(entries.asSlice())
+    let label = run a.label()
+    run self.labels.append(label)
+    return label
+  }
+}
+/// The maps, at the end of the code (after the exit tables).
+pub effect fn emitMaps(a: &mut Assembler, maps: &Maps) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut k: usize = 0
+  while k < maps.starts.length() {
+    a.bind(maps.labels.get(k))
+    let start = u32.toUsize(maps.starts.get(k))
+    let count = u32.toUsize(maps.words.get(start))
+    let mut i: usize = 0
+    while i <= count { run a.data32(maps.words.get(start + i)) i = i + 1 }
+    k = k + 1
+  }
+}
+
+/// What a `callOut` calls. Service: the engine's service on this frame (x64_frame.engineCall)
+/// with `request` in ecx, `base` in r8 and `count` in r9.
+pub union Target { Service { pub request: u64, pub base: u32, pub count: u32 } }
+
+/// A safepoint: links the frame with a call-site record that names `map` (and the call's
+/// exit record `exit` when `hasExit`), calls `target`, and unlinks. The caller has stored what
+/// the map names in the home slots and pinned what the frame holds of the string family;
+/// every register a C call does not keep is lost.
+pub effect fn callOut(a: &mut Assembler, fr: &Frame, sites: &mut Sites, target: Target, map: Label, pc: u32, exit: Label, hasExit: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let p = fr.plan
+  let block = p.blockAt()
+  let link = p.record + signed(p.f.link)
+  let site = run sites.add(&mut a, pc, exit, hasExit, map, SITE_OUT)
+  run a.leaLabel(Reg.R11, site.label)
+  run a.store(Width.W64, Mem.at(Reg.Rbp, block), Reg.R11)
+  run a.load(Width.W64, Reg.R11, Mem.at(Reg.R13, signed(p.f.safepoints)))
+  run a.store(Width.W64, Mem.at(Reg.Rbp, link), Reg.R11)
+  run a.lea(Width.W64, Reg.R11, Mem.at(Reg.Rbp, block))
+  run a.store(Width.W64, Mem.at(Reg.R13, signed(p.f.safepoints)), Reg.R11)
+  match move target {
+    Target.Service { request, base, count } => {
+      run a.movImm32(Reg.Rcx, u64.wrappingToU32(request))
+      run a.movImm32(Reg.R8, base)
+      run a.movImm32(Reg.R9, count)
+      run x64_frame.engineCall(&mut a, &p)
+    }
+  }
+  a.bind(site.ret)
+  // Unlinked before anything looks at what the call answered.
+  run a.load(Width.W64, Reg.R11, Mem.at(Reg.Rbp, link))
+  run a.store(Width.W64, Mem.at(Reg.R13, signed(p.f.safepoints)), Reg.R11)
+}
+
+/// The helpers a `callLeaf` may call (D4's leaf rows that exist yet).
+pub enum Leaf {
+  /// jit_helpers.DISPLACED: a count the code dropped reached zero (js_gc.displaced).
+  Displaced
+}
+fn helperOf(leaf: Leaf) -> u32 {
+  match leaf { Leaf.Displaced => { return helpers.DISPLACED } }
+}
+
+/// Calls `leaf` with its two arguments after the CompiledEnv (rsi and rdx) from `first` and
+/// `second`. The caller-saved registers that hold live values (bits of `gprs` and `xmms`, by
+/// register number) wait in the save area at `saveAt` from rsp, a word each by number, the
+/// double registers after the general ones.
+pub effect fn callLeaf(a: &mut Assembler, leaf: Leaf, saveAt: i32, gprs: u32, xmms: u32, first: Word, second: Word, argv: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
+  run saveRegisters(&mut a, saveAt, gprs, xmms, true)
+  let mut moves = List<Move>.make()
+  run moves.append(Move { from: first, to: Word.gpr(Reg.Rsi) })
+  run moves.append(Move { from: second, to: Word.gpr(Reg.Rdx) })
+  let mut steps = List<Move>.make()
+  run x64_moves.resolve(&moves, &mut steps)
+  run x64_moves.emit(&mut a, &steps, argv)
+  run a.load(Width.W64, Reg.Rdi, Mem.at(Reg.R12, baseline_env.COMPILED_OFFSET))
+  run a.callMem(Mem.at(Reg.Rdi, helpers.helperOffset(helperOf(leaf))))
+  run saveRegisters(&mut a, saveAt, gprs, xmms, false)
+}
+effect fn saveRegisters(a: &mut Assembler, saveAt: i32, gprs: u32, xmms: u32, save: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut n: u32 = 0
+  while n < 16 {
+    let at = Mem.at(Reg.Rsp, saveAt + u32.wrappingToI32(n * 8))
+    if u32.bitAnd(u32.shiftRight(gprs, n), 1) != 0 {
+      let reg = x64_moves.gprOf(u32.wrappingToU8(n))
+      if save { run a.store(Width.W64, at, reg) } else { run a.load(Width.W64, reg, at) }
+    }
+    let atXmm = Mem.at(Reg.Rsp, saveAt + u32.wrappingToI32((16 + n) * 8))
+    if u32.bitAnd(u32.shiftRight(xmms, n), 1) != 0 {
+      let reg = x64_moves.xmmOf(u32.wrappingToU8(n))
+      if save { run a.storeDouble(atXmm, reg) } else { run a.loadDouble(reg, atXmm) }
+    }
+    n = n + 1
+  }
+}
+
+/// js_gc.HeldScan, as a C function address for js_gc.enterHeldMode.
+pub fn heldScanAddress() -> *const u8 {
+  let scan: extern "C" fn(*mut HeapHeader, u32) -> () = jitHeld
+  return unsafe Pointer.read<*const u8>(unsafe Intrinsic.pointerReinterpret<*const extern "C" fn(*mut HeapHeader, u32) -> (), *const *const u8>(Pointer.fromRef(&scan)))
+}
+
+/// The memory at `address`.
+unsafe fn at(address: usize) -> [*]mut u8 {
+  let word = address
+  return unsafe Pointer.assumeManyMut<u8>(unsafe Pointer.read<*mut u8>(unsafe Intrinsic.pointerReinterpret<*const usize, *const *mut u8>(Pointer.fromRef<usize>(&word))))
+}
+unsafe fn readWord(address: usize) -> usize { return unsafe Pointer.read<usize>(unsafe Intrinsic.pointerReinterpret<*mut u8, *mut usize>(unsafe Pointer.atMut<u8>(unsafe at(address), 0))) }
+unsafe fn read32(address: usize) -> u32 { return unsafe Pointer.read<u32>(unsafe Intrinsic.pointerReinterpret<*mut u8, *mut u32>(unsafe Pointer.atMut<u8>(unsafe at(address), 0))) }
+
+/// js_gc.HeldScan: for every block linked on CompiledTable.safepoints (through
+/// BaselineFrame.link), every cell its call-site record's map names is held
+/// (js_gc.holdCell, operation HELD_HOLD) or its hold given back (unholdCell). A block whose
+/// site is 0 holds nothing (step 4's sentinel of contract 1.4). It reads data only.
+export "C" fn jitHeld(runtime: *mut HeapHeader, operation: u32) -> () {
+  let anchor = ()
+  let mut block = (unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.safepoints
+  let layout = frames.layout()
+  let linkFromSite = u32.toUsize(layout.link) - u32.toUsize(layout.site)
+  while block != 0 {
+    let site = unsafe readWord(block)
+    if site != 0 {
+      let map = displaced(site, u32.wrappingToI32(unsafe read32(site + 12)))
+      let count = u32.toUsize(unsafe read32(map))
+      let mut i: usize = 0
+      while i < count {
+        let word = unsafe read32(map + 4 + i * 4)
+        let kind = u32.shiftRight(word, 30)
+        // The offset's 30 bits, sign-extended.
+        let offset = i32.shiftRight(u32.wrappingToI32(u32.shiftLeft(word, 2)), 2)
+        let address = displaced(block, offset)
+        if kind == MAP_VALUE {
+          let value = unsafe Pointer.read<ValueBits>(unsafe Intrinsic.pointerReinterpret<*mut u8, *mut ValueBits>(unsafe Pointer.atMut<u8>(unsafe at(address), 0)))
+          match value {
+            ValueBits.Object { reference } => { unsafe hold(runtime, reference, operation) }
+            ValueBits.FunctionBytecode { reference } => { unsafe hold(runtime, reference, operation) }
+            ValueBits.Module { reference } => { unsafe hold(runtime, reference, operation) }
+            _ => ()
+          }
+        } else if kind == MAP_REF || kind == MAP_OPTREF {
+          let pointer = unsafe readWord(address)
+          if pointer == 0 && kind == MAP_REF { Intrinsic.trap("jitHeld: a ref that is null") }
+          if pointer != 0 { unsafe hold(runtime, unsafe Intrinsic.pointerReinterpret<*mut u8, *mut HeapHeader>(unsafe Pointer.atMut<u8>(unsafe at(pointer), 0)), operation) }
+        } else { Intrinsic.trap("jitHeld: a map entry of no kind") }
+        i = i + 1
+      }
+    }
+    block = unsafe readWord(block + linkFromSite)
+  }
+}
+/// address + offset, with offset signed.
+fn displaced(address: usize, offset: i32) -> usize { return u64.toUsize(u64.wrappingAdd(usize.toU64(address), i64.wrappingToU64(i32.toI64(offset)))) }
+unsafe fn hold(runtime: *mut HeapHeader, cell: *mut HeapHeader, operation: u32) -> () {
+  if operation == gc.HELD_HOLD { unsafe gc.holdCell(cell) } else { unsafe gc.unholdCell(runtime, cell) }
+}

@@ -28,6 +28,11 @@ baseline frame's record, `recordBytes`, grows by 16), `FunctionBytecode` unchang
 `RuntimeState` field of its own: the plan's `zeroStackRoom`, `heldCells` and `deferredReleases`
 became a `GcPhase` value, a second scan and lent storage (`1e/README.md`, decisions).
 
+M3 adds no field to `CompiledTable`, `RuntimeState`, `BaselineFrame` or `FunctionBytecode`.
+The jit's `BaselineEnv` (not engine state) gains `stress`, the counter of `--jit-opt-stress`.
+Budget at M3, worst against `de946cf`: Splay +0.37%, as at M1E; every benchmark within 0.5%
+(`3/README.md`).
+
 MF45 adds no field. Its engine change is two functions only a compiler calls
 (`js_compiled_inline.recordFromCache`, `js_shapes.hashedShapeOf`); budget on the merging engine
 `babb667`: worst Splay +0.37%, every benchmark within 0.5% (`f45/README.md`).

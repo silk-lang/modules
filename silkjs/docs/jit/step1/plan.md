@@ -236,8 +236,8 @@ were). Merge M1L, after M0.
   `flags`), `x64_opt.silk` (`lowerOptimized`, dispatch, `covers`, the `needs` table),
   `x64_opt_numbers.silk` (integer templates), `jit_exit_state.silk` (new kinds after 0 to 10, never
   reused; proposed: `ENTRY_REF_REGISTER` 11, `ENTRY_REF_FRAME` 12, `ENTRY_OPTREF_REGISTER` 13,
-  `ENTRY_OPTREF_FRAME` 14, `ENTRY_VALUE_REGISTERS` 15, `ENTRY_TAGGED_PAYLOAD` 16; Step 3's kinds then
-  start at 17), `x64_exits.silk` (16 GPR and 16 XMM words), `x64_frame_exit.silk` (new kinds; every
+  `ENTRY_OPTREF_FRAME` 14, `ENTRY_VALUE_REGISTERS` 15, `ENTRY_TAGGED_PAYLOAD` 16; increment 3 added
+  `ENTRY_ARGUMENT` 17, results/3; Step 3's kinds then start at 18), `x64_exits.silk` (16 GPR and 16 XMM words), `x64_frame_exit.silk` (new kinds; every
   cell written with its +1 before any `releaseDeferred`, contract 2.2.3), `x64_lower.silk`
   (per-function selection), `asm_x64.silk` (Step 1 instructions), shell flags `--jit-opt-stress=N`
   and `--jit-reconcile-every-safepoint`, `--jit-stats` `optimized-register`/`optimized-slots`,

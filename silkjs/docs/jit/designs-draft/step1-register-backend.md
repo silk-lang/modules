@@ -653,8 +653,10 @@ spill area base, as today):
 | `ENTRY_INT_REGISTER`, `ENTRY_BOOL_REGISTER`, `ENTRY_F64_REGISTER` | register number | as today |
 | `ENTRY_REF_REGISTER` (new) | register number | `ValueBits.Object`, +1 |
 | `ENTRY_REF_FRAME` (new) | frame offset | `ValueBits.Object`, +1 |
+| `ENTRY_OPTREF_REGISTER`, `ENTRY_OPTREF_FRAME` (new) | register number, frame offset | `ValueBits.Null` for 0, else `ValueBits.Object`, +1 |
 | `ENTRY_VALUE_REGISTERS` (new) | `tag | payload << 8` | the ValueBits, +1 when heap |
-| `ENTRY_TAGGED_PAYLOAD` (new) | `register | tag field << 8` | a known tag with the payload in a register (a `box.*` the exit names), +1 when heap |
+| `ENTRY_TAGGED_PAYLOAD` (new) | `register | (engine tag + 9) << 8 | constant << 16` | a known tag with the payload in a register (a `box.*` the exit names) or, register field 255, the constant (an `imm`), +1 when heap |
+| `ENTRY_ARGUMENT` (new, increment 3) | argument index | the frame's argument cell, +1 when heap: an `arg` read in place |
 | `ENTRY_VALUE_RETAIN` | frame offset | as today (+1 when heap) |
 | `ENTRY_INT_CONST`, `ENTRY_INT_FRAME`, `ENTRY_BOOL_FRAME`, `ENTRY_F64_FRAME` | | as today |
 

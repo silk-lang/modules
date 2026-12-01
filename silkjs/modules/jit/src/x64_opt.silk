@@ -1,0 +1,859 @@
+//! The register backend (step 1 design 6): optimized code for a function in the uncounted
+//! form, on its baseline frame (x64_frame), with its values in registers (x64_ra), edges as
+//! parallel moves (x64_moves), calls only through x64_safepoints, exits through x64_exits'
+//! tables, and every runtime identity it names through its link table (link.silk).
+//!
+//! During step 1 a function takes this backend when `covers` lists every instruction of its
+//! translated form (x64_lower), and the slot backend (x64_backend) otherwise; `covers` grows
+//! with each increment and goes, with the slot backend, in increment 7. This increment covers
+//! the integer subset: `arg`, `this`, `imm`, `const.i32`, `unbox.i32`, `box.i32`,
+//! `add`/`sub`/`mul.i32`, `cmp.i32`, the bitwise operators, `not.bool`, `branch`, `jump`,
+//! `return` and `poll` (x64_opt_numbers has the integer templates).
+//!
+//! Frame (contract 1.1, D3): below the baseline frame, from rsp up, the outgoing call area (none
+//! yet), the realm's word and the status word of a soft safepoint's slow path, then the home
+//! slots (x64_ra), 16-byte aligned as a whole. The safepoint block is the record's own
+//! (BaselineFrame.site and link).
+//!
+//! Every template reads its operands where x64_ra put them at its position and writes its
+//! result after its last exit; a value stored at its definition (x64_ra) is stored to its home
+//! slot right after its result is written.
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silkjs.cli_io as io
+import silkjs.js_baseline as frames
+import asm_x64 { Alu, Assembler, Code, Cond, Label, Mem, Reg, Shift, Width, UnboundLabelError }
+import ssa { Function, Inst, Op, Type, NONE, IMM_CATCH, edgeCount }
+import ssa
+import ssa_verify { readsA, readsB }
+import value_layout { ValueLayout }
+import link { Binding, LinkSymbol, LinkTable, LINK_STUB, LINK_TAIL, TAIL_MOVED, TAIL_FINISH, TAIL_ENTRY, TAIL_CONSTRUCT, bind }
+import baseline as stubs
+import baseline_env
+import x64_frame { Frame, FramePlan, FrameSymbols, signed }
+import x64_frame
+import x64_frame_exit as leaving
+import x64_exits { ExitLabels, Entries, LEAVE_DEOPT, LEAVE_WITH }
+import x64_exits as exits
+import x64_moves { Move, Word, WORD_GPR, WORD_XMM, WORD_STACK, WORD_FRAME, WORD_ARGUMENT, WORD_CONST }
+import x64_moves
+import x64_ra { Assignment, Need, SAFEPOINT_NONE, SAFEPOINT_SOFT, HINT_A, HINT_PAYLOAD, SHAPE_CONSTANT, SHAPE_CELL, SHAPE_BOX, SHAPE_UNITS, calleeSaved }
+import x64_ra
+import x64_safepoints { Maps, Target, MAP_REF, MAP_VALUE, MAP_OPTREF, Leaf }
+import x64_callsites { Sites }
+import x64_safepoints
+import x64_callsites
+import x64_opt_numbers as numbers
+import jit_exit_state as state
+
+/// Options of one lowering.
+pub struct Settings {
+  /// Where the engine keeps a ValueBits' tag and payload.
+  pub layout: ValueLayout,
+  /// Print where each instruction's code starts ("jit: optimized map").
+  pub map: bool,
+  /// `--jit-opt-stress=N`: every Nth guard fails (0: none).
+  pub stress: u32,
+  /// `--jit-reconcile-every-safepoint`: every safepoint has the engine reconcile.
+  pub reconcile: bool
+}
+impl Copy for Settings {}
+
+/// The addresses the code jumps to that are not its own, as the compile sees them: the
+/// shared prologue and leave stubs, and the function's baseline code's `moved` and `finish`
+/// tails, entry and construct entry. Each becomes a link table symbol.
+pub struct Addresses { pub prologue: usize, pub leave: usize, pub moved: usize, pub finish: usize, pub entry: usize, pub construct: usize }
+impl Copy for Addresses {}
+
+/// Why a function was not lowered.
+pub struct Unsupported { pub why: &'static [u8] }
+/// Code with its link table and the values the compile saw for its symbols; construct is the
+/// offset of the code's construct entry.
+pub union Lowering { Code { pub value: Code, pub construct: u32, pub table: LinkTable, pub binding: Binding }, Unsupported { pub reason: Unsupported } }
+
+/// Code kept out of the main line (Opt.outs), emitted after the blocks.
+struct Out { kind: u8, label: Label, back: Label, inst: u32, edge: u32, block: u32 }
+impl Copy for Out {}
+/// A branch edge that moves values: the moves, then a jump to the target.
+const OUT_EDGE: u8 = 1
+/// An add or sub done in place that overflowed: undone, then the exit.
+const OUT_UNDO: u8 = 2
+/// A poll's slow path: a soft safepoint to the engine's poll service.
+const OUT_POLL: u8 = 3
+/// The guard a stress run fails (`inst` is the exit): the counter set back, then the exit.
+const OUT_STRESS: u8 = 4
+
+/// Bytes from rsp: the realm's word and the status word, then the home slots.
+const REALM_AT: i32 = 0
+const STATUS_AT: i32 = 8
+const HOMES_AT: u32 = 16
+
+/// A value's place at a position, as its words: one for an `i32`, `bool`, `f64`, `ref` or
+/// `optref`; two for a `value` (the tag word, then the payload). `tag` is the engine tag
+/// when the code knows it (a constant, a box), else TAG_UNKNOWN.
+pub struct Place { pub words: u8, pub w0: Word, pub w1: Word, pub tag: i32 }
+impl Copy for Place {}
+pub const TAG_UNKNOWN: i32 = 100
+
+pub struct Opt {
+  pub a: Assembler,
+  pub fr: Frame,
+  pub settings: Settings,
+  pub places: Assignment,
+  pub needs: List<Need>,
+  pub exits: ExitLabels,
+  blockLabels: List<Label>,
+  pub table: LinkTable,
+  pub binding: Binding,
+  maps: Maps,
+  sites: Sites,
+  /// The block and the instruction being lowered.
+  pub current: u32,
+  pub cursor: u32,
+  outs: List<Out>,
+  /// By exit: the label of its stress stub, made when a guard first names it.
+  stressLabels: List<Label>,
+  stressMade: List<bool>,
+  /// By instruction: lowered by the branch that reads it (a compare, a `not.bool`).
+  pub fused: List<bool>,
+  /// By value: its reads (operands, edge arguments, exit slots).
+  uses: List<u32>,
+  /// Where the frame keeps the address of its argument cells.
+  pub argv: Mem
+}
+
+/// Lowers `function` (compacted, verified, uncounted) for the baseline frame of `plan`; the
+/// code's symbols are `addresses`, named through its link table.
+pub effect fn lowerOptimized(function: &Function, settings: Settings, plan: FramePlan, addresses: Addresses, out: &mut List<u8>, dump: bool) -> Lowering ! OutOfMemoryError | UnboundLabelError ? &mut Allocator {
+  match supported(&function, &settings.layout) {
+    Option<&'static [u8]>.Some { value } => { return Lowering.Unsupported { reason: Unsupported { why: value } } }
+    Option<&'static [u8]>.None => ()
+  }
+  let needs = run needsOf(&function)
+  let places = run x64_ra.allocate(&function, &needs, HOMES_AT)
+  if dump {
+    run out.appendSlice(b"jit: allocation\n")
+    run places.print(&function, &needs, &mut out)
+  }
+  let mut table = LinkTable.make()
+  let mut binding = Binding.make()
+  let symbols = FrameSymbols {
+    prologue: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_STUB, flags: 0, a: stubs.STUB_PROLOGUE, b: 0, c: 0 }, addresses.prologue),
+    leave: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_STUB, flags: 0, a: stubs.STUB_LEAVE, b: 0, c: 0 }, addresses.leave),
+    moved: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_MOVED, b: 0, c: 0 }, addresses.moved),
+    finish: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_FINISH, b: 0, c: 0 }, addresses.finish),
+    baseline: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_ENTRY, b: 0, c: 0 }, addresses.entry),
+    construct: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_CONSTRUCT, b: 0, c: 0 }, addresses.construct) }
+  let bytes = plan.below + u32.wrappingToI32((HOMES_AT + places.homeBytes + 15) / 16 * 16)
+  let mut assembler = Assembler.make()
+  let fr = run Frame.make(&mut assembler, plan, symbols, bytes, REALM_AT)
+  let exitLabels = run ExitLabels.make(&mut assembler, function.exits.length())
+  let mut o = Opt { a: move assembler, fr: fr, settings: settings, places: move places, needs: move needs, exits: move exitLabels, blockLabels: List<Label>.make(),
+    table: move table, binding: move binding, maps: Maps.make(), sites: Sites.make(), current: 0, cursor: 0, outs: List<Out>.make(),
+    stressLabels: List<Label>.make(), stressMade: List<bool>.make(), fused: List<bool>.make(), uses: List<u32>.make(), argv: plan.sf(plan.f.argumentsData) }
+  run o.prepare(&function)
+  let mut polls = false
+  let mut i: usize = 0
+  while i < function.insts.length() { if function.insts.get(i).op == Op.Poll { polls = true } i = i + 1 }
+  let layout = o.settings.layout
+  run x64_frame.enter(&mut o.a, &o.fr, &layout, polls)
+  // The map's offsets by instruction index, as the SSA text lists the instructions.
+  let mut offsets = List<u32>.make()
+  if o.settings.map { run offsets.appendRepeated(0, function.insts.length()) }
+  let mut r: usize = 0
+  while r < function.blocks.length() {
+    let b = o.places.order.linear.get(r)
+    let block = function.blocks.get(u32.toUsize(b))
+    o.current = b
+    o.a.bind(o.blockLabels.get(u32.toUsize(b)))
+    let mut n: u32 = 0
+    while n < block.instCount {
+      o.cursor = block.firstInst + n
+      if o.settings.map { offsets.set(u32.toUsize(o.cursor), usize.toU32(o.a.offset())) }
+      let inst = function.inst(o.cursor)
+      run o.instruction(&function, inst)
+      n = n + 1
+    }
+    r = r + 1
+  }
+  let mut k: usize = 0
+  while k < o.outs.length() {
+    let piece = o.outs.get(k)
+    run o.out(&function, piece)
+    k = k + 1
+  }
+  run x64_frame.tails(&mut o.a, &mut o.fr)
+  if o.settings.map { run offsets.append(usize.toU32(o.a.offset())) }
+  let entries = run o.exitEntries(&function)
+  run exits.emit(&mut o.a, &o.fr, &function, &o.exits, &entries, 0, 0)
+  run x64_safepoints.emitMaps(&mut o.a, &o.maps)
+  run x64_callsites.emit(&mut o.a, &o.sites)
+  run offsets.append(o.fr.constructAt)
+  let code = run o.a.finishPlaced(&mut offsets, 1)
+  let construct = offsets.get(offsets.length() - 1)
+  drop offsets.pop()
+  if o.settings.map {
+    let mut line = List<u8>.make()
+    run line.appendSlice(b"jit: optimized map")
+    let mut m: usize = 0
+    while m < offsets.length() { run line.append(32) run ssa.number(&mut line, offsets.get(m)) m = m + 1 }
+    run line.append(10)
+    io.stderr(line.asSlice())
+  }
+  return Lowering.Code { value: move code, construct: construct, table: move o.table, binding: move o.binding }
+}
+
+/// Whether the backend has a template for every instruction of `function` as the translator
+/// made it (the counted form, before the uncounted pipeline; its `retain` and `release` go
+/// there). x64_lower picks the backend by it.
+pub fn covers(function: &Function) -> bool {
+  let mut i: usize = 0
+  while i < function.insts.length() {
+    let op = function.insts.get(i).op
+    let known = op == Op.Arg || op == Op.This || op == Op.Imm || op == Op.ConstI32 || op == Op.Unbox || op == Op.BoxI32
+      || op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp || op == Op.BitAnd || op == Op.BitOr || op == Op.BitXor
+      || op == Op.Shl || op == Op.Sar || op == Op.BitNot || op == Op.NotBool || op == Op.Branch || op == Op.Jump || op == Op.Return
+      || op == Op.Poll || op == Op.Retain || op == Op.Release
+    if !known { return false }
+    i = i + 1
+  }
+  return true
+}
+
+/// The first reason `function` (in the uncounted form) is outside what the templates lower.
+fn supported(function: &Function, layout: &ValueLayout) -> Option<&'static [u8]> {
+  if !function.uncounted { return Option<&'static [u8]>.some(b"a function in the counted form") }
+  let mut i: usize = 0
+  while i < function.insts.length() {
+    let inst = function.insts.get(i)
+    let op = inst.op
+    let known = op == Op.Arg || op == Op.This || op == Op.Imm || op == Op.ConstI32 || op == Op.Unbox || op == Op.BoxI32
+      || op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp || op == Op.BitAnd || op == Op.BitOr || op == Op.BitXor
+      || op == Op.Shl || op == Op.Sar || op == Op.BitNot || op == Op.NotBool || op == Op.Branch || op == Op.Jump || op == Op.Return || op == Op.Poll
+    if !known { return Option<&'static [u8]>.some(b"an instruction the register backend has no template for") }
+    if op == Op.Imm && inst.k >= IMM_CATCH && u32.toU32(i32.wrappingToU32(inst.k - IMM_CATCH)) > state.TAGGED_CONSTANT_MAX { return Option<&'static [u8]>.some(b"a catch offset an exit record cannot hold") }
+    if inst.exit != NONE && function.exit(inst.exit).frames != 0 { return Option<&'static [u8]>.some(b"an exit that leaves inlined bodies") }
+    i = i + 1
+  }
+  if layout.tagWidth != 1 { return Option<&'static [u8]>.some(b"a tag wider than a byte") }
+  return Option<&'static [u8]>.none()
+}
+
+/// What each instruction asks of the allocator (step 1 design 6.4's table).
+pub effect fn needsOf(function: &Function) -> List<Need> ! OutOfMemoryError ? &mut Allocator {
+  let mut needs = List<Need>.make()
+  let mut i: usize = 0
+  while i < function.insts.length() {
+    run needs.append(needOf(&function, function.insts.get(i)))
+    i = i + 1
+  }
+  return move needs
+}
+pub fn needOf(function: &Function, inst: Inst) -> Need {
+  let op = inst.op
+  if op == Op.Poll { return Need { safepoint: SAFEPOINT_SOFT, temps: 0, blocked: 0, hint: x64_ra.HINT_NONE } }
+  if op == Op.Unbox { return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_PAYLOAD } }
+  if op == Op.Mul { return Need { safepoint: SAFEPOINT_NONE, temps: 1, blocked: 0, hint: x64_ra.HINT_NONE } }
+  if op == Op.Shl || op == Op.Sar {
+    // A count that is not a constant goes in cl.
+    let mut blocked: u16 = 0
+    if !numbers.constantOf(&function, inst.b).isSome() { blocked = 2 }
+    return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: blocked, hint: HINT_A }
+  }
+  if op == Op.Add || op == Op.Sub || op == Op.BitAnd || op == Op.BitOr || op == Op.BitXor || op == Op.BitNot || op == Op.NotBool {
+    return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_A }
+  }
+  return Need.none()
+}
+
+/// The tag field and payload of an `Imm` constant, and its engine tag.
+fn immTag(k: i32) -> i32 {
+  if k >= IMM_CATCH { return 5 }
+  if k == 0 { return 3 }
+  if k == 1 { return 2 }
+  if k == 2 || k == 3 { return 1 }
+  return 4
+}
+fn immPayload(k: i32) -> u64 { if k >= IMM_CATCH { return u32.toU64(i32.wrappingToU32(k - IMM_CATCH)) } if k == 3 { return 1 } return 0 }
+
+impl Opt {
+  /// Labels, use counts and the fused instructions.
+  effect fn prepare(self: &mut Self, function: &Function) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut b: u32 = 0
+    while b < function.blockCount() { run self.blockLabels.append(run self.a.label()) b = b + 1 }
+    let mut x: usize = 0
+    while x < function.exits.length() { run self.stressLabels.append(run self.a.label()) run self.stressMade.append(false) x = x + 1 }
+    run self.uses.appendRepeated(0, u32.toUsize(function.valueCount()))
+    run self.fused.appendRepeated(false, function.insts.length())
+    let mut i: usize = 0
+    while i < function.insts.length() {
+      let inst = function.insts.get(i)
+      if readsA(inst.op) && inst.a != NONE { self.used(inst.a) }
+      if readsB(inst.op) && inst.b != NONE { self.used(inst.b) }
+      if inst.exit != NONE {
+        let exit = function.exit(inst.exit)
+        let mut s: u32 = 0
+        while s < function.slotCount(exit) { self.used(function.slot(exit, s).value) s = s + 1 }
+      }
+      if inst.edge != NONE {
+        let mut e: u32 = 0
+        while e < edgeCount(inst.op) {
+          let edge = function.edge(inst.edge + e)
+          let mut g: u32 = 0
+          while g < edge.argCount { self.used(function.edgeArg(edge, g)) g = g + 1 }
+          e = e + 1
+        }
+      }
+      i = i + 1
+    }
+    // A branch's condition made right before it, read by nothing else, is its flags: a
+    // compare, under any number of `not.bool`s.
+    b = 0
+    while b < function.blockCount() {
+      let block = function.blocks.get(u32.toUsize(b))
+      let last = block.firstInst + block.instCount - 1
+      let term = function.inst(last)
+      if term.op == Op.Branch {
+        let mut v = term.a
+        let mut j = last
+        while j > block.firstInst {
+          j = j - 1
+          let inst = function.inst(j)
+          if inst.result != v || self.uses.get(u32.toUsize(v)) != 1 { break }
+          if inst.op == Op.NotBool { self.fused.set(u32.toUsize(j), true) v = inst.a }
+          else if inst.op == Op.Cmp { self.fused.set(u32.toUsize(j), true) break }
+          else { break }
+        }
+      }
+      b = b + 1
+    }
+  }
+  fn used(self: &mut Self, v: u32) -> () { let n = self.uses.get(u32.toUsize(v)) self.uses.set(u32.toUsize(v), n + 1) }
+
+  // ---- places ----
+
+  /// Value v's place at position `at`.
+  pub fn placeAt(self: &Self, function: &Function, v: u32, at: u32) -> Place {
+    let shape = self.places.shapes.get(u32.toUsize(v))
+    let info = function.value(v)
+    let layout = self.settings.layout
+    if shape == SHAPE_CONSTANT {
+      let def = function.inst(info.def)
+      if def.op == Op.ConstI32 { return single(Word.constant(u32.toU64(i32.wrappingToU32(def.k)))) }
+      if def.op == Op.ConstF64 { return single(Word.constant(function.numbers.get(i32.toUsize(def.k)))) }
+      let tag = immTag(def.k)
+      return Place { words: 2, w0: Word.constant(layout.tagWord(layout.tagOf(tag))), w1: Word.constant(immPayload(def.k)), tag: tag }
+    }
+    if shape == SHAPE_CELL {
+      let def = function.inst(info.def)
+      if def.op == Op.Arg { let at16 = def.k * 16 return Place { words: 2, w0: Word.argument(at16), w1: Word.argument(at16 + 8), tag: TAG_UNKNOWN } }
+      let p = self.fr.plan
+      let thisAt = p.record + signed(p.f.frame + p.f.thisValue)
+      return Place { words: 2, w0: Word.frame(thisAt), w1: Word.frame(thisAt + 8), tag: TAG_UNKNOWN }
+    }
+    if shape == SHAPE_BOX {
+      let def = function.inst(info.def)
+      let mut tag: i32 = 0
+      if def.op == Op.BoxBool { tag = 1 } else if def.op == Op.BoxF64 { tag = 8 } else if def.op == Op.BoxRef { tag = -1 }
+      let inner = self.placeAt(&function, def.a, at)
+      return Place { words: 2, w0: Word.constant(layout.tagWord(layout.tagOf(tag))), w1: inner.w0, tag: tag }
+    }
+    let first = self.places.wordAt(v, 0, at)
+    if self.places.unitsOf(v) == 2 { return Place { words: 2, w0: first, w1: self.places.wordAt(v, 1, at), tag: TAG_UNKNOWN } }
+    return single(first)
+  }
+  /// Value v's place where the instruction being lowered reads it.
+  pub fn place(self: &Self, function: &Function, v: u32) -> Place { return self.placeAt(&function, v, self.places.order.pos(self.cursor)) }
+  /// The word the result of the instruction being lowered goes to.
+  pub fn resultWord(self: &Self, v: u32) -> Word { return self.places.wordAt(v, 0, self.places.order.pos(self.cursor) + 1) }
+  /// A register the template can compute v's result in: its own, or r11.
+  pub fn target(self: &Self, v: u32) -> Reg {
+    let word = self.resultWord(v)
+    if word.kind == WORD_GPR { return x64_moves.gprOf(word.reg) }
+    return Reg.R11
+  }
+  /// Writes the result v, computed in `src`, to its place, and to its home slot when it is
+  /// stored at its definition.
+  pub effect fn finish(self: &mut Self, v: u32, src: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+    let word = self.resultWord(v)
+    if word.kind == WORD_GPR {
+      let dst = x64_moves.gprOf(word.reg)
+      if dst != src { run self.a.mov(Width.W64, dst, src) }
+    } else { run self.a.store(Width.W64, Mem.at(Reg.Rsp, word.disp), src) }
+    if self.places.storedAtDef.get(u32.toUsize(v)) && word.kind == WORD_GPR {
+      let home = self.places.homeWord(v, 0)
+      run self.a.store(Width.W64, Mem.at(Reg.Rsp, home.disp), src)
+    }
+  }
+
+  // ---- exits ----
+
+  /// Where a guard of `exit` jumps.
+  pub fn deopt(self: &mut Self, exit: u32) -> Label { self.exits.want(exit, LEAVE_DEOPT) return self.exits.deopt(exit) }
+  /// The stress run's test before a guard of `exit` (`--jit-opt-stress`): every Nth guard
+  /// the code passes leaves instead.
+  pub effect fn stress(self: &mut Self, exit: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    if self.settings.stress == 0 { return () }
+    let label = self.stressLabels.get(u32.toUsize(exit))
+    run self.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R12, baseline_env.STRESS_OFFSET), 1)
+    run self.a.jcc(Cond.LessOrEqual, label)
+    if !self.stressMade.get(u32.toUsize(exit)) {
+      self.stressMade.set(u32.toUsize(exit), true)
+      run self.outs.append(Out { kind: OUT_STRESS, label: label, back: label, inst: exit, edge: NONE, block: NONE })
+    }
+  }
+  /// The undo of an add or sub done in place, out of line.
+  pub effect fn undo(self: &mut Self, inst: u32) -> Label ! OutOfMemoryError ? &mut Allocator {
+    let label = run self.a.label()
+    run self.outs.append(Out { kind: OUT_UNDO, label: label, back: label, inst: inst, edge: NONE, block: NONE })
+    return label
+  }
+
+  // ---- instructions ----
+
+  effect fn instruction(self: &mut Self, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+    let op = inst.op
+    if self.fused.get(u32.toUsize(self.cursor)) { return () }
+    // No code: constants and boxes are their parts; a cell is read in place.
+    if op == Op.ConstI32 || op == Op.Imm || op == Op.BoxI32 || op == Op.This { return () }
+    if op == Op.Arg {
+      if self.places.shapes.get(u32.toUsize(inst.result)) == SHAPE_CELL { return () }
+      // A function that writes its argument cells at exits: the argument is a value of its own.
+      let from = self.place(&function, inst.result)
+      let at16 = inst.k * 16
+      let cell = Place { words: 2, w0: Word.argument(at16), w1: Word.argument(at16 + 8), tag: TAG_UNKNOWN }
+      drop from
+      run self.define(inst.result, cell)
+      return ()
+    }
+    if op == Op.Jump { run self.jump(&function, inst.edge) return () }
+    if op == Op.Branch { run self.branch(&function, inst) return () }
+    if op == Op.Return { run self.ret(&function, inst) return () }
+    if op == Op.Poll { run self.poll(&function, inst) return () }
+    run numbers.instruction(&mut self, &function, inst)
+  }
+
+  /// Gives v, the result of the instruction being lowered, the words of `from`, at its place
+  /// and in its home slot when it is stored at its definition.
+  effect fn define(self: &mut Self, v: u32, from: Place) -> () ! OutOfMemoryError ? &mut Allocator {
+    let at = self.places.order.pos(self.cursor) + 1
+    let mut moves = List<Move>.make()
+    run moves.append(Move { from: from.w0, to: self.places.wordAt(v, 0, at) })
+    if from.words == 2 { run moves.append(Move { from: from.w1, to: self.places.wordAt(v, 1, at) }) }
+    if self.places.storedAtDef.get(u32.toUsize(v)) {
+      let mut part: u8 = 0
+      while part < from.words {
+        let to = self.places.wordAt(v, part, at)
+        if to.kind != WORD_STACK {
+          let w = if part == 0 { from.w0 } else { from.w1 }
+          run moves.append(Move { from: w, to: self.places.homeWord(v, part) })
+        }
+        part = part + 1
+      }
+    }
+    run self.parallel(&moves)
+  }
+  effect fn parallel(self: &mut Self, moves: &List<Move>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut steps = List<Move>.make()
+    run x64_moves.resolve(&moves, &mut steps)
+    let argv = self.argv
+    run x64_moves.emit(&mut self.a, &steps, argv)
+  }
+
+  /// The parallel move of edge `index` out of the block being lowered: its arguments into
+  /// the target's parameters (and their home slots when they are stored at definition), and
+  /// every value whose place at the target's start differs from its place here.
+  effect fn edgeMoves(self: &Self, function: &Function, index: u32) -> List<Move> ! OutOfMemoryError ? &mut Allocator {
+    let edge = function.edge(index)
+    let target = function.blocks.get(u32.toUsize(edge.target))
+    let from = self.places.order.end(&function, self.current)
+    let to = self.places.order.start(&function, edge.target)
+    let mut moves = List<Move>.make()
+    let mut g: u32 = 0
+    while g < edge.argCount {
+      let parameter = function.paramAt(target, g)
+      let source = self.placeAt(&function, function.edgeArg(edge, g), from)
+      let mut part: u8 = 0
+      while part < source.words {
+        let w = if part == 0 { source.w0 } else { source.w1 }
+        let into = self.places.wordAt(parameter, part, to)
+        run moves.append(Move { from: w, to: into })
+        if self.places.storedAtDef.get(u32.toUsize(parameter)) && into.kind != WORD_STACK { run moves.append(Move { from: w, to: self.places.homeWord(parameter, part) }) }
+        part = part + 1
+      }
+      g = g + 1
+    }
+    // Values that live on through the edge and change place (a segment after a call, a
+    // spill): the target's place, when it is a register (a home slot holds the value already).
+    let mut v: u32 = 0
+    while v < function.valueCount() {
+      if self.places.coversStart(&function, edge.target, v) && self.places.starts.get(u32.toUsize(v)) <= from && self.places.ends.get(u32.toUsize(v)) >= from {
+        let mut part: u8 = 0
+        while part < self.places.unitsOf(v) {
+          let there = self.places.wordAt(v, part, to)
+          let here = self.places.wordAt(v, part, from)
+          if there.kind != WORD_STACK && !here.same(&there) { run moves.append(Move { from: here, to: there }) }
+          part = part + 1
+        }
+      }
+      v = v + 1
+    }
+    return move moves
+  }
+  fn moves(moves: &List<Move>) -> bool {
+    let mut i: usize = 0
+    while i < moves.length() { let m = moves.get(i) if !m.from.same(&m.to) { return true } i = i + 1 }
+    return false
+  }
+  effect fn jump(self: &mut Self, function: &Function, index: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    let moves = run self.edgeMoves(&function, index)
+    run self.parallel(&moves)
+    let target = function.edge(index).target
+    if target != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(target))) }
+  }
+  /// A branch: the condition's flags (a fused compare under its `not.bool`s, else a test of
+  /// the bool), then the edges: one without moves is a conditional jump straight to its
+  /// block; one with moves goes through a trampoline out of line, unless it is the one that
+  /// falls through.
+  effect fn branch(self: &mut Self, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut v = inst.a
+    let mut invert = false
+    let mut taken = Cond.NotEqual
+    let mut decided = false
+    let mut always = false
+    let mut def = function.value(v).def
+    while def != NONE && self.fused.get(u32.toUsize(def)) && function.inst(def).op == Op.NotBool { invert = !invert v = function.inst(def).a def = function.value(v).def }
+    if def != NONE && self.fused.get(u32.toUsize(def)) {
+      let compare = function.inst(def)
+      let at = self.places.order.pos(def)
+      run numbers.compare(&mut self, &function, compare, at)
+      taken = numbers.condition(compare.k)
+    } else {
+      let condition = self.place(&function, v)
+      let w = condition.w0
+      if w.kind == WORD_GPR { let r = x64_moves.gprOf(w.reg) run self.a.test(Width.W32, r, r) }
+      else if w.kind == WORD_STACK { run self.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(Reg.Rsp, w.disp), 0) }
+      else { decided = true always = (w.value & 1) != 0 }
+    }
+    if invert { taken = numbers.opposite(taken) always = !always }
+    let yes = run self.edgeMoves(&function, inst.edge)
+    let no = run self.edgeMoves(&function, inst.edge + 1)
+    let yesTarget = function.edge(inst.edge).target
+    let noTarget = function.edge(inst.edge + 1).target
+    if decided {
+      if always { run self.parallel(&yes) run self.a.jmp(self.blockLabels.get(u32.toUsize(yesTarget))) }
+      else { run self.parallel(&no) if noTarget != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(noTarget))) } }
+      return ()
+    }
+    let yesMoves = Opt.moves(&yes)
+    let noMoves = Opt.moves(&no)
+    if !yesMoves && !noMoves && yesTarget == self.places.order.next(self.current) {
+      run self.a.jcc(numbers.opposite(taken), self.blockLabels.get(u32.toUsize(noTarget)))
+      return ()
+    }
+    if !yesMoves {
+      run self.a.jcc(taken, self.blockLabels.get(u32.toUsize(yesTarget)))
+      run self.parallel(&no)
+      if noTarget != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(noTarget))) }
+      return ()
+    }
+    if !noMoves {
+      run self.a.jcc(numbers.opposite(taken), self.blockLabels.get(u32.toUsize(noTarget)))
+      run self.parallel(&yes)
+      if yesTarget != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(yesTarget))) }
+      return ()
+    }
+    // Both move: the taken edge's moves out of line.
+    let trampoline = run self.a.label()
+    run self.a.jcc(taken, trampoline)
+    run self.outs.append(Out { kind: OUT_EDGE, label: trampoline, back: trampoline, inst: self.cursor, edge: inst.edge, block: self.current })
+    run self.parallel(&no)
+    if noTarget != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(noTarget))) }
+  }
+  /// `return v`: the value in rax:rdx with a count of its own when it is a heap reference
+  /// (the frame holds none), then the frame's end.
+  effect fn ret(self: &mut Self, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+    let value = self.place(&function, inst.a)
+    let mut moves = List<Move>.make()
+    run moves.append(Move { from: value.w0, to: Word.gpr(Reg.Rax) })
+    run moves.append(Move { from: value.w1, to: Word.gpr(Reg.Rdx) })
+    run self.parallel(&moves)
+    if value.tag == TAG_UNKNOWN || value.tag < 0 {
+      let skip = run self.a.label()
+      if value.tag == TAG_UNKNOWN { run self.heapTest(Reg.Rax, skip) }
+      run self.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(Reg.Rdx, 0), 1)
+      self.a.bind(skip)
+    }
+    run x64_frame.leave(&mut self.a, &self.fr)
+  }
+  /// Jumps to `notHeap` unless the tag word in `tag` is a heap reference's. Clobbers r11
+  /// unless the tag is the word's low byte.
+  pub effect fn heapTest(self: &mut Self, tag: Reg, notHeap: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+    let layout = self.settings.layout
+    let mut r = tag
+    if layout.tagOffset != 0 {
+      run self.a.mov(Width.W64, Reg.R11, tag)
+      run self.a.shiftImm(Shift.Shr, Width.W64, Reg.R11, u32.wrappingToU8(layout.tagOffset * 8))
+      r = Reg.R11
+    }
+    if layout.heapLowest == 0 {
+      run self.a.cmp8Imm(r, u32.wrappingToU8(layout.heapHighest))
+      run self.a.jcc(Cond.Above, notHeap)
+      return ()
+    }
+    run self.a.zeroExtend8(Reg.R11, r)
+    run self.a.aluImm(Alu.Sub, Width.W32, Reg.R11, u32.wrappingToI32(layout.heapLowest))
+    run self.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, u32.wrappingToI32(layout.heapHighest - layout.heapLowest))
+    run self.a.jcc(Cond.Above, notHeap)
+  }
+  /// `poll`: the realm's interrupt counter, as baseline code's back edges charge it; its slow
+  /// path out of line (pollSlow).
+  effect fn poll(self: &mut Self, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+    let p = self.fr.plan
+    let slow = run self.a.label()
+    let back = run self.a.label()
+    run self.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, self.fr.realmAt))
+    run self.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, signed(p.f.interruptCounter)), 1)
+    run self.a.jcc(Cond.LessOrEqual, slow)
+    self.a.bind(back)
+    run self.outs.append(Out { kind: OUT_POLL, label: slow, back: back, inst: self.cursor, edge: NONE, block: self.current })
+  }
+
+  // ---- out of line ----
+
+  effect fn out(self: &mut Self, function: &Function, piece: Out) -> () ! OutOfMemoryError ? &mut Allocator {
+    self.a.bind(piece.label)
+    self.cursor = piece.inst
+    if piece.kind == OUT_STRESS {
+      run self.a.storeImm(Width.W32, Mem.at(Reg.R12, baseline_env.STRESS_OFFSET), u32.wrappingToI32(self.settings.stress))
+      let exit = self.deopt(piece.inst)
+      run self.a.jmp(exit)
+      return ()
+    }
+    if piece.kind == OUT_EDGE {
+      self.current = piece.block
+      let moves = run self.edgeMoves(&function, piece.edge)
+      run self.parallel(&moves)
+      run self.a.jmp(self.blockLabels.get(u32.toUsize(function.edge(piece.edge).target)))
+      return ()
+    }
+    if piece.kind == OUT_UNDO { run numbers.undo(&mut self, &function, function.inst(piece.inst)) return () }
+    self.current = piece.block
+    run self.pollSlow(&function, function.inst(piece.inst), piece.back)
+  }
+  /// A poll's slow path, a soft safepoint (design 3.5, D21): every live value in a register to
+  /// its home slot (the map names the homes, the exit record too), a pin (+1) on each live
+  /// tagged value that may be heap, link, the engine's poll service, unlink, the unpins (a
+  /// count that reaches zero goes to jitDisplaced), then back with the caller-saved registers
+  /// restored, or to the exit when the poll threw or turned instruction observation on.
+  effect fn pollSlow(self: &mut Self, function: &Function, inst: Inst, back: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+    let p = self.fr.plan
+    let at = self.places.order.pos(self.cursor)
+    let mut period = signed(p.f.interruptPeriod)
+    // Reconciling at every safepoint: every poll takes this path.
+    if self.settings.reconcile { period = 1 }
+    run self.a.storeImm(Width.W32, Mem.at(Reg.R11, signed(p.f.interruptCounter)), period)
+    let across = run self.places.liveAcross(at)
+    let mut entries = List<u32>.make()
+    let block = p.blockAt()
+    let mut k: usize = 0
+    while k < across.length() {
+      let v = across.get(k)
+      let ty = function.value(v).ty
+      let home = self.places.homeOf(v)
+      let mut part: u8 = 0
+      while part < self.places.unitsOf(v) {
+        let word = self.places.wordAt(v, part, at)
+        let into = Mem.at(Reg.Rsp, u32.wrappingToI32(home + u8.toU32(part) * 8))
+        if word.kind == WORD_GPR { run self.a.store(Width.W64, into, x64_moves.gprOf(word.reg)) }
+        else if word.kind == WORD_XMM { run self.a.storeDouble(into, x64_moves.xmmOf(word.reg)) }
+        part = part + 1
+      }
+      // The map's offsets are from the safepoint block: rbp + block, while the homes are at
+      // rsp, which is rbp less the frame's bytes.
+      let offset = u32.wrappingToI32(home) - self.fr.bytes - block
+      if ty == Type.Value { run entries.append(x64_safepoints.entry(MAP_VALUE, offset)) }
+      else if ty == Type.Ref { run entries.append(x64_safepoints.entry(MAP_REF, offset)) }
+      else if ty == Type.OptRef { run entries.append(x64_safepoints.entry(MAP_OPTREF, offset)) }
+      k = k + 1
+    }
+    run self.pins(&function, &across, true)
+    run self.a.storeImm(Width.W64, p.sf(p.f.currentPc), signed(function.exit(inst.exit).pc))
+    let map = run self.maps.intern(&mut self.a, &entries)
+    let record = self.exits.records.get(u32.toUsize(inst.exit))
+    let mut reconcile: u32 = 0
+    if self.settings.reconcile { reconcile = 1 }
+    let pc = function.exit(inst.exit).pc
+    run x64_safepoints.callOut(&mut self.a, &self.fr, &mut self.sites, Target.Service { request: frames.SERVICE_POLL, base: 0, count: reconcile }, map, pc, record, true)
+    run self.a.store(Width.W32, Mem.at(Reg.Rsp, STATUS_AT), Reg.Rax)
+    run self.pins(&function, &across, false)
+    // Nonzero: it threw. Then the interpreter takes the frame when the poll turned
+    // instruction observation on. The exit's record names the home slots.
+    self.exits.want(inst.exit, LEAVE_WITH)
+    let leave = self.exits.with(inst.exit)
+    let threw = run self.a.label()
+    let observed = run self.a.label()
+    let resume = run self.a.label()
+    run self.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(Reg.Rsp, STATUS_AT), 0)
+    run self.a.jcc(Cond.NotEqual, threw)
+    run self.a.cmp8MemImm(Mem.at(Reg.R13, signed(p.f.observe)), 0)
+    run self.a.jcc(Cond.NotEqual, observed)
+    k = 0
+    while k < across.length() {
+      let v = across.get(k)
+      let home = self.places.homeOf(v)
+      let mut part: u8 = 0
+      while part < self.places.unitsOf(v) {
+        let word = self.places.wordAt(v, part, at)
+        let from = Mem.at(Reg.Rsp, u32.wrappingToI32(home + u8.toU32(part) * 8))
+        if word.kind == WORD_GPR && !calleeSaved(word.reg) { run self.a.load(Width.W64, x64_moves.gprOf(word.reg), from) }
+        else if word.kind == WORD_XMM { run self.a.loadDouble(x64_moves.xmmOf(word.reg), from) }
+        part = part + 1
+      }
+      k = k + 1
+    }
+    run self.a.jmp(back)
+    self.a.bind(threw)
+    run self.a.movImm32(Reg.Rcx, leaving.HOW_POLL_THREW)
+    run self.a.jmp(leave)
+    self.a.bind(observed)
+    run self.a.movImm32(Reg.Rcx, leaving.HOW_OBSERVED)
+    run self.a.jmp(leave)
+    drop resume
+  }
+  /// The pins (`pin`) or unpins of the live tagged values `across` in their home slots: one
+  /// count on each that is a heap reference, given back after the call; a count that reaches
+  /// zero there goes to jitDisplaced (a leaf call: nothing else is live in a register here).
+  effect fn pins(self: &mut Self, function: &Function, across: &List<u32>, pin: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut k: usize = 0
+    while k < across.length() {
+      let v = across.get(k)
+      if function.value(v).ty == Type.Value {
+        let home = u32.wrappingToI32(self.places.homeOf(v))
+        let skip = run self.a.label()
+        run self.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, home))
+        run self.heapTest(Reg.R11, skip)
+        run self.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, home + 8))
+        if pin { run self.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(Reg.R11, 0), 1) }
+        else {
+          run self.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, 0), 1)
+          run self.a.jcc(Cond.NotEqual, skip)
+          let argv = self.argv
+          run x64_safepoints.callLeaf(&mut self.a, Leaf.Displaced, 0, 0, 0, Word.stack(home), Word.stack(home + 8), argv)
+        }
+        self.a.bind(skip)
+      }
+      k = k + 1
+    }
+  }
+
+  /// The entries of every exit's record (x64_exits): per slot, the place its value has where
+  /// its instruction reads it, its home slot at a safepoint's exit.
+  effect fn exitEntries(self: &Self, function: &Function) -> Entries ! OutOfMemoryError ? &mut Allocator {
+    let mut entries = Entries.make()
+    let mut owner = List<u32>.make()
+    run owner.appendRepeated(NONE, function.exits.length())
+    let mut i: usize = 0
+    while i < function.insts.length() {
+      let inst = function.insts.get(i)
+      if inst.exit != NONE { owner.set(u32.toUsize(inst.exit), usize.toU32(i)) }
+      i = i + 1
+    }
+    let mut x: usize = 0
+    while x < function.exits.length() {
+      let exit = function.exits.get(x)
+      let inst = owner.get(x)
+      let at = self.places.order.pos(inst)
+      let atSafepoint = self.needs.get(u32.toUsize(inst)).safepoint != SAFEPOINT_NONE
+      run entries.begin()
+      let mut s: u32 = 0
+      while s < function.slotCount(exit) {
+        let v = function.slot(exit, s).value
+        let mut place = self.placeAt(&function, v, at)
+        if atSafepoint && self.places.unitsOf(v) != 0 && self.places.shapes.get(u32.toUsize(v)) == SHAPE_UNITS {
+          place.w0 = self.places.homeWord(v, 0)
+          if place.words == 2 { place.w1 = self.places.homeWord(v, 1) }
+        } else if atSafepoint && self.places.shapes.get(u32.toUsize(v)) == SHAPE_BOX && self.places.unitsOf(v) != 0 {
+          place.w1 = self.places.homeWord(v, 0)
+        }
+        let entry = self.entryOf(&function, v, place)
+        run entries.entry(entry.kind, entry.operand)
+        s = s + 1
+      }
+      x = x + 1
+    }
+    return move entries
+  }
+}
+
+/// One entry of an exit record (jit_exit_state).
+struct Entry { kind: u32, operand: u32 }
+impl Copy for Entry {}
+
+impl Opt {
+  /// The entry that writes value v, which is at `place` where the exit is taken.
+  fn entryOf(self: &Self, function: &Function, v: u32, place: Place) -> Entry {
+    let ty = function.value(v).ty
+    let w = place.w0
+    if ty == Type.I32 || ty == Type.Bool {
+      let boolean = ty == Type.Bool
+      if w.kind == WORD_CONST {
+        if boolean { return tagged(1, w.value) }
+        return Entry { kind: state.ENTRY_INT_CONST, operand: u64.wrappingToU32(w.value) }
+      }
+      if w.kind == WORD_GPR { if boolean { return Entry { kind: state.ENTRY_BOOL_REGISTER, operand: u8.toU32(w.reg) } } return Entry { kind: state.ENTRY_INT_REGISTER, operand: u8.toU32(w.reg) } }
+      if boolean { return Entry { kind: state.ENTRY_BOOL_FRAME, operand: i32.wrappingToU32(w.disp) } }
+      return Entry { kind: state.ENTRY_INT_FRAME, operand: i32.wrappingToU32(w.disp) }
+    }
+    if ty == Type.F64 {
+      if w.kind == WORD_XMM { return Entry { kind: state.ENTRY_F64_REGISTER, operand: u8.toU32(w.reg) } }
+      if w.kind == WORD_STACK { return Entry { kind: state.ENTRY_F64_FRAME, operand: i32.wrappingToU32(w.disp) } }
+      Intrinsic.trap("x64_opt: a double constant at an exit")
+    }
+    if ty == Type.Ref || ty == Type.OptRef {
+      let register = w.kind == WORD_GPR
+      let mut kind = state.ENTRY_REF_FRAME
+      if ty == Type.Ref && register { kind = state.ENTRY_REF_REGISTER }
+      else if ty == Type.OptRef && register { kind = state.ENTRY_OPTREF_REGISTER }
+      else if ty == Type.OptRef { kind = state.ENTRY_OPTREF_FRAME }
+      if register { return Entry { kind: kind, operand: u8.toU32(w.reg) } }
+      return Entry { kind: kind, operand: i32.wrappingToU32(w.disp) }
+    }
+    if place.tag != TAG_UNKNOWN {
+      // A value whose tag the code knows: its payload's place says the rest.
+      let payload = place.w1
+      if payload.kind == WORD_CONST {
+        if place.tag == 0 { return Entry { kind: state.ENTRY_INT_CONST, operand: u64.wrappingToU32(payload.value) } }
+        return tagged(place.tag, payload.value)
+      }
+      if payload.kind == WORD_GPR { return Entry { kind: state.ENTRY_TAGGED_PAYLOAD, operand: u8.toU32(payload.reg) | u32.shiftLeft(i32.wrappingToU32(place.tag + 9), 8) } }
+      if payload.kind == WORD_XMM { return Entry { kind: state.ENTRY_F64_REGISTER, operand: u8.toU32(payload.reg) } }
+      let at = i32.wrappingToU32(payload.disp)
+      if place.tag == 0 { return Entry { kind: state.ENTRY_INT_FRAME, operand: at } }
+      if place.tag == 1 { return Entry { kind: state.ENTRY_BOOL_FRAME, operand: at } }
+      if place.tag == 8 { return Entry { kind: state.ENTRY_F64_FRAME, operand: at } }
+      return Entry { kind: state.ENTRY_REF_FRAME, operand: at }
+    }
+    if w.kind == WORD_ARGUMENT { return Entry { kind: state.ENTRY_ARGUMENT, operand: i32.wrappingToU32(w.disp / 16) } }
+    // A cell of the baseline frame (`this`): from the frame base, rsp, which is rbp less the
+    // frame's bytes.
+    if w.kind == WORD_FRAME { return Entry { kind: state.ENTRY_VALUE_RETAIN, operand: i32.wrappingToU32(self.fr.bytes + w.disp) } }
+    if w.kind == WORD_GPR && place.w1.kind == WORD_GPR { return Entry { kind: state.ENTRY_VALUE_REGISTERS, operand: u8.toU32(w.reg) | u32.shiftLeft(u8.toU32(place.w1.reg), 8) } }
+    if w.kind == WORD_STACK && place.w1.kind == WORD_STACK && place.w1.disp == w.disp + 8 { return Entry { kind: state.ENTRY_VALUE_RETAIN, operand: i32.wrappingToU32(w.disp) } }
+    return Intrinsic.trap("x64_opt: a value split between a register and its home at an exit")
+  }
+}
+/// An ENTRY_TAGGED_PAYLOAD with a constant payload.
+fn tagged(tag: i32, payload: u64) -> Entry {
+  return Entry { kind: state.ENTRY_TAGGED_PAYLOAD, operand: state.TAGGED_CONSTANT | u32.shiftLeft(i32.wrappingToU32(tag + 9), 8) | u32.shiftLeft(u64.wrappingToU32(payload), 16) }
+}
+
+fn single(w: Word) -> Place { return Place { words: 1, w0: w, w1: w, tag: TAG_UNKNOWN } }

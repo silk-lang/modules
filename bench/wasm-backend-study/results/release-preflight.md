@@ -72,8 +72,8 @@ For the standalone layout reproduction, build `css-layout-first-bench` and pass
 Built the native compiler at `silk-lang/silk@b0340b3e0` using the shipping
 dev.109 compiler with `--backend direct --optimization speed --debug false`.
 This commit is a direct child of the shipping revision. All three CSS digests
-then matched shipping LLVM on both Wasmtime and V8. The release restyle build
-with the same compiler and a fresh cache exited with `silk: invalid module path`.
+then matched shipping LLVM on both Wasmtime and V8. Building restyle next with the same compiler and the cache populated by CSS
+exited with `silk: invalid module path`.
 
 To repeat, check out the compiler commit, run the build above from its
 `compiler` directory with `--stdlib ../stdlib --ignore-silk-version`, and
@@ -111,10 +111,36 @@ expected exit code of 42 with the fix.
 | Cold release direct, debug information off | Seven comparisons, zero differences | Seven comparisons, zero differences |
 | Cold release direct, debug information on, `SILK_VERIFY_MIR=1` | Seven comparisons, zero differences | Seven comparisons, zero differences |
 
-The original module-path failure did not recur in two traced builds at
-`b0340b3e0` or when the original uninstrumented compiler was retried on the original cache. Its cause is still
-unconfirmed. The compiler's focused tests passed 68 SSA pass cases, 9 x86
-emitter cases and 18 AArch64 emitter cases.
+### Reproducing the module-path failure
+
+Start in a clean modules checkout with an empty cache. Use the same cache
+for both packages and build CSS first. A cold restyle build by itself can pass.
+
+```sh
+for package in css-layout-first-bench ui-restyle-bench; do
+  "$SILKC" build -p "$package" --target wasm32-wasip1 --release --backend direct \
+    --cache-dir "$CACHE" --stdlib "$STDLIB" --ignore-silk-version || exit 1
+done
+```
+
+This sequence reproduced the failure at both `b0340b3e0` and `ea15756c9`.
+While replaying an inline summary for shared `css-layout` code, the resolver
+tried to load `css-layout-first-bench@0.1.0:provider.silk`. That provider is
+an argument of the recorded specialization and lies outside restyle’s source
+graph. The compiler now checks declarations throughout a borrowed specialization
+before admitting its summary. A regression test exercises the same nested type
+with and without the provider module in the source graph.
+
+At `1eb47cf83`, the exact CSS-then-restyle sequence succeeded. Wasmtime and
+optimizing V8 each reported zero differences across all seven full-restyle
+comparisons. The restyle binary was byte-identical to the earlier independent
+cold build (SHA-256 `92ab12391d7256431d9b9cd8ca33cf1656050a885f1c50a2fd54b48d66fae56e`).
+The fixed-iteration CSS and restyle drivers also rebuilt byte-identically
+on the current modules branch.
+
+The local compiler checks passed 70 SSA pass cases, 15 cache-stamp cases,
+244 semantic-lowering cases, 9 x86 emitter cases and 18 AArch64 emitter
+cases. All 15 cases in the recorded-key test run passed.
 
 The freestanding SilkJS script now resolves the engine dependency with the
 package's object task and links its existing WASI C host. The pinned LLVM build
@@ -129,8 +155,7 @@ at size 20000 the checksums were 40002, 40002, 1019334, 1019334, 132600 and
 positive iteration count. The tracked font produced a `cmap` checksum of
 124967 for one iteration and 15995776 for 128 on optimizing V8 with both
 backends. Both drivers separate the checksum on stdout from `compute_ns` on
-stderr. These runs check workload scaling and correctness. Release performance
-calibration still requires a dedicated host.
+stderr. These runs check workload scaling and correctness. The single-VM calibration below uses separate, fixed iteration counts.
 
 
 The normal → `SILK_SSA_SKIP=rotate` → normal cache control returned 42 in

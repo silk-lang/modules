@@ -357,6 +357,12 @@ def value32_cases() -> list[tuple[str, str, int]]:
                 value = VALUE32[len(out) % len(VALUE32)]
                 out.append((f"a.aluStoreSymbol(Alu.{op}, Width.{width}, {m}, {len(out)})",
                             f"{op.lower()} {size} ptr {text}, {value}", value))
+    # A byte compare whose displacement is the symbol's value (a code's validity byte).
+    for base, imm in ((12, 0), (0, 1), (4, 0x7F), (5, 0x80), (13, 0xFF), (15, 0)):
+        value = VALUE32[len(out) % len(VALUE32)]
+        offset = f"+ {value}" if value >= 0 else f"- {-value}"
+        out.append((f"a.cmp8DispSymbol({reg(base)}, {len(out)}, {imm})",
+                    f"cmp byte ptr [{NAME64[base]} {offset}], {imm}", value))
     return out
 
 

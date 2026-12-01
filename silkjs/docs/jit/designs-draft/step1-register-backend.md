@@ -307,6 +307,77 @@ suspended, deaths batched up to 256 before a reconcile (whose scan walks only th
 map entries). Dead cells can wait up to that long, and a `WeakRef` target may stay reachable a
 little longer than in the interpreter; both are allowed by the language.
 
+### 3.7 Code dependencies (increment CD; F1 here, F2 after it)
+
+Added 1 December 2026 with increment CD. The guard study's F1 and F2 take a fact about the heap
+for granted instead of testing it where it is used: a global binding keeps its value (F1), a
+watched prototype keeps its slots (F2). Code that does so has a dependency, and the runtime
+must stop it from relying on the fact the moment the fact ends.
+
+**What a dependency is.** A cell the code took a fact from (a binding's VarRef cell for F1, a
+watched prototype for F2) and the code's validity byte. Each optimized code with a dependency
+gets one byte of its own in `BaselineEnv.invalidated` (`DEPENDENT_CODES`, 4,096, per runtime,
+never reused, since a frame of invalidated code may still be running; a compile that finds none
+left takes no dependency). 0 means valid. The code reaches the byte at `[r12 + disp32]`, the
+displacement relocated through the link table (`LINK_DEPENDENCY`, a `Value32`), so Step 6 can
+place the same bytes at a byte of the loading runtime. Each binding is named too, by
+`LINK_BINDING` (a: the inline target, b: the variable, c: the constant; the value is the cell),
+which no relocation reads: it is the list Step 6 registers again on load, after checking that
+the binding still holds the constant (or refuses the cached code). F2 adds its holders the same
+way. The slot backend names the byte by a positional symbol, as it names everything.
+
+**Registration.** At compile time, inside `compileOptimized` (a call, where no compiled code
+holds a fact about the cell yet): `jit_runtime` offers the translator each owned cell of an
+exact inline target (the cells get.var already reads by address, `VAR_OWNED`) that holds an Int
+and can be watched; `ssa_consts` folds the reads it can and lists them in
+`Function.dependencies`; after lowering, `jit_runtime` sets each cell's watch
+(`js_compiled_inline.watchBinding`) and records (cell, byte, function) in its dependency table.
+Only global bindings are read by get.var, and only owned cells (cells of a closure the runtime
+keeps alive, `keepClosure`) are offered, so a watched cell lives until the runtime goes.
+
+**What invalidates it.** The engine marks a watched binding in its `VarRef.flags`
+(`VARREF_WATCHED`; any number of codes may depend on one watch). A write of a global binding's
+value goes through `js_var_refs.store`, which ends the watch first (`VARREF_WATCHED` off;
+`VARREF_WAS_WATCHED` stays: a binding is watched once in its life, so code that keeps writing it
+is not compiled against it again) and calls the embedder's `CompiledTable.watchEnded(runtime,
+cell)`. The fast write paths (the interpreter's `put_var`,
+baseline and optimized code's `put_var` helpers) test the flags they already test for a const
+binding (`VARREF_CONST | VARREF_WATCHED` in one byte test) and decline a watched binding to the
+interpreter's slow path, which stores through `store`: the interpreter pays nothing. F2 calls the
+same hook where a holder's watch ends (`shapes.noteShapeChange`). The jit's `jitWatchEnded` sets
+the byte of every code that depends on the cell, gives a function whose current code it is back
+to its baseline code (`relink`, as the exit-burst rule does) and drops the entries.
+
+**How running code stops relying on it.** The memo's "lazy deopt at the next entry or poll" is
+not enough: a call made between two polls can write the binding, and the caller's code after the
+call would use the stale constant. Three rules:
+
+1. *Entry.* Code with a dependency tests its byte before its prologue, on the call entry and the
+   construct entry: `cmp byte [r12 + disp32], 0; jne <baseline entry>` (two instructions per
+   entry; the baseline code takes the call with every register as it came). An entry that
+   reaches unlinked code (a stale pointer to it) is safe too.
+2. *After anything that can run JavaScript.* A call, and an instruction of the function's own
+   code that the slot backend may have the interpreter step (`ssa_calls.steppable`: a field read
+   that left compiled code before, a field store; the backend's step list uses the same
+   predicate). A `put.var` cannot end a watch: its helper declines a watched binding and the
+   code leaves first. `ssa_consts` places a guard, `check.deps`, after
+   each: at the first instruction with an exit that follows it in its block (the guard takes a
+   copy of that exit: failing just before the instruction is what the instruction failing there
+   means), or, when its block has none, before the first folded read on a path from it. Either
+   way, no folded constant is used between such an instruction and a passing test. Polls, the
+   helpers and the other instructions run no JavaScript (`ssa_simplify.quiet`), so between them
+   the fact cannot end. This is the plan's validity test on the return of every hard safepoint,
+   as an SSA guard both backends lower the same way (two instructions; a call that is not on the
+   hot path puts none there), and it needs nothing from the call templates of 5b: their calls
+   are already in the rule.
+3. *A failing test exits* through the copied exit (`HOW_DEOPT`): the baseline code runs the
+   instruction again and reads the binding as it is.
+
+`check.deps` is never hoisted or merged with another (it reads no operand, and neither
+`ssa_opt_hoist` nor the common-values merge takes an instruction without a result); folded
+constants are `const.i32` boxed, which the existing folds turn into the operands of what read them
+(`unbox.i32` and the second tag test of `equals` go, F1's 15.5 per iteration).
+
 ## 4. SSA changes (`jit/src/ssa.silk`)
 
 Types: `Type { I32, Bool, Value, F64, Ref, OptRef }`. `Ref` prints as `ref`: a proven non-null

@@ -29,6 +29,14 @@ time when the prepare step dominates), then two warm-up samples and nine measure
 five with `--quick`) follow. The table has the median and the least time of one operation, and
 the operations of a sample.
 
+For backend comparisons, pass `--iterations COUNT EXACT_NAME` to run one sample of a
+single scenario. The output gives the operation count and total guest compute time in
+nanoseconds. Preparation is outside the timer, and this mode skips calibration and warmup.
+
+```sh
+SILK_UI_SERIAL_ENGINE=1 build/<target>/release/ui-bench --iterations 20 'trees::Lifetime.build[Tiles=2000]'
+```
+
 ## What an operation includes
 
 Where FerroUI's operation leaves work for the layout pass after it, the operation here includes

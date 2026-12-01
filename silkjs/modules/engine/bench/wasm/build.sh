@@ -5,16 +5,16 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/build/silkjs.wasm}
+case "$out" in /*) ;; *) out=$PWD/$out ;; esac
 clang=${SILK_CLANG:-clang}
 linker=$(dirname "$(command -v "$clang")")/wasm-ld
 work=$here/build
 mkdir -p "$work" "$(dirname "$out")"
 cd "$here"
 
-# The package build would link with no C library, so stop at the object and link it here.
-silk build src/main.silk -o "$work/silkjs.o" --emit object --target wasm32-unknown-unknown \
-  --optimization speed --debug false
+# Resolve the engine through silk.toml and keep the runtime's main wrapper in the object.
+silk task object --target wasm32-unknown-unknown --release --debug false --out "$work"
 "$clang" --target=wasm32-unknown-unknown -O2 -ffreestanding -fno-builtin -c host.c -o "$work/host.o"
 # An 8 MiB shadow stack matches the QuickJS build this is compared with.
-"$linker" "$work/silkjs.o" "$work/host.o" -o "$out" --no-entry --export=_start \
+"$linker" "$work/silkjs-wasm.o" "$work/host.o" -o "$out" --no-entry --export=_start \
   -z stack-size=8388608 --strip-debug

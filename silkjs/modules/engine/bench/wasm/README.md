@@ -28,7 +28,8 @@ git clone https://github.com/bellard/quickjs
 ./quickjs/build.sh path/to/quickjs build/qjs.wasm   # needs wasi-sdk at $WASI_SDK
 ```
 
-`build.sh` stops the Silk build at the object file and links it with `host.c` itself, because
+`build.sh` uses the package’s `object` task to resolve the engine dependency and emit
+`build/silkjs-wasm.o`. It links that object with `host.c` because
 the freestanding target links no C library. `src/main.silk` is the engine's own command line
 with command arguments supplied by `host.c`.
 

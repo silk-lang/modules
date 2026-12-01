@@ -39,6 +39,22 @@ than C QuickJS on the macro geometric mean and 28x on the micro geometric mean.
 `results/baseline.json` was re-recorded from main 8f70631, after the first performance pass
 (about 3x faster than edb6cee on the macro geometric mean).
 
+## WASI embedding benchmark
+
+`silkjs-wasi-bench` embeds the JavaScript engine with `NoHostServices` and
+reads the existing `fib.js` and `closures.js` macros at build time. Run one
+macro per guest instance. The guest checks its integer result against the macro
+oracle, writes the checksum to stdout, and reports script compilation and
+execution time in nanoseconds to stderr. The timer starts after realm setup.
+
+```sh
+silk build -p silkjs-wasi-bench --release --target wasm32-wasip1 --backend llvm
+wasmtime run -W max-wasm-stack=8388608 build/wasm32-wasip1/release/silkjs-wasi-bench.wasm fib
+wasmtime run -W max-wasm-stack=8388608 build/wasm32-wasip1/release/silkjs-wasi-bench.wasm closures
+```
+
+The freestanding CLI and C host benchmark has its own build in [wasm](wasm/README.md).
+
 ## V8 benchmark suite
 
 `v8/` holds the eight V8 benchmarks that the QuickJS site reports (richards, deltablue,

@@ -221,6 +221,12 @@ static int open_path(const char *path, int flags)
 
 int open(const char *path, int flags, ...) { return open_path(path, flags); }
 
+int creat(const char *path, unsigned int mode)
+{
+    (void)mode; /* WASI Preview 1 has no POSIX permission bits. */
+    return open_path(path, O_WRONLY | O_CREAT | O_TRUNC);
+}
+
 /* ---- Streams: unbuffered, so every call reaches the descriptor at once ---- */
 
 typedef struct FILE { int fd; int end; int failed; } FILE;

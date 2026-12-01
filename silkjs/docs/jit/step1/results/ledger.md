@@ -27,3 +27,8 @@ baseline frame's record, `recordBytes`, grows by 16), `FunctionBytecode` unchang
 `BaselineLayout` (a compiler's view, not engine state) gains `site`, `link` and `safepoints`. No
 `RuntimeState` field of its own: the plan's `zeroStackRoom`, `heldCells` and `deferredReleases`
 became a `GcPhase` value, a second scan and lent storage (`1e/README.md`, decisions).
+
+M3 adds no field to `CompiledTable`, `RuntimeState`, `BaselineFrame` or `FunctionBytecode`.
+The jit's `BaselineEnv` (not engine state) gains `stress`, the counter of `--jit-opt-stress`.
+Budget at M3, worst against `de946cf`: Splay +0.37%, as at M1E; every benchmark within 0.5%
+(`3/README.md`).

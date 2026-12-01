@@ -48,3 +48,8 @@ MCD totals: `RuntimeState` +8 bytes (in `CompiledTable`). `VarRef.isConst` (bool
 `VarRef.flags` (u8) in the same byte: the fast write paths test `VARREF_CONST | VARREF_WATCHED`
 where they tested `isConst` (VarRef is not a ledger struct; noted because its test is on the
 interpreter's `put_var` path). The jit's `BaselineEnv` gains `invalidated` (4,096 bytes).
+
+M4 adds no field. Its engine change is `FieldLayout.arrayPlain` and `arrayClearHead` and the
+functions `FastArrayData.plainOffset` and `clearHeadOffset` that give them (a compiler's view, not
+engine state); budget on the merging engine `a73ceff`: worst Splay +0.37%, every benchmark within
+0.5% (`4/README.md`). The jit's `CompiledEnv` gains `displaced` (8 bytes, `--jit-stats`).

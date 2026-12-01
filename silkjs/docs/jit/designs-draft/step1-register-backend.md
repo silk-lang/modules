@@ -333,7 +333,12 @@ and can be watched; `ssa_consts` folds the reads it can and lists them in
 `Function.dependencies`; after lowering, `jit_runtime` sets each cell's watch
 (`js_compiled_inline.watchBinding`) and records (cell, byte, function) in its dependency table.
 Only global bindings are read by get.var, and only owned cells (cells of a closure the runtime
-keeps alive, `keepClosure`) are offered, so a watched cell lives until the runtime goes.
+keeps alive, `keepClosure`) are offered, so a watched cell lives until the runtime goes. The
+function whose code took the dependency is kept the same way (`js_compiled_inline.keep`, before
+the code is placed; no room left refuses the compile, as for inline targets): its entry in the
+table outlives the function's last closure when the function was made by `new Function` or
+`eval`, and the invalidation reads its bytecode cell (added by the CD verification, which found
+the entry naming a freed cell).
 
 **What invalidates it.** The engine marks a watched binding in its `VarRef.flags`
 (`VARREF_WATCHED`; any number of codes may depend on one watch). A write of a global binding's

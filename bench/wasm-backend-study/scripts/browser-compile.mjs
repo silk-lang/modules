@@ -66,7 +66,7 @@ function main(args) {
     if (state < 0x80000000) return { first: 'baseline', baseline: sample(baseline), candidate: sample(candidate) }
     return { first: 'candidate', candidate: sample(candidate), baseline: sample(baseline) }
   })
-  console.log(JSON.stringify({ node: process.version, v8: process.versions.v8, nodeOptions: process.env.NODE_OPTIONS ?? '',
+  console.log(JSON.stringify({ node: process.version, v8: process.versions.v8, zlib: process.versions.zlib, nodeOptions: process.env.NODE_OPTIONS ?? '',
     seed, baseline, candidate, pairs, estimate: pairedEstimate(pairs) }, null, 2))
 }
 

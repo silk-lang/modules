@@ -67,8 +67,9 @@ runner. Fix the host, CPU affinity, compiler and stdlib revisions, engine
 versions, input files, warmup counts, trial counts and seed before a comparison.
 Keep the 13 holdout programs in [the kernel split](results/kernel-split.json)
 untimed until the final confirmation. The following counts exercise the
-protocol. A dedicated-host A/A and optimization-level A/B control are still
-required to choose the confirmation counts.
+protocol. The available VM detected the `-O1` versus `-O2` sanity probe, but
+identical binaries exceeded the calibration limits. Confirmation counts remain
+open. [VM control results](results/release-preflight.md#single-vm-calibration)
 
 ### Guest compute time
 

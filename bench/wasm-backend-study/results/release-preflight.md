@@ -182,3 +182,69 @@ workloads and shaping across ten script/mode combinations using all five
 pinned fonts. All three CSS document digests matched with the corrected direct
 compiler. [The correctness matrix](workload-checksums.json) includes guest
 arguments, fixture hashes and expected values.
+
+
+## Corrected release corpus and artifact matrix
+
+The final compiler at `silk-lang/silk@1eb47cf83` and the preceding
+`ea15756c9` compiler both produced 785 passes, 45 runtime failures,
+21 build failures and 49 skips on the 900-program optimizing-V8 corpus.
+Every per-program status matched the archived direct rotation-fix run.
+Relative to the 899-program direct baseline, the added
+`rotated-loop-exit-value` passed. Relative to the 900-program LLVM baseline,
+`foreign-libc-abs` remained a direct link failure. The archived
+`suspension-native-depth-and-unit-retry` failure was a runner SIGSEGV.
+The current runs timed out. The archived rotation-fix compiler also timed
+out on that case when run under the same harness on this VM. All other
+failure reasons matched after normalizing temporary checkout paths.
+Corpus runs used correctness-only mode.
+[Per-program outcomes](corpus-gate/release-correctness-direct.json)
+
+The frozen workload checksums matched for all 34 cases across six projects on
+both Wasmtime and optimizing V8. Seven WASI pairs and the browser pair passed
+the feature check. The CSS and restyle direct builds use the corrected compiler.
+The other artifacts use the shipping dev.109 compiler.
+[Artifact sizes, features and hashes](paired-workload-artifacts.json)
+
+## Single-VM calibration
+
+Timing controls used the available KVM guest with the runner and its children
+pinned to logical CPU 2. Guest builds and corpus compilation had finished.
+The VM exposes five vCPUs, a quota of four CPUs and no frequency governor.
+Host load and frequency outside the guest were unobservable. All pairs used
+seed 1729. The browser and runtime controls used 15 pairs each. The browser
+used fresh Node processes. Wasmtime and warmed V8 used three warmup pairs.
+V8 tier-up used a fresh process per observation.
+
+| Identical-input control | Time ratio | Two-sided 95% interval | Relative half-width | Limit |
+| --- | ---: | ---: | ---: | ---: |
+| Browser cold compile | 1.011 | 0.959–1.067 | 5.35% | 2.0% |
+| CRDT typing, Wasmtime | 1.011 | 0.955–1.066 | 5.48% | 2.5% |
+| CRDT typing, optimizing V8 | 1.035 | 0.974–1.110 | 6.59% | 2.5% |
+| CRDT typing, warmed tiering V8 | 0.990 | 0.947–1.027 | 4.04% | 2.5% |
+| CRDT typing, tier-up V8 | 0.961 | 0.915–1.007 | 4.79% | 2.5% |
+
+Each typing sample ran 23 iterations at size 20,000 and returned 460023.
+With distinct LLVM binaries on optimizing V8, the `-O1`/`-O2` time ratio was
+1.039 (95% interval 1.025–1.054). Both binaries passed the same checksum.
+To reproduce these inputs, compile `crdt-bench` with shipping LLVM normally
+and then in a fresh cache with the shipping Clang on `PATH` and
+`SILK_CLANG` pointing at [the optimization-level wrapper](../scripts/clang-O1).
+The full artifact SHA-256 values appear in the raw report.
+
+The pilot scaled all six CRDT workloads and three short font-parse workloads
+on shipping LLVM. Each fixed count produced at least 320 ms of guest compute
+in two samples on each of Wasmtime, optimizing V8 and warmed tiering V8.
+[Fixed counts and expected checksums](vm-short-workloads.json)
+
+For build controls, both arms compiled the same CRDT revision with shipping
+LLVM. Each of the nine pairs started with separate clean checkouts and caches.
+The cold, live leaf edit, live library edit and comment-only edit half-widths
+were 7.57%, 2.32%, 4.43% and 15.07%, respectively. All exceeded 2%.
+No-op builds averaged 48.31 ms and 47.97 ms in the two arms.
+
+Relative half-width is half the two-sided confidence interval width divided by
+the point estimate. The identical-input browser, runtime and build controls exceeded
+their precision bounds. These measurements leave Stage 0B open. No candidate
+performance trials or holdout timings were collected in this calibration.
+[Raw paired samples, engine flags, build edits and intervals](vm-calibration.json)

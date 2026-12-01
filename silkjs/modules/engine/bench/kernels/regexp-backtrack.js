@@ -2,7 +2,9 @@
 // each tested and executed on 32 short subjects that match, nearly match or do not match.
 var UNITS = 5000 * 32 * 8;
 var seed = 99;
-function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
+// Park and Miller's generator: every product stays below 2^53, so each engine computes the same
+// exact sequence and the low bits vary as the high bits do.
+function next(n) { seed = seed * 48271 % 2147483647; return seed % n; }
 function pick(chars, n) { var s = ''; for (var i = 0; i < n; i++) s += chars.charAt(next(chars.length)); return s; }
 var patterns = [
   /(a|ab)*c/,

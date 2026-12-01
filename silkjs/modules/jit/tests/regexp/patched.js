@@ -1,11 +1,21 @@
 // Calls that a direct path must decline: a subclass with its own exec, RegExp.prototype.exec
 // patched part way through, a Symbol.replace of a plain object, and Array.prototype.push replaced
 // by a user function while match results are pushed.
-class Counting extends RegExp {
-  constructor(source, flags) { super(source, flags); this.calls = 0; }
-  exec(s) { this.calls++; return super.exec(s); }
+// The subclasses are constructor functions over Reflect.construct, not class declarations: with a
+// class in this script the shell compiled none of its functions at threshold 1 (1 December 2026, a
+// tier-up fault of its own), which left every case below in the interpreter.
+function Counting(source, flags) {
+  var re = Reflect.construct(RegExp, [source, flags], Counting);
+  re.calls = 0;
+  return re;
 }
-class Never extends RegExp { exec() { return null; } }
+Counting.prototype = Object.create(RegExp.prototype, { constructor: { value: Counting, writable: true, configurable: true } });
+Counting.prototype.exec = function (s) { this.calls++; return RegExp.prototype.exec.call(this, s); };
+Object.setPrototypeOf(Counting, RegExp);
+function Never(source, flags) { return Reflect.construct(RegExp, [source, flags], Never); }
+Never.prototype = Object.create(RegExp.prototype, { constructor: { value: Never, writable: true, configurable: true } });
+Never.prototype.exec = function () { return null; };
+Object.setPrototypeOf(Never, RegExp);
 function use(re, s) {
   re.lastIndex = 0;
   return [re.test(s), s.replace(re, '#'), s.split(re).length, String(s.match(re)), s.search(re)].join(' ');

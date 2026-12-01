@@ -14,7 +14,7 @@ does (silkjs/docs/jit/designs-draft/step5-regexp.md, section 8.3).
 
 What the fixtures' runs mean here:
 - A subject runs at every start from 0 to its length when it has at most 32 units, and at the
-  starts its fixture lists when longer (the stack and long-loop fixtures, up to 40,002 units, where
+  starts its fixture lists when longer (the stack and long-loop fixtures, up to 20,001 units, where
   every start would make the run quadratic).
 - A fixture's UTF-16 copy of a text whose units are all below 256 is the same JavaScript string:
   the engine keeps a string narrow exactly when every unit is below 256 (js_strings.substring), so
@@ -26,7 +26,6 @@ What the fixtures' runs mean here:
 """
 import argparse
 import os
-import subprocess
 import sys
 import tempfile
 

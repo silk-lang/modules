@@ -18,7 +18,9 @@ var re1 = /(((\w+):\/\/)([^\/:]*)(:(\d+))?)?([^#?]*)(\?([^#]*))?(#(.*))?/;
 var re3 = /\bQBZPbageby_cynprubyqre\b/;
 var re9 = /(^|\s)lhv\-h(\s|$)/;
 var seed = 12345;
-function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
+// Park and Miller's generator: every product stays below 2^53, so each engine computes the same
+// exact sequence and the low bits vary as the high bits do.
+function next(n) { seed = seed * 48271 % 2147483647; return seed % n; }
 // Distinct copies of each base string, one character rotated as Octane's computeInputVariants does.
 function variants(bases, n) {
   var out = [];

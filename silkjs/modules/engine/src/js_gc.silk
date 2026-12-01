@@ -652,7 +652,12 @@ pub unsafe fn clearKeptObjects<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHe
   }
 }
 pub unsafe fn drainPending<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
-  if unsafe phase(runtime) != GcPhase.None { return () }
+  let current = unsafe phase(runtime)
+  if current != GcPhase.None {
+    // Held mode at rest: the drain is a reconcile, which also releases the deferred list.
+    if current == GcPhase.Held { unsafe reconcilePending(&mut hooks, runtime) }
+    return ()
+  }
   if unsafe zeroQueueEmpty(runtime) { return () }
   unsafe drainZero(&mut hooks, runtime)
 }
@@ -1672,7 +1677,25 @@ unsafe fn enqueueZero<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader,
     }
     return ()
   }
+  if current == GcPhase.Held { unsafe enqueueHeld(&mut hooks, runtime, node, markPending) return () }
   unsafe queueZero(runtime, node, markPending)
+}
+/// enqueueZero in held mode at rest: no cell dies before a reconcile holds what the
+/// suspended optimized frames name. While frames are suspended the deaths batch until the
+/// zero stack is full; with none suspended the reconcile drains at once, scanning nothing.
+@inlineNever
+unsafe fn enqueueHeld<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader,
+  node: *mut HeapHeader, markPending: bool) -> () {
+  // Already queued: a dead cell a frame held, which a store gave a count and a release
+  // took it back from.
+  if unsafe markOf(node) != 0 { return () }
+  unsafe queueZero(runtime, node, markPending)
+  let anchor = ()
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let batch = state.compiled.safepoints != 0 && u16.toUsize(state.zeroStackCount) < ZERO_STACK
+  drop state
+  if batch { return () }
+  unsafe reconcile(&mut hooks, runtime)
 }
 /// Queues dead node for drainZero: on the zero stack, else (full) in its arena's
 /// scratch bits or, for a linked cell, on zeroReferenceObjects. Its membership stays.
@@ -1792,8 +1815,8 @@ unsafe fn drainZeroFrom<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader, f
   while true {
     match Pointer.nonNullMut<HeapHeader>(stacked) {
       Option<*mut HeapHeader>.Some { value } => {
-        require(unsafe count(value) == 0)
-        if unsafe kind(value) == HeapKind.Object {
+        if unsafe count(value) != 0 { unsafe revive(runtime, value) }
+        else if unsafe kind(value) == HeapKind.Object {
           if !unsafe parkObject(&mut hooks, runtime, value) {
             unsafe destroyObject(&mut hooks, runtime, value, true, false, Pointer.null<ReleaseRing>())
             drained = usize.wrappingAdd(drained, 1)
@@ -1817,8 +1840,7 @@ unsafe fn drainZeroFrom<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader, f
       Option<*mut HeapHeader>.None => {
         if !Pointer.isNull<HeapHeader>(unsafe firstGc(runtime, 2)) {
           let node = unsafe nonnull(unsafe firstGc(runtime, 2))
-          require(unsafe count(node) == 0)
-          unsafe destroyGc(&mut hooks, runtime, node)
+          if unsafe count(node) != 0 { unsafe reviveLinked(runtime, node) } else { unsafe destroyGc(&mut hooks, runtime, node) }
         } else {
           let anchor = ()
           let pending = (unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).zeroPending
@@ -1848,8 +1870,8 @@ unsafe fn drainDeferred<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -
   while true {
     match Pointer.nonNullMut<HeapHeader>(unsafe popZeroStack(runtime)) {
       Option<*mut HeapHeader>.Some { value } => {
-        require(unsafe count(value) == 0)
-        if unsafe kind(value) == HeapKind.Object {
+        if unsafe count(value) != 0 { unsafe revive(runtime, value) }
+        else if unsafe kind(value) == HeapKind.Object {
           if !unsafe parkObject(&mut hooks, runtime, value) {
             unsafe destroyObject(&mut hooks, runtime, value, true, true, Pointer.fromMutRef<ReleaseRing>(&mut ring))
           }
@@ -1861,6 +1883,209 @@ unsafe fn drainDeferred<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -
       }
     }
   }
+}
+
+// ---- Held mode (docs/jit/designs-draft/step1-register-backend.md, 3.6) ----
+//
+// Optimized code holds the Object, FunctionBytecode and Module cells it uses without counts.
+// A runtime that runs it is in held mode: its rest phase is Held instead of None, so every
+// last release of such a cell goes on the zero queue (releaseLastObject, enqueueZero) and
+// the immediate frees that test for phase None (releaseOwnClosure, releaseLeafCandidate)
+// take the queue too. The queue drains only in a reconcile, which first holds (+1) every
+// cell the stack maps of the suspended optimized frames name, and gives those counts back
+// after the drain. The interpreter alone never enters held mode.
+
+/// What CompiledTable.heldScan points at: the embedder's scan of the stack maps of every
+/// optimized frame on the chain from CompiledTable.safepoints. It calls holdCell (operation
+/// HELD_HOLD) or unholdCell (HELD_RELEASE) once for every cell a map entry names, reads
+/// data only and allocates nothing. The frames do not change between a hold and its
+/// release, so the release names exactly the cells the hold did.
+pub type HeldScan = extern "C" fn(*mut HeapHeader, u32) -> ()
+pub const HELD_RELEASE: u32 = 0
+pub const HELD_HOLD: u32 = 1
+
+/// Whether the collector is at rest: phase None, or Held in held mode.
+@inlineAlways
+unsafe fn atRest(runtime: *mut HeapHeader) -> bool {
+  let current = unsafe phase(runtime)
+  return current == GcPhase.None || current == GcPhase.Held
+}
+/// Whether an optimized frame is suspended at a safepoint (CompiledTable.safepoints is not
+/// 0). While one is, a count of 1 on an Object-family cell does not prove its holder the
+/// only one: the frame may hold the cell without a count. Every engine fast path that
+/// mutates such a cell in place because its count is 1 tests this first (contract 2.2).
+@inlineAlways
+pub unsafe fn framesSuspended(runtime: *mut HeapHeader) -> bool {
+  let anchor = ()
+  return (unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.safepoints != 0
+}
+/// Whether the runtime is in held mode (CompiledTable.heldScan is set).
+@inlineAlways
+unsafe fn heldMode(runtime: *mut HeapHeader) -> bool {
+  let anchor = ()
+  return !Pointer.isNull<u8>((unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.heldScan)
+}
+
+/// Puts runtime in held mode, for an embedder that runs optimized code: scan is its
+/// HeldScan, and deferred, capacity entries, the storage displaced defers strings to, which
+/// the embedder lends until the runtime is destroyed. Call at setup, at rest, before any
+/// optimized code exists.
+pub unsafe fn enterHeldMode(runtime: *mut HeapHeader, scan: *const u8, deferred: *mut ValueBits, capacity: usize) -> () {
+  require(capacity >= 2 && unsafe phase(runtime) == GcPhase.None && !unsafe heldMode(runtime))
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  require(state.compiled.safepoints == 0)
+  state.compiled.heldScan = unsafe Intrinsic.pointerRequalify<*const u8, ?*const u8>(scan)
+  state.compiled.deferred = unsafe Intrinsic.pointerRequalify<*mut ValueBits, ?*mut ValueBits>(deferred)
+  state.compiled.deferredCapacity = capacity
+  state.compiled.deferredCount = 0
+  state.gcPhase = GcPhase.Held
+}
+/// Ends held mode at teardown, with no optimized frame suspended: a last reconcile, then
+/// phase None.
+unsafe fn leaveHeldMode<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  require(!unsafe framesSuspended(runtime))
+  unsafe reconcile(&mut hooks, runtime)
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  state.compiled.heldScan = Pointer.null<u8>()
+  state.compiled.deferred = Pointer.null<ValueBits>()
+  state.compiled.deferredCapacity = 0
+  state.gcPhase = GcPhase.None
+}
+
+/// HeldScan's hold of cell, an Object, FunctionBytecode or Module a stack map names.
+pub unsafe fn holdCell(cell: *mut HeapHeader) -> () { unsafe HeapCell.retain(cell) }
+/// HeldScan's release of a hold. A cell left with no count is dead but was held: it goes
+/// on the zero queue, marked, for the next reconcile (unless it is queued already).
+pub unsafe fn unholdCell(runtime: *mut HeapHeader, cell: *mut HeapHeader) -> () {
+  require(unsafe count(cell) > 0)
+  if !unsafe HeapCell.decrement(cell) { return () }
+  if unsafe markOf(cell) == 0 { unsafe queueZero(runtime, cell, true) }
+}
+unsafe fn scanFrames(runtime: *mut HeapHeader, operation: u32) -> () {
+  let anchor = ()
+  let scan = unsafe Intrinsic.pointerRequalify<?*const u8, *const u8>((unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.heldScan)
+  let slot = unsafe Intrinsic.pointerReinterpret<*const *const u8, *const HeldScan>(Pointer.fromRef<*const u8>(&scan))
+  let code = unsafe Pointer.read<HeldScan>(slot)
+  unsafe code(runtime, operation)
+}
+/// A queued cell a count came back to (drainZeroFrom, drainDeferred): in held mode a
+/// cell that died while a frame held it may be stored again before the drain reaches it,
+/// and then it leaves the queue alive. Outside held mode a counted cell on the queue is
+/// the double-queue bug the engine traps on.
+@cold
+unsafe fn revive(runtime: *mut HeapHeader, node: *mut HeapHeader) -> () {
+  require(unsafe heldMode(runtime))
+  unsafe mark(node, 0)
+}
+/// revive for a linked cell from zeroReferenceObjects, which overflowZero took out of
+/// gcObjects: it is a member again.
+@cold
+unsafe fn reviveLinked(runtime: *mut HeapHeader, node: *mut HeapHeader) -> () {
+  unsafe revive(runtime, node)
+  unsafe unlinkGc(runtime, node)
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  unsafe state.gcObjects.pushBack(node)
+}
+
+/// A reconcile's first two steps: in phase None from Held, hold what the suspended
+/// frames' maps name (true when any frame was scanned), then release the deferred list.
+/// The strings in it are freed at once, which is safe because a frame that still holds one
+/// across this safepoint pinned it (+1).
+unsafe fn holdFrames<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> bool {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  require(state.gcPhase == GcPhase.Held && !state.compiled.reconciling)
+  state.compiled.reconciling = true
+  state.gcPhase = GcPhase.None
+  let scanned = state.compiled.safepoints != 0
+  drop state
+  if scanned { unsafe scanFrames(runtime, HELD_HOLD) }
+  // Deaths of Object-family cells only queue in Decrement.
+  unsafe setPhase(runtime, GcPhase.Decrement)
+  let listed = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let entries = unsafe Pointer.assumeManyMut<ValueBits>(unsafe Intrinsic.pointerRequalify<?*mut ValueBits, *mut ValueBits>(listed.compiled.deferred))
+  let total = listed.compiled.deferredCount
+  drop listed
+  let mut index: usize = 0
+  while index < total {
+    unsafe release(&mut hooks, runtime, unsafe Pointer.read<ValueBits>(unsafe Pointer.atMut<ValueBits>(entries, index)))
+    index = index + 1
+  }
+  let cleared = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  cleared.compiled.deferredCount = 0
+  cleared.gcPhase = GcPhase.None
+  return scanned
+}
+/// A reconcile's last step, after the drain: the holds go back (a cell left with no count
+/// waits on the queue, marked, for the next reconcile) and the runtime is at rest in Held.
+unsafe fn unholdFrames(runtime: *mut HeapHeader, scanned: bool) -> () {
+  require(unsafe phase(runtime) == GcPhase.None)
+  if scanned { unsafe scanFrames(runtime, HELD_RELEASE) }
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  state.gcPhase = GcPhase.Held
+  state.compiled.reconciling = false
+}
+/// Held mode's drain: hold what the suspended optimized frames name, release the deferred
+/// list, drain the zero queue, give the holds back. Every Object-family death in held mode
+/// waits for one (H4 of the design), so the drain's in-place fast paths
+/// (releaseDraining, releaseDrainingCold) see every held cell with a count.
+pub unsafe fn reconcile<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  let scanned = unsafe holdFrames(&mut hooks, runtime)
+  unsafe drainZero(&mut hooks, runtime)
+  unsafe unholdFrames(runtime, scanned)
+}
+/// drainPending in held mode: a reconcile when anything waits for one.
+@inlineNever
+unsafe fn reconcilePending<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  let anchor = ()
+  let idle = (unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.deferredCount == 0
+  if idle && unsafe zeroQueueEmpty(runtime) { return () }
+  unsafe reconcile(&mut hooks, runtime)
+}
+/// The poll service's reconcile (js_vm SERVICE_POLL): when displaced asked for a poll
+/// because the deferred list is half full.
+pub unsafe fn reconcileDeferred<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  let anchor = ()
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let due = state.gcPhase == GcPhase.Held && state.compiled.deferredCount * 2 >= state.compiled.deferredCapacity
+  drop state
+  if due { unsafe reconcile(&mut hooks, runtime) }
+}
+/// A count optimized code dropped reached zero on value (jit_helpers DISPLACED). Nothing
+/// is freed here: an Object, FunctionBytecode or Module goes on the zero queue (a frame may
+/// still hold it; the next reconcile decides), and a string, symbol, rope or BigInt gets its
+/// count back and joins the deferred list until the next reconcile. True when the list is
+/// half full: the caller then makes every context poll soon, and the poll reconciles.
+pub unsafe fn displaced(runtime: *mut HeapHeader, value: ValueBits) -> bool {
+  require(unsafe phase(runtime) == GcPhase.Held)
+  let cell = match ValueBits.heapReference(&value) {
+    Option<*mut HeapHeader>.Some { value: reference } => reference
+    Option<*mut HeapHeader>.None => { return false }
+  }
+  require(unsafe count(cell) == 0)
+  let queued = match value {
+    ValueBits.Object { .. } => true
+    ValueBits.FunctionBytecode { .. } => true
+    ValueBits.Module { .. } => true
+    _ => false
+  }
+  if queued {
+    if unsafe markOf(cell) == 0 { unsafe queueZero(runtime, cell, true) }
+    return false
+  }
+  unsafe HeapCell.retain(cell)
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let at = state.compiled.deferredCount
+  if at == state.compiled.deferredCapacity { Intrinsic.trap("held mode: the deferred releases are full") }
+  let entries = unsafe Pointer.assumeManyMut<ValueBits>(unsafe Intrinsic.pointerRequalify<?*mut ValueBits, *mut ValueBits>(state.compiled.deferred))
+  unsafe Pointer.write<ValueBits>(unsafe Pointer.atMut<ValueBits>(entries, at), value)
+  state.compiled.deferredCount = at + 1
+  return (at + 1) * 2 >= state.compiled.deferredCapacity
 }
 
 /// RuntimeState.spareClosures entries: SPARE_CLOSURE_WAYS per set, so a few
@@ -2079,7 +2304,13 @@ pub unsafe effect fn collectYoung<H: HeapHooks>(hooks: &mut H, runtime: *mut Hea
 }
 unsafe effect fn collectCells<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader,
   removeWeakObjects: bool, young: bool) -> () ? &mut Allocator {
-  require(unsafe phase(runtime) == GcPhase.None)
+  let rest = unsafe phase(runtime)
+  require(rest == GcPhase.None || rest == GcPhase.Held)
+  // In held mode the frames' cells are held (counted from outside) for the whole
+  // collection, so trial deletion and the weak sweep keep them: reconcile's first steps
+  // now, its last after the collection.
+  let mut scanned = false
+  if rest == GcPhase.Held { scanned = unsafe holdFrames(&mut hooks, runtime) }
   unsafe releasePins(&mut hooks, runtime)
   unsafe releaseRetired(&mut hooks, runtime)
   unsafe releaseLiterals(&mut hooks, runtime)
@@ -2116,6 +2347,7 @@ unsafe effect fn collectCells<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHea
   // finalizes them at once, as V8's does.
   if removeWeakObjects && unsafe takeWeakTargetsDied(runtime) { run unsafe sweepWeak(&mut hooks, runtime) }
   unsafe HeapHooks.gcLifecycle(&mut hooks, runtime, generation | 1)
+  if rest == GcPhase.Held { unsafe unholdFrames(runtime, scanned) }
   let mut anchor = ()
   let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
   if young { state.gcYoungCount = u32.wrappingAdd(state.gcYoungCount, 1) } else { state.gcFullCount = u32.wrappingAdd(state.gcFullCount, 1) }
@@ -2163,14 +2395,14 @@ unsafe fn tenured(runtime: *mut HeapHeader) -> bool {
 /// may give them back to the system (js_runtime.releaseIdle). Does nothing during
 /// a collection, whose passes walk those lists.
 pub unsafe fn unclaimEmptyArenas(runtime: *mut HeapHeader) -> () {
-  if unsafe phase(runtime) != GcPhase.None { return () }
+  if !unsafe atRest(runtime) { return () }
   let mut anchor = ()
   let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
   unsafe memory.unclaimEmptyArenas(Pointer.fromMutRef<?*mut u8>(&mut state.gcArenas), Pointer.fromMutRef<?*mut u8>(&mut state.gcYoungArenas))
 }
 /// Makes every member old without collecting (js_runtime.tenure).
 pub unsafe fn tenureMembers(runtime: *mut HeapHeader) -> () {
-  require(unsafe phase(runtime) == GcPhase.None)
+  require(unsafe atRest(runtime))
   unsafe promoteYoung(runtime, true)
 }
 /// Ends a collection: every surviving member becomes old. A full collection's
@@ -4241,7 +4473,13 @@ pub unsafe fn detachFrameCaptures<H: HeapHooks>(hooks: &mut H, runtime: *mut Hea
 /// Only outside a collection, where a last release destroys synchronously, and
 /// never for an async frame.
 pub unsafe fn dropFrameClosures<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader, frame: *mut StackFrame) -> () {
-  if unsafe phase(runtime) != GcPhase.None { return () }
+  let current = unsafe phase(runtime)
+  if current != GcPhase.None {
+    // In held mode the release goes through the zero queue, and a count of 1 proves the
+    // closure unique (soleClosureOf) only while no optimized frame is suspended
+    // (contract 2.2: an uncounted frame may hold it).
+    if current != GcPhase.Held || unsafe framesSuspended(runtime) { return () }
+  }
   let mut anchor = ()
   let first = unsafe Pointer.borrow<(), StackFrame>(&anchor, frame)
   let asynchronous = (first.mode & u8.toU32(JS_MODE_ASYNC)) != 0
@@ -5015,6 +5253,8 @@ pub unsafe fn releaseWeak(value: ValueBits) -> () {
       let last = object.weakRefCount == 0
       drop object
       let h = unsafe Pointer.borrow<(), HeapHeader>(&anchor, reference)
+      // Count 0 with mark 0 is an emptied shell: in held mode every Object that reaches
+      // count 0 is queued (mark 1) until a reconcile destroys it, so none is held here.
       let reclaim = last && h.referenceCount == 0 && h.mark == 0
       drop h
       if reclaim { unsafe HeapCell.destroyEmptied<ObjectData>(reference) }
@@ -5187,6 +5427,7 @@ unsafe fn dropParkedForIn<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader)
 }
 pub unsafe effect fn destroyRuntime<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () ? &mut Allocator {
   unsafe dropParkedForIn(&mut hooks, runtime)
+  if unsafe phase(runtime) == GcPhase.Held { unsafe leaveHeldMode(&mut hooks, runtime) }
   require(unsafe phase(runtime) == GcPhase.None)
   unsafe coverage.stop(&mut hooks, runtime)
   unsafe feedback.releaseAll(&mut hooks, runtime)

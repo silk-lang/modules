@@ -1,5 +1,6 @@
 import importlib.util
 import math
+import statistics
 from pathlib import Path
 import unittest
 
@@ -31,3 +32,10 @@ class PairedRuntimeTests(unittest.TestCase):
         result = runner.suite_estimates(works, trials, 17)
         for statistic in result['suite'].values():
             self.assertAlmostEqual(statistic, math.sqrt(2))
+
+    def test_stage1_median_is_robust_to_an_isolated_steal_spike(self):
+        pairs = [dict(baseline=100, candidate=102) for _ in range(29)]
+        pairs.append(dict(baseline=100, candidate=100_000))
+        result = runner.estimate(pairs, 1729, statistics.median)
+        for value in result.values():
+            self.assertAlmostEqual(value, 1.02)

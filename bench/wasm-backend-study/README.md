@@ -1,5 +1,7 @@
 # Wasm backend study: direct vs LLVM
 
+**Stage 1 stopped at the release size gate.** [Decision and frozen candidate](report/stage1-decision.md) · [VM experiments and confirmation criteria](report/stage1-vm.md)
+
 Material behind the plan to make Silk's direct backend beat LLVM on release
 WebAssembly, measured on this repository's benchmarks (crdt-bench,
 font-parse-bench, font-shape-bench, css-layout-first-bench). Compiler work is on

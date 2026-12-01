@@ -394,7 +394,12 @@ noted.
    object: their operand becomes a `ref` the same way.
 2. **Edge unboxing.** A block parameter `p: value` whose uses are all `unbox.i32 p` (or
    `unbox.f64`, `unbox.bool`, `to.ref`), exit slots and edge arguments to parameters of the same
-   kind, becomes `p: i32` (`f64`, `bool`, `ref`). On each incoming edge: an argument
+   kind, becomes `p: i32` (`f64`, `bool`, `ref`). As built in increment 2 the rule is wider:
+   every unboxing use of the parameters an edge joins must agree on one kind, and any other use
+   (a call argument, a store, a comparison) gets a box of the new parameter. A loop variable
+   that is also passed to a call keeps its `i32` parameter; an argument of another kind exits
+   at the loop header, a speculation like any other (the next compilation lists the header's
+   pc and places no guard there). On each incoming edge: an argument
    `box.i32 x` passes `x`; an argument of another kind gets the guard on the edge, in a new block
    with an exit at the target's entry state (the interpreter state at the target pc, mapped
    through the edge's arguments; the same construction as the hoist pass's front block). The
@@ -412,8 +417,15 @@ noted.
 4. **Array checks.** A `get.elem`, `put.elem` or `get.length` whose site's element kind
    (`Function.elementKinds`) is a fast Array gets `check.array r` in front of it unless one
    dominates; the access gets `ELEM_ARRAY` (as built in increment 2, without feedback: see the
-   decisions below). Common values (5.2) removes repeated `check.array`
-   of one `ref`; hoisting (run again after this pass, one round) moves it out of loops.
+   decisions below). `check.array` tests the object, not its operand: anything that can run
+   JavaScript, and a binding store, can turn a fast Array into a slow one
+   (`js_array_storage.convertFastToSlow`), and an access through a stale check would read
+   storage the Array no longer has. So common values (5.2) removes a repeated `check.array` of
+   one `ref` only when the earlier one is in the same block with nothing between them that
+   `ssa_simplify.changesArrays` (an operation outside `quiet`, a field read that steps, a
+   `put.field`, a `put.var` or `put.scope`); `get.length` takes a `check.array` result under the
+   same rule; hoisting (run again after this pass, one round) moves a check out of a loop that
+   has none of those (5.3). Found by the verification of increment 2.
 5. **Box placement.** `box.*` stays an instruction, but the backend gives it no code when the
    consumer takes the parts (5.5, "known tags").
 

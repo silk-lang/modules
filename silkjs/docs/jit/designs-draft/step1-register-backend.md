@@ -363,13 +363,18 @@ call would use the stale constant. Three rules:
    code leaves first. `ssa_consts` places a guard, `check.deps`, after
    each: at the first instruction with an exit that follows it in its block (the guard takes a
    copy of that exit: failing just before the instruction is what the instruction failing there
-   means), or, when its block has none, before the first folded read on a path from it. Either
-   way, no folded constant is used between such an instruction and a passing test. Polls, the
-   helpers and the other instructions run no JavaScript (`ssa_simplify.quiet`), so between them
-   the fact cannot end. This is the plan's validity test on the return of every hard safepoint,
-   as an SSA guard both backends lower the same way (two instructions; a call that is not on the
-   hot path puts none there), and it needs nothing from the call templates of 5b: their calls
-   are already in the rule.
+   means). When its block has none, the untested state flows on (a forward dataflow over the
+   blocks, a join untested when any path into it is), and the guard goes before the first
+   instruction with an exit, or folded read, after it. Either way, no folded constant is used
+   between such an instruction and a passing test. Polls, the helpers and the other
+   instructions run no JavaScript, so between them the fact cannot end. This is the plan's
+   validity test on the return of every hard safepoint, as an SSA guard both backends lower the
+   same way (two instructions), and it needs nothing from the call templates of 5b: their calls
+   are already in the rule. A call on a cold path puts its test on that path, except when its
+   block ends before any instruction with an exit: then the test lands at the join, where the
+   hot paths pass it too (Richards: 0.62 tests an iteration, `step1/results/cd`). A test on the call's
+   own return path, which 5b's call template can give with an exit after the call, removes
+   that case.
 3. *A failing test exits* through the copied exit (`HOW_DEOPT`): the baseline code runs the
    instruction again and reads the binding as it is.
 

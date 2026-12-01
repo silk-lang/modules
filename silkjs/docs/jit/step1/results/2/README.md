@@ -135,6 +135,84 @@ No engine file changed, so neither the interpreter budget nor the struct ledger 
 
 - The opt-in census traps in `ssa_translate.Translator.generic` on Crypto (`invalid shift count`:
   a generic instruction with 32 or more operands); it predates this increment. The census here
-  ran with Crypto replaced by a second Richards run.
+  ran with Crypto replaced by a second Richards run. Fixed in the verification below, where it
+  turned out to crash the release shell too.
 - The counted verifier rejects three EarleyBoyer functions in the census ("a borrow used after
   its root was consumed"), the same count at `9ead783` without this increment.
+
+## Verification (worktree `wt/verify-2`, from `dc80595`)
+
+An adversarial pass over the diff against the contract, the step 1 design and the plan's entry,
+then the light check rerun on builds of `dc80595` and again with the fixes below.
+
+| Check | `dc80595` | with the fixes |
+| --- | --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 99 passed | 102 passed, 0 failed (`--no-cache`) |
+| `baseline_scripts.py`, release shell | 49 scripts at thresholds 1, 5, 60: all agree | the same |
+| differential, `plain,observed,baseline,baseline-eager,opt,opt-eager`, seeds 1 to 500, reference `~/bin/engine-025179d` | agree 500, mismatch 0 | agree 500, mismatch 0 |
+| the eight `x20-<bench>.js`, dev shell with an uncommitted hook that runs `pipelineUncounted` and the verifier on every function the optimizer compiles, `--jit-opt=2 --jit-threshold=1` | | all print `done`, no verifier failure |
+| differential `plain,opt-eager,opt` on that hook shell (a failure prints to stdout, so it shows as a mismatch), seeds 2001 to 2300 | | agree 300, mismatch 0 |
+| opt-in census, every function of the eight benchmarks, Crypto included | traps on Crypto | 1,030 functions, 391 accepted; the uncounted result verifies for all 391; the counted verifier still rejects the 3 EarleyBoyer functions |
+
+After merging M3a (`a3120ea`) the light check passed again on a fresh release shell: `silk
+check` clean in all four, `silk test --no-cache` 102 passed, the baseline scripts agree, and the
+differential over the six configurations agrees on seeds 1 to 500.
+
+No engine file changed, so neither the interpreter budget nor the struct ledger applies.
+
+Found and fixed:
+
+- **`check.array` was reused across code that can make an Array slow.** `check.array` tests the
+  object (its class and fast flag), not its operand, and an Array stops being fast whenever
+  JavaScript runs (`Object.defineProperty(a, 1, {get ...})`, `a.length = 1` and others reach
+  `js_array_storage.convertFastToSlow`, which frees the fast storage). Common values merged a
+  repeated `check.array` into any dominating one, and `finish` gave `get.length` any dominating
+  `check.array`, both across calls: `function g(a,h){var x=a[0];h();return x+a[1]}` read `a[1]`
+  through the check made before `h()`, which once lowered reads storage the Array may no
+  longer have. Now `ssa_simplify.changesArrays` names what can do it (an operation outside
+  `quiet`, a field read that steps, `put.field`, `put.var`, `put.scope`, the set the hoist
+  already used for `check.array`), common values merges two checks only in one block with none
+  of those between, `get.length` takes a check under the same rule, and the hoist tests
+  `changesArrays` instead of its own three flags. `quiet` moved from `ssa_opt_borrow` to
+  `ssa_simplify` with it (one definition; `ssa_opt_borrow` goes in increment 7, `quiet` stays).
+  Three goldens: the read after a call gets its own check, `get.length` after a call takes the
+  `ref`, and accesses with nothing between share one check, `get.length` included. `am3`, the
+  other goldens and the compile work are unchanged. Design 5.4 part 4 says the rule.
+- **A hot function with an array literal of 32 or more elements crashed the optimizing JIT**
+  (an illegal instruction, before this increment too: `~/bin/sjs-3de5f18` and the M0 shell crash
+  the same way). `Translator.generic` shifted the kept-cells mask by the operand count before it
+  refused more than eight operands; `array_from` of 32 elements makes that a shift by 32, which
+  traps. The two tests are swapped, so the function is refused as one of 9 to 31 elements always
+  was; a test translates a 32-element literal. This is the census trap of the problems below,
+  and it was not only the census's: `function f(x){ var a=[x+0, ..., x+39]; ... }` called in a
+  loop killed the release shell at `--jit-opt=2 --jit-threshold=1` and at
+  `--jit-opt=20 --jit-threshold=20`. The fix touches `ssa_translate.silk`, which this increment
+  otherwise leaves to increment 7; a crash in the live tier does not wait for it.
+- **Design 5.4 part 2 described a narrower edge unboxing than the code.** The code unboxes a
+  parameter whose unboxing uses agree on one kind and boxes its other uses (a call argument, a
+  store); the design said every use must unbox. The code's rule is the better one (a loop
+  variable that is also passed to a call keeps its `i32` parameter, and a value of another kind
+  exits at the loop header, which the next compilation then leaves alone), so the design now
+  says what the code does.
+
+Read and found sound: the optref rule (non-stepping `get.field` and plain `get.elem` decline
+getters and exit without effects, so `to.optref` with the read's exit is exact; `tag.is` and
+`==`/`===` with null or `== undefined` mean `is.null` on `Object | Null`), the liveness (every
+supported opcode that names a local is decoded; closures over locals, `catch`, `gosub`,
+`make_loc_ref` and more than 64 locals leave it untracked; the lazy arguments local is kept),
+the exits that keep every local (polls, calls, `put.field` and stepping reads, the only places
+the interpreter steps on the frame), exit copies per instruction after compaction (so a guard
+inserted with its user's exit does not name its own result), and the verifier's uncounted rules.
+
+Not changed, noted:
+
+- Section 4 lists the receiver of a call known to be an object among the operands that take a
+  `ref`; `ssa_calls.wellFormed` still wants a `value` there, and `finish` passes `box.ref`. No
+  plan check names it; increment 5b (calls) is where it matters.
+- `get.length` in a loop does not use a `check.array` hoisted in front of it (the rule above
+  works within one block). It reads through the general path until increment 4x's bounds and
+  elements-pointer hoisting.
+- `Function.elementKinds`, `elementKindAt`, `ssa_opt_unboxed.float64Elements` and the
+  backend's element-kind branch have had no feeder since increment 0 (the implementer's
+  problem 2); they are the counted path's and go with it in increment 7.

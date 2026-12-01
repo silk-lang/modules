@@ -5,6 +5,7 @@ WebAssembly, measured on this repository's benchmarks (crdt-bench,
 font-parse-bench, font-shape-bench, css-layout-first-bench). Compiler work is on
 the `claude/magical-gates-4s5duz` branch of `silk-lang/silk`.
 
+- [Release preflight](results/release-preflight.md) records the shipping correctness and size checks and the isolated counted-loop fix.
 - `report/wasm-plan.html`: the plan, with the measured evidence and current progress.
 - `scripts/`: the measurement harness as it was used.
   - `runall.py`: interleaved, core-pinned runs of every workload, with geomeans

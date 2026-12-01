@@ -4,6 +4,9 @@
 ERR: stderr of a run with --jit-dump; CG: callgrind --dump-instr=yes output of the same run.
 Prints self instructions by category (engine functions grouped by name, JIT code regions),
 optimized code by SSA operation, and optimized + baseline code by machine-instruction class.
+Regexp code (regions named by "jit: regexp code at" dump lines, step 5) is the category
+code:regexp with a machine-class table of its own; the engine's matcher, js_regexp_matcher,
+counts as regexp.
 """
 import bisect, collections, json, re, sys
 import capstone
@@ -22,10 +25,12 @@ for l in open(err, errors="replace"):
         pending.append(([int(x) for x in p[:-1]], int(p[-1]), cur)); cur = None; continue
     if cur is not None and l.startswith("  "):
         cur.append(l.strip()); continue
-    m = re.match(r"jit: (optimized|baseline) code at (\d+) ([0-9a-f]+)", l)
+    m = re.match(r"jit: (optimized|baseline|regexp) code at (\d+) ([0-9a-f]+)", l)
     if m:
         code = bytes.fromhex(m.group(3))
-        if m.group(1) == "optimized":
+        if m.group(1) == "regexp":
+            regions.append((int(m.group(2)), len(code), "regexp", code, None, None, None))
+        elif m.group(1) == "optimized":
             offs, end, insts = pending.pop(0)
             regions.append((int(m.group(2)), len(code), "opt", code, offs, end, insts))
         else:
@@ -72,6 +77,7 @@ for l in open(cgf):
 
 # ---- categories
 CATS = [
+    ("regexp", r"js_regexp_matcher"),
     ("rc/free", r"js_gc\.silk::(release|destroy|drain|queue|decrement|free|finalize|detach|deferZero|queueZero|releaseLast|releaseHeap|releaseProperty)|Strings::release|releaseString|destroyFlat|js_strings\.silk::release|releaseDeferred|js_heap\.silk::destroy"),
     ("collector", r"js_gc\.silk::(collect|decrementPass|unreachablePass|scan|mark|trace|sweep|ageYoung|tenure|gcPass|restore|freeCycles|incrementPass)|Tracer::|traceCorePayload|traceClass"),
     ("alloc", r"runtime_memory|allocate|Allocator|arrayWithCapacity|takeSpare|malloc|calloc|realloc|_int_free|cfree|\bfree\b|memset|ThinList|Arena|arena"),
@@ -113,7 +119,7 @@ if unk: cats["unattributed"] += unk
 # ---- per SSA op in optimized code, per machine-instruction class in jit code
 md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 ops = collections.Counter()
-mcls = {"opt": collections.Counter(), "base": collections.Counter()}
+mcls = {"opt": collections.Counter(), "base": collections.Counter(), "regexp": collections.Counter()}
 
 def opname(t):
     t = t.split(" = ")[-1] if " = " in t else t
@@ -168,8 +174,9 @@ for c, v in other.most_common(12): print("    %-80s %12d" % (c[:80], v))
 optt = jit_by_kind["opt"]
 print("optimized code by SSA op (of %d):" % optt)
 for c, v in ops.most_common(18): print("  %-22s %6s %13d" % (c, pct(v, optt), v))
-for k in ("opt", "base"):
+for k in ("opt", "base", "regexp"):
     t = sum(mcls[k].values())
+    if k == "regexp" and not t: continue
     print("%s code by machine class (of %d):" % (k, t))
     for c, v in mcls[k].most_common(): print("  %-22s %6s %13d" % (c, pct(v, t), v))
 if jout:

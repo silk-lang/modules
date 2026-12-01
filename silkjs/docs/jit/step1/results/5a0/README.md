@@ -150,3 +150,107 @@ the tag word and the payload into the result's registers); a proven one is the l
 test's file list now has three files (add `x64_opt_elements.silk` to it). `covers` takes
 `(function, input, sites)`; a covered `get.field` is a keyed one, and an element op is covered
 when lane B adds it to `templated` (ssa_repr's `check.array` comes with it).
+
+## Verification
+
+1 December 2026, a separate worktree (`wt/verify-5a0`) at `e28f434` (the branch with M5a.0 and
+Step 5's R0), fresh release and dev builds of the shell; the plain configuration runs
+`~/bin/engine-0b58d6a`, the engine of that tree.
+
+**Read against the contract, the design and the plan.** M5a.0 owns `to.ref`, `check.tag` and
+the proven and keyed `get.field` (plan, increment 5a), and they are there. A keyed read's
+result is a held `value`: across a poll it goes to its home slot, is named in the map and
+pinned (design 3.2, H3), an exit writes it through the record's entries (held mode makes the
+frame's counts), and `return` adds the count the caller owns. The object it reads stays
+reachable from the frame's arguments, since no covered instruction stores, calls or runs
+JavaScript (a poll's slow path delivers hot functions, reconciles and calls the embedder's
+interrupt callback; ssa_shapes counted a poll as changing no shape before this increment too).
+`covers` (on the translated form) and `supported` (on the uncounted form) apply one rule,
+`fieldSite`, to the same instruction's pc, frame, kind and the same left sites, so they
+agree; a disagreement would refuse the compile, and the x20 runs refuse exactly what the
+branch head refuses (1, 1, 29, 13, 1 and 8 functions on Crypto, RayTrace, EarleyBoyer,
+RegExp, Splay and NavierStokes). The shape test compares `key >> 16` as a sign-extended
+immediate, which `keyAt` keeps below 2^31. A read whose result nothing uses still gets a
+register segment and is written there. `ssa_state.through` compared by content adds matches
+only, and every added match ends in an ambiguity (no guard) or maps a slot to the parameter
+that carries the same content; t71 fails on `sjs-laneA-4bf8e90` at thresholds 1, 5 and 20 and
+passes after. `x64_opt_numbers.tagByte` became public with no user outside its file (lane B
+owns that file in increment 4; left as it is).
+
+**Targeted generators** (`scratchpad/step1/verify-5a0/gen`, not kept). `genfields`: integer
+functions of one to three arguments and `this` with keyed reads, chains through a field's
+value, early returns of string, object, double and null fields, then objects of another
+order, a double or string field, an inner object of another shape, an extra first field,
+dictionary mode, a getter that writes the object, frozen objects, a prototype holder and
+non-objects. `genkeep`: up to ten field values of every kind held live across an integer loop
+with polls (spilled when they do not fit) and chosen for the return, then the same changes
+while they are live. Each program ran on node 22, the plain engine and the release shell at
+`--jit-opt=20 --jit-threshold=20`, `--jit-opt=2 --jit-threshold=1` and that with
+`--jit-opt-stress=1`, `--jit-opt-stress=3` and `--jit-reconcile-every-safepoint`.
+
+| Generator, programs | register-backend compiles (opt / eager / stress=3 / reconcile) | wrong |
+| --- | --- | ---: |
+| `genkeep`, 500 | 1,335 / 1,072 / 1,140 / 1,072 | 0 |
+| `genfields`, 800 | 577 / 139 / 140 / 139 (seeds 401 to 800) | 1 (seed 169, slot backend, below) |
+| `genloops` (nested loops, labeled continue and break), 400 on the shell before the fix | 731 / 717 / 711 / 715 | 7, all slot backend |
+| `genloops`, 600 more on the shell with the fix | 1,088 / 1,025 / 1,018 / 1,030 | 0 |
+
+Accessors, a named property on an array, a function's property, a class instance, an
+`arguments` object, prototype holders before and after their property becomes a getter, a
+frozen object, a deleted and re-added property and a Proxy, through a keyed read on the
+register backend: all agree with node.
+
+**Found and fixed: the slot backend's allocator ended a loop too early.** Seed 169 of
+`genfields` printed a wrong value on the slot backend only; the base shell of the port
+(`~/bin/sjs-base`) prints the same, so the fault is older than Step 1. x64_regalloc made a
+value live into a loop header live to the end of the loop's last back edge in block order,
+which is reverse postorder. There an outer loop whose header branches to its body first
+has its back edge before the inner loop's body and back edge; the mask 0xfffff (a constant
+in r15) was given up at the outer back edge, the inner loop computed `t` in r15, and the
+second loop masked with `t`. `loopEndOf` now extends the end over every loop whose header lies
+in the range, to a fixed point. The register backend's allocator orders each loop's blocks
+together and ends it with a back edge, and the same programs agree there. The nested-loop
+generator found 7 wrong programs in 400 before the fix and none in 600 after. New script
+`tests/baseline/t72.js`; it fails at thresholds 1, 5 and 60 and in both stress modes without
+the fix. A differential flavour with the same loop shapes did not reproduce the fault in 300
+programs (the slot backend's three registers decide it), so none was added.
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings (before and after the fix) |
+| `silk test --timeout 900` in `jit` | 119 passed, 0 failed (before and after the fix) |
+| `baseline_scripts.py`, release shell | 52 scripts before the fix, 53 with `t72` after it: all agree |
+| differential, all eight configurations, `--count 1500 --timeout 60`, seeds 7001 to 8500 (before the fix) and 9001 to 10500 (after) | 1500 agree each time; register backend in `opt` 952 and 876 functions |
+| flavours `fields,method,protos,globals`, 500, seeds 81001 to 81500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 950 |
+| flavour `deadlocals`, 500, seeds 82001 to 82500, the same five | 500 agree; register backend in `opt` 881 |
+| `differential.py --self-test` | PASS |
+| memcheck, dev shell, `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint`: the engine test's keyed script, `t71`, a held-value script (string, object and double fields returned after their object is dropped), unused reads, a `genkeep` program; with the fix `t72` and the `genkeep` program again | 0 errors in 21 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done`; register / slots as reported (Crypto 1 / 156) |
+
+**The headline numbers again** (callgrind, whole process, x20 runs, the shell copied to
+`~/bin` with a name of the length the earlier runs used):
+
+| benchmark | report (`e5bcc41`) | this worktree before the fix | with the fix | with the fix against M0 |
+| --- | ---: | ---: | ---: | ---: |
+| richards | 1,678,643,648 | 1,678,643,742 | 1,678,486,340 | -4.81% |
+| deltablue | 5,933,681,384 | 5,933,681,404 | 5,933,357,156 | -11.24% |
+| crypto | 25,249,583,228 | 25,257,668,970 | 25,047,544,775 | -0.80% |
+| raytrace | 21,037,910,639 | 21,037,910,733 | 21,037,520,542 | -0.11% |
+| earley-boyer | 19,335,029,647 | 19,335,029,741 | 19,334,995,305 | +0.02% |
+| regexp | 15,591,611,320 | 15,591,611,447 | 15,591,600,183 | +0.05% |
+| splay | 1,772,678,246 | 1,772,678,266 | 1,772,579,852 | -0.05% |
+| navier-stokes | 14,017,333,956 | 14,017,333,976 | 14,017,331,918 | +0.003% |
+
+The report's counts hold to within 100 instructions except Crypto, whose compiles vary from
+run to run (156 to 166 functions). The fix moves no benchmark up; G3 holds. No engine file
+changed, so there is no budget run.
+
+**After merging the branch again** (increment CD came in: `bd681ec`), rebuilt release shell,
+plain configuration `~/bin/engine-d471964`: `silk check` in the four packages passes with no
+warnings; `silk test --timeout 900` in `jit` 120 passed, 0 failed; `baseline_scripts.py` 54
+scripts (with CD's `t52` and `t72`) all agree; differential, all eight configurations, 500
+programs (seeds 11001 to 11500), 500 agree, register backend in `opt` 343 functions; 200 more
+`genloops` programs agree. G3 against M0, callgrind of the x20 runs: Richards -7.30%,
+DeltaBlue -11.34%, Crypto +0.31% (CD's compile work, `../cd/README.md`), RayTrace -0.06%,
+EarleyBoyer +0.02%, RegExp +0.05%, Splay -0.04%, NavierStokes +0.003%; against MCD's own
+counts no benchmark moves by more than 0.02%.

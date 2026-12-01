@@ -49,8 +49,8 @@ function input(path) {
   return { path: resolve(path), sha256: digest(bytes), bytes: bytes.length, gzip9: gzipSync(bytes, { level: 9 }).length }
 }
 
-function sample(module) {
-  const run = spawnSync(process.execPath, [script, '--sample', module.path], { encoding: 'utf8' })
+function sample(module, flags) {
+  const run = spawnSync(process.execPath, [...flags, script, '--sample', module.path], { encoding: 'utf8' })
   if (run.error) throw run.error
   if (run.status !== 0) throw new Error(run.stderr.trim() || `sample exited ${run.status ?? run.signal}`)
   const result = JSON.parse(run.stdout)
@@ -67,7 +67,10 @@ function main(args) {
     console.log(JSON.stringify({ ms: Number(ns) / 1e6, sha256: digest(bytes) }))
     return
   }
-  if (args.length !== 4) throw new Error('usage: browser-compile.mjs BASELINE.wasm CANDIDATE.wasm PAIRS SEED')
+  const flags = args[4] === '--single-task-eager'
+    ? ['--wasm-num-compilation-tasks=1', '--no-liftoff', '--no-wasm-lazy-compilation'] : []
+  if (args.length !== (flags.length ? 5 : 4))
+    throw new Error('usage: browser-compile.mjs BASELINE.wasm CANDIDATE.wasm PAIRS SEED [--single-task-eager]')
   const n = Number(args[2])
   const seed = Number(args[3])
   if (!Number.isInteger(n) || n < 5 || n > 15 || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff)
@@ -75,11 +78,11 @@ function main(args) {
   const baseline = input(args[0])
   const candidate = input(args[1])
   const pairs = balancedFirstArms(n, seed).map(first => {
-    if (first === 'baseline') return { first: 'baseline', baseline: sample(baseline), candidate: sample(candidate) }
-    return { first: 'candidate', candidate: sample(candidate), baseline: sample(baseline) }
+    if (first === 'baseline') return { first: 'baseline', baseline: sample(baseline, flags), candidate: sample(candidate, flags) }
+    return { first: 'candidate', candidate: sample(candidate, flags), baseline: sample(baseline, flags) }
   })
   console.log(JSON.stringify({ node: process.version, v8: process.versions.v8, zlib: process.versions.zlib, nodeOptions: process.env.NODE_OPTIONS ?? '',
-    seed, baseline, candidate, pairs, estimate: pairedEstimate(pairs) }, null, 2))
+    seed, flags, baseline, candidate, pairs, estimate: pairedEstimate(pairs) }, null, 2))
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === script) {

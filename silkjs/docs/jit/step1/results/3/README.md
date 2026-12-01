@@ -166,3 +166,66 @@ exactly as many instructions as at M0.
   overflow, or the in-place form for more operand placements, is the obvious next cut; it
   belongs with the first gate readings (5b), not here.
 - Richards and RayTrace have no function on the register backend yet (objects come in 5a).
+
+## Verification (worktree `wt/verify-3`, from `40bde12`)
+
+An adversarial pass over the diff against the contract (1.1, 1.3, 2.2, 7), design 3.5, 6 and 8
+and the plan's entry, then the full check rerun on fresh builds with the fixes below, and a
+random program generator aimed at the covered subset.
+
+Found and fixed:
+
+- **A guard on a loop's entry edge could exit with a wrong local.** `ssa_state.through` maps the
+  loop header's state (the poll's exit, as the back edge carries it) onto an entry edge: a slot
+  whose value the back edge passes to a parameter takes what the entry edge passes that
+  parameter. Its ambiguity test (a value passed to a parameter that also stays in a slot of its
+  own) counted live slots only. When a dead local ends each turn holding the same value as a
+  live local that has no parameter (`x = a` at the end of the turn, `y = a` before the loop),
+  the parameter is the dead local's, but the test saw one parameter and one live slot holding
+  the value and gave the live slot the parameter's entry value. The exits of the guards
+  `ssa_repr` puts on entry edges then wrote `x`'s first value into `y`. Before this increment
+  no code ran in the uncounted form; with the register backend, a function whose entry guard
+  fails took the wrong value into baseline code: a generated program printed -4294967090
+  where the interpreter printed -4294967264 at `--jit-opt=20`, and two more differed only under
+  `--jit-opt-stress` (which fails those guards on purpose). The differential's generator did
+  not reach it in 1,500 programs. Fix: the test counts every slot that holds the value, dead or
+  live; such an edge then takes no guard (the guard stays in the loop). Decision: the
+  conservative test rather than a slot-to-parameter map, because the parameters do not record
+  which local they carry once dead parameters are gone; on the eight x20 benchmarks and the
+  integer kernels the optimized SSA and code bytes are unchanged. New script
+  `tests/baseline/t50.js` (the first of Step 1's range) fails without the fix at thresholds 1
+  and 5 and at `--jit-opt=20`.
+- **Leftover code**: `x64_opt.covers` and `supported` each listed the templated ops (one list
+  now, `templated`); a place computed and dropped for an `arg` that is copied; an unused label
+  in the poll's slow path; an unused header index in `x64_ra.order`; the common exit stub's
+  LEAVE_WITH entry emitted when no exit uses it. `x64_ra`'s file comment still said positions
+  follow reverse postorder; it now names the linear order of decision 1.
+
+Checked and found sound: the shift's count in cl (the blocked range covers the result's
+position, so the result never takes rcx); the in-place add and sub undo against the exit's
+registers; the fused compare under `not.bool`s and the edge moves after the branch; the poll's
+slow path (homes, pins, link, call, status saved before the unpins' leaf call, unlink before
+any test, callee-saved registers not reloaded); `jitHeld`'s record and map offsets;
+`jitFrameExit`'s order; `ENTRY_ARGUMENT` only where nothing writes argument cells; the parallel
+move resolver's cycles and memory moves; the poll service's reconcile in the engine.
+
+| Check | `40bde12` + fixes (release engine and shell built in `wt/verify-3`) |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 115 passed, 0 failed |
+| `scripts/check.py --skip-bench` | all checks passed |
+| `baseline_scripts.py`, release shell | 50 scripts at thresholds 1, 5, 60, `--jit-opt-stress=3` and `--jit-reconcile-every-safepoint`: all agree |
+| differential, all eight configurations, `--count 1500 --timeout 60`, seeds 1 to 1500 | 1500 agree, 0 mismatch; register backend in `opt` 537 functions, `opt-eager` 562, `opt-stress` 511, `opt-reconcile` 562 |
+| flavours `intloop,intnest,intbranch,intops,counters`, 500 programs, seeds 30001 to 30500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree, 0 mismatch; 925 functions on the register backend in `opt` |
+| generated integer-subset functions (up to 16 locals, nested loops with `break` and `continue`, every covered operator, overflow and type changes at the end), plain against `--jit-opt=2 --jit-threshold=1` alone and with `--jit-opt-stress=1`, `2`, `7`, with `--jit-reconcile-every-safepoint`, and `--jit-opt=20 --jit-threshold=20` | before the fix 3 of 2,000 differ (above); with the fixes 4,000 agree, register-backend code in 11,595 of their 24,000 optimized runs; a variant with argument writes and a strict `this`, 1,500 agree |
+| hand-written scripts (register pressure with 17 spills, variable shifts, `mul` and -0, a `value` parameter from a string argument across polls, labelled loops, same-root operands, `this`, twelve arguments, `new`, stack overflow at entry, argument writes) in seven configurations | all agree |
+| memcheck, dev shell, `t50.js` and five of the scripts above at `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint` | 0 errors in 15 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done`; `optimized-register` Crypto 1, DeltaBlue 4, EarleyBoyer 1, the others 0 |
+| G3, compile cost | not measured again: optimized SSA and code bytes of all eight x20 runs are those of `40bde12` |
+
+Interpreter budget: no engine file changed in the verification. `v8bench.py --instructions` of
+the increment's engine (built here, run as `~/bin/engine-v3a40bd`) against `de946cf`, with a
+build and the differential running: richards -0.19%, deltablue -3.06%, crypto +0.13%, raytrace
+-0.37%, earley-boyer +0.32%, regexp +0.38%, splay +0.37%, navier-stokes +0.18%. RegExp reads
+0.19 points above the implementer's quiet run, as the 1E verification saw RegExp follow host
+load; every benchmark is within 0.5%.

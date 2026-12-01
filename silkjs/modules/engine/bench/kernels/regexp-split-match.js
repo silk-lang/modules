@@ -1,7 +1,9 @@
 // split(/,\s*/) on comma-separated records and match(/\d+/g) on mixed text, 64 subjects each.
 var UNITS = 2000 * 128;
 var seed = 2024;
-function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
+// Park and Miller's generator: every product stays below 2^53, so each engine computes the same
+// exact sequence and the low bits vary as the high bits do.
+function next(n) { seed = seed * 48271 % 2147483647; return seed % n; }
 var records = [];
 var texts = [];
 for (var i = 0; i < 64; i++) {

@@ -2,7 +2,9 @@
 // "foo" also appears inside words and before non-digits.
 var UNITS = 160 * 200000;
 var seed = 777;
-function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
+// Park and Miller's generator: every product stays below 2^53, so each engine computes the same
+// exact sequence and the low bits vary as the high bits do.
+function next(n) { seed = seed * 48271 % 2147483647; return seed % n; }
 var FILLER = ['lorem', 'ipsum', 'dolor', 'sit', 'amet', 'consectetur', 'adipiscing', 'elit', 'sed', 'do',
   'eiusmod', 'tempor', 'incididunt', 'ut', 'labore', 'et', 'dolore', 'magna', 'aliqua', 'food', 'fool'];
 var parts = [];

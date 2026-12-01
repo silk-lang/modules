@@ -2,7 +2,9 @@
 // 64 subjects of 40 to 400 units, words separated by runs of spaces, tabs, newlines and \xa0.
 var UNITS = 1000 * 128;
 var seed = 4242;
-function next(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; }
+// Park and Miller's generator: every product stays below 2^53, so each engine computes the same
+// exact sequence and the low bits vary as the high bits do.
+function next(n) { seed = seed * 48271 % 2147483647; return seed % n; }
 var SPACES = [' ', '  ', '\t', ' \n ', '\xa0', '   ', '\r\n'];
 function subject(length) {
   var s = '';

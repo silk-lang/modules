@@ -38,6 +38,9 @@ async function launchChrome(executable) {
     executable,
     [
       "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
       "--remote-debugging-port=0",
       "--no-first-run",
       "--no-default-browser-check",
@@ -53,7 +56,10 @@ async function launchChrome(executable) {
 
   const wsUrl = await new Promise((resolveUrl, rejectUrl) => {
     let stderr = "";
-    const timer = setTimeout(() => rejectUrl(new Error("Timed out waiting for Chrome DevTools URL:\n" + stderr)), 15000);
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      rejectUrl(new Error("Timed out waiting for Chrome DevTools URL:\n" + stderr));
+    }, 30000);
     proc.stderr.on("data", (chunk) => {
       stderr += chunk.toString("utf8");
       const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
@@ -71,7 +77,10 @@ async function launchChrome(executable) {
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => {
     ws.addEventListener("open", res, { once: true });
-    ws.addEventListener("error", rej, { once: true });
+    ws.addEventListener("error", (err) => {
+      try { proc.kill("SIGKILL"); } catch {}
+      rej(err);
+    }, { once: true });
   });
 
   let nextId = 1;
@@ -84,6 +93,12 @@ async function launchChrome(executable) {
       if (msg.error) err(new Error(msg.error.message));
       else ok(msg.result);
     }
+  });
+  ws.addEventListener("close", () => {
+    for (const { reject: err } of pending.values()) {
+      err(new Error("Chrome DevTools WebSocket closed"));
+    }
+    pending.clear();
   });
 
   function send(method, params = {}, sessionId) {
@@ -99,8 +114,20 @@ async function launchChrome(executable) {
     send,
     async close() {
       try { ws.close(); } catch {}
-      try { proc.kill("SIGTERM"); } catch {}
-      await new Promise((r) => proc.once("exit", r));
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill("SIGTERM"); } catch {}
+        await new Promise((r) => {
+          const force = setTimeout(() => {
+            try { proc.kill("SIGKILL"); } catch {}
+            r();
+          }, 3000);
+          force.unref();
+          proc.once("exit", () => {
+            clearTimeout(force);
+            r();
+          });
+        });
+      }
     },
   };
 }

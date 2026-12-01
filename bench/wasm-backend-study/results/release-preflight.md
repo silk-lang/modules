@@ -96,7 +96,7 @@ stopped in single-file compilation at line 10 of the driver with
 `host.c`. The new WASI package builds through the workspace package resolver. Both
 artifacts import only `wasi_snapshot_preview1`. The freestanding driver also
 passed a package-mode type check on `wasm32-unknown-unknown`.
-The freestanding object build remains open.
+The follow-up below records the repaired object build.
 
 ## Follow-up correctness checks
 
@@ -112,7 +112,7 @@ expected exit code of 42 with the fix.
 | Cold release direct, debug information on, `SILK_VERIFY_MIR=1` | Seven comparisons, zero differences | Seven comparisons, zero differences |
 
 The original module-path failure did not recur in two traced builds at
-`b0340b3e0` or in the uninstrumented release build above. Its cause is still
+`b0340b3e0` or when the original uninstrumented compiler was retried on the original cache. Its cause is still
 unconfirmed. The compiler's focused tests passed 68 SSA pass cases, 9 x86
 emitter cases and 18 AArch64 emitter cases.
 
@@ -131,3 +131,29 @@ positive iteration count. The tracked font produced a `cmap` checksum of
 backends. Both drivers separate the checksum on stdout from `compute_ns` on
 stderr. These runs check workload scaling and correctness. Release performance
 calibration still requires a dedicated host.
+
+
+The normal → `SILK_SSA_SKIP=rotate` → normal cache control returned 42 in
+all three runs. Skipping rotation changed the module hash from
+`4fb7416e79d3` to `57248302c15f`. Restoring the normal pipeline reused its
+cached code, reproducing the first module byte for byte. An unknown pass name
+was rejected.
+
+The shipping browser package passed the same feature check on
+`wasm32-unknown-unknown`. LLVM produced 1,204,321 raw bytes and 320,932
+gzip-9 bytes. Direct produced 1,425,178 and 468,974, respectively.
+The ratios of 1.183 raw and 1.461 compressed both exceed the Stage 1
+size limit of 1.15 for these shipping artifacts.
+
+The 25-kernel track has a committed, seeded split of 12 diagnostic and 13
+blind holdout programs. The holdout is reserved for the final gate.
+
+The retained-tree build at two operations produced checksum
+`4132472435036608045` in all four backend/engine combinations. The seven
+restyle scenarios each passed an isolated two-operation check against a full
+restyle. For example, typing produced `6233030215964173460` and mounting
+produced `7288263839004640366`. Font parsing matched across five table
+workloads and shaping across ten script/mode combinations using all five
+pinned fonts. All three CSS document digests matched with the corrected direct
+compiler. [The correctness matrix](workload-checksums.json) includes guest
+arguments, fixture hashes and expected values.

@@ -468,10 +468,11 @@ noted.
    of `v` dominated by it that accepts a `ref` (the list in section 4) is rewritten to `r`; a
    use that needs a `value` (a store's value operand, a call argument, `equals`, an edge to a
    `value` parameter, `return`) gets `box.ref r` (free in the backend) when that lets `v` die
-   earlier, else keeps `v`. Exit slots of `v` after `r` name `r` with mode `Ref`. An op that
-   needs a `ref` and has no dominating `to.ref` gets one inserted in front of it, with the op's
-   own exit (an object site's exit is the state before its instruction, which is also the right
-   state for the tag test). `check.shape`, `check.callee` and the arms of `is.callee` imply an
+   earlier, else keeps `v`. Exit slots of `v` after `r` name `r` with mode `Ref` (as built in
+   increment 4, exit slots of `v` after `x = unbox.i32 v` or `unbox.bool v` likewise name `x`,
+   so the boxed value dies at its unbox). An op that needs a `ref` and has no dominating
+   `to.ref` gets one inserted in front of it, with the op's own exit (an object site's exit is
+   the state before its instruction, which is also the right state for the tag test). `check.shape`, `check.callee` and the arms of `is.callee` imply an
    object: their operand becomes a `ref` the same way.
 2. **Edge unboxing.** A block parameter `p: value` whose uses are all `unbox.i32 p` (or
    `unbox.f64`, `unbox.bool`, `to.ref`), exit slots and edge arguments to parameters of the same
@@ -633,7 +634,10 @@ A value is allocated as one or two units:
 | `value`, tag unknown | two GPR units: tag word, payload | 16 bytes, the ValueBits layout |
 
 Constants (`const.i32`, `const.f64`, `imm`, symbols of known closures) have no unit: they are
-rematerialized as immediates (or a RIP-relative load for doubles) at each use. `arg k` and
+rematerialized as immediates (or a RIP-relative load for doubles) at each use. As built in
+increment 4, a `const.f64` has an XMM unit of its own: no SSE instruction takes a 64-bit
+immediate and no exit record holds one, so it is materialized once where it is defined (in front
+of the code, after `hoistConstants`). `arg k` and
 `this` have no unit either when the function cannot write its argument cells other than at an
 exit (the translator's `argumentSlots` is 0): their place is the argument cell, read where used.
 

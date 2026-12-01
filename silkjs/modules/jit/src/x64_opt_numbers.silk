@@ -1,7 +1,11 @@
-//! The register backend's integer templates (step 1 design 6.9): `unbox.i32`, the checked
+//! The register backend's number templates (step 1 design 6.9): `unbox.i32`, the checked
 //! `add`, `sub` and `mul.i32`, `cmp.i32`, the bitwise operators and shifts, `not.i32` and
-//! `not.bool`. Each reads its operands where x64_ra put them (a register, a home slot or a
-//! constant; an `unbox.i32` also a cell), computes in its result's register or in r11, and
+//! `not.bool`; and the f64 arithmetic (increment 4, ported from x64_backend_float):
+//! `const.f64`, `unbox.f64`, `f64` (an i32 as a double), `add`, `sub`, `mul` and `div.f64`,
+//! `cmp.f64`, and `int.f64`, which the uncounted pipeline makes from an `unbox.i32` of a double
+//! (`box.f64` has no code: a box is its operand with a tag the code knows). Each
+//! reads its operands where x64_ra put them (a register, a home slot or a constant; an unbox
+//! also a cell), computes in its result's register or in r11 (xmm15 for a double), and
 //! writes the result after its last exit. A checked `add` or `sub` that x64_ra gave its first
 //! operand's register works in place and, on overflow, undoes itself before it exits, so the
 //! exit reads the operand it names.
@@ -10,9 +14,10 @@ import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.num.i32
 import silk.num.u32
 import silk.num.u64
-import asm_x64 { Alu, Cond, Mem, Reg, Shift, Unary, Width }
-import ssa { Function, Inst, Op, NONE }
-import x64_moves { Word, WORD_GPR, WORD_STACK, WORD_FRAME, WORD_CONST }
+import asm_x64 { Alu, Cond, Mem, PackedOp, Reg, ScalarOp, Shift, Unary, Width, Xmm }
+import ssa { Function, Inst, Op, Cmp, NONE }
+import silk.num.u8
+import x64_moves { Word, WORD_GPR, WORD_XMM, WORD_STACK, WORD_FRAME, WORD_ARGUMENT, WORD_CONST }
 import x64_moves
 import x64_exits { LEAVE_DECLINED }
 import x64_opt { Opt, TAG_UNKNOWN }
@@ -51,7 +56,7 @@ pub fn opposite(c: Cond) -> Cond {
 }
 
 /// dst = the i32 in word w (a register, a home slot, a constant), zero-extended.
-effect fn load32(o: &mut Opt, dst: Reg, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+pub effect fn load32(o: &mut Opt, dst: Reg, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
   if w.kind == WORD_GPR { let src = x64_moves.gprOf(w.reg) if src != dst { run o.a.mov(Width.W32, dst, src) } return () }
   if w.kind == WORD_STACK { run o.a.load(Width.W32, dst, Mem.at(Reg.Rsp, w.disp)) return () }
   if w.kind == WORD_CONST { run o.a.movImm32(dst, u64.wrappingToU32(w.value)) return () }
@@ -104,9 +109,10 @@ pub effect fn compare(o: &mut Opt, function: &Function, compare: Inst, at: u32) 
   run alu32(&mut o, Alu.Cmp, Reg.R11, right.w0)
 }
 
-/// Lowers one integer instruction.
+/// Lowers one number instruction.
 pub effect fn instruction(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
   let op = inst.op
+  if templatedF64(op) { run instructionF64(&mut o, &function, inst) return () }
   if op == Op.Unbox { run unbox(&mut o, &function, inst) return () }
   if op == Op.Add || op == Op.Sub { run addSub(&mut o, &function, inst) return () }
   if op == Op.Mul { run mul(&mut o, &function, inst) return () }
@@ -217,11 +223,15 @@ effect fn addSub(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemo
     run o.finish(inst.result, reg)
     return ()
   }
-  run load32(&mut o, Reg.R11, left.w0)
-  run alu32(&mut o, alu, Reg.R11, right.w0)
+  // In the result's register when it holds neither operand (both stay for the exit), else
+  // in r11.
+  let mut reg = Reg.R11
+  if result.kind == WORD_GPR && !sameRegister(left.w0, x64_moves.gprOf(result.reg)) && !sameRegister(right.w0, x64_moves.gprOf(result.reg)) { reg = x64_moves.gprOf(result.reg) }
+  run load32(&mut o, reg, left.w0)
+  run alu32(&mut o, alu, reg, right.w0)
   let exit = run o.deopt(inst.exit)
   run o.a.jcc(Cond.Overflow, exit)
-  run o.finish(inst.result, Reg.R11)
+  run o.finish(inst.result, reg)
 }
 /// The out-of-line undo of an `add.i32` or `sub.i32` done in place, then its exit.
 pub effect fn undo(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
@@ -235,22 +245,293 @@ pub effect fn undo(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMe
 }
 
 /// `mul.i32`, exiting on overflow and on a -0 product (zero with a negative operand). The
-/// product is made in r11 and the temporary holds b, then a | b for the sign.
+/// product is made in the result's register when that holds neither operand (both stay for
+/// the exit), else in r11; the other factor is a register, an immediate, or loaded into r11
+/// or the result's register. With both factors and the result in home slots, rax lends
+/// itself through the status word, which only a soft safepoint's slow path uses between its
+/// call and its test.
 effect fn mul(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
-  let left = o.place(&function, inst.a)
-  let right = o.place(&function, inst.b)
-  let temp = o.places.temp(o.cursor, 0)
+  let left = o.place(&function, inst.a).w0
+  let right = o.place(&function, inst.b).w0
+  let result = o.resultWord(inst.result)
   run o.stress(inst.exit)
-  run load32(&mut o, temp, right.w0)
-  run load32(&mut o, Reg.R11, left.w0)
-  run o.a.imul(Width.W32, Reg.R11, temp)
+  let mut reg = Reg.R11
+  if result.kind == WORD_GPR && !sameRegister(left, x64_moves.gprOf(result.reg)) && !sameRegister(right, x64_moves.gprOf(result.reg)) { reg = x64_moves.gprOf(result.reg) }
+  if right.kind == WORD_CONST || left.kind == WORD_CONST {
+    let constant = if right.kind == WORD_CONST { right } else { left }
+    let other = if right.kind == WORD_CONST { left } else { right }
+    let mut source = reg
+    if other.kind == WORD_GPR { source = x64_moves.gprOf(other.reg) } else { run load32(&mut o, reg, other) }
+    run o.a.imulImm(Width.W32, reg, source, u32.wrappingToI32(u64.wrappingToU32(constant.value)))
+  } else if right.kind == WORD_GPR {
+    run load32(&mut o, reg, left)
+    run o.a.imul(Width.W32, reg, x64_moves.gprOf(right.reg))
+  } else if left.kind == WORD_GPR {
+    run load32(&mut o, reg, right)
+    run o.a.imul(Width.W32, reg, x64_moves.gprOf(left.reg))
+  } else if reg != Reg.R11 {
+    run load32(&mut o, reg, left)
+    run load32(&mut o, Reg.R11, right)
+    run o.a.imul(Width.W32, reg, Reg.R11)
+  } else {
+    let lent = Mem.at(Reg.Rsp, o.areas.status)
+    run o.a.store(Width.W64, lent, Reg.Rax)
+    run load32(&mut o, Reg.Rax, right)
+    run load32(&mut o, Reg.R11, left)
+    run o.a.imul(Width.W32, Reg.R11, Reg.Rax)
+    run o.a.load(Width.W64, Reg.Rax, lent)
+  }
   let exit = run o.deopt(inst.exit)
   run o.a.jcc(Cond.Overflow, exit)
   let fine = run o.a.label()
-  run o.a.test(Width.W32, Reg.R11, Reg.R11)
+  run o.a.test(Width.W32, reg, reg)
   run o.a.jcc(Cond.NotEqual, fine)
-  run alu32(&mut o, Alu.Or, temp, left.w0)
+  // A zero product: -0 when an operand is negative.
+  run load32(&mut o, Reg.R11, left)
+  run alu32(&mut o, Alu.Or, Reg.R11, right)
   run o.a.jcc(Cond.Sign, exit)
+  run o.a.movImm32(reg, 0)
   o.a.bind(fine)
-  run o.finish(inst.result, Reg.R11)
+  run o.finish(inst.result, reg)
+}
+
+// ---- doubles ----
+
+/// Whether `op` is one of the f64 templates here (`box.f64` has no code).
+pub fn templatedF64(op: Op) -> bool {
+  return op == Op.ConstF64 || op == Op.UnboxF64 || op == Op.BoxF64 || op == Op.ToF64 || op == Op.AddF64 || op == Op.SubF64
+    || op == Op.MulF64 || op == Op.DivF64 || op == Op.CmpF64 || op == Op.ExactI32
+}
+/// Whether `cmp.f64` inst leaves one condition its branch can take (x64_opt.prepare): the
+/// orders; `eq` and `ne` need the parity flag too and make their bool.
+pub fn flaggedF64(inst: Inst) -> bool { return inst.op == Op.CmpF64 && inst.k >= 0 && inst.k <= 3 }
+
+/// A double register the template can compute v's result in: its own, or xmm15.
+fn targetF64(o: &Opt, v: u32) -> Xmm {
+  let word = o.resultWord(v)
+  if word.kind == WORD_XMM { return x64_moves.xmmOf(word.reg) }
+  return Xmm.Xmm15
+}
+/// Writes the double result v, computed in `src`, to its place, and to its home slot when it
+/// is stored at its definition.
+effect fn finishF64(o: &mut Opt, v: u32, src: Xmm) -> () ! OutOfMemoryError ? &mut Allocator {
+  let word = o.resultWord(v)
+  if word.kind == WORD_XMM {
+    let dst = x64_moves.xmmOf(word.reg)
+    if dst != src { run o.a.packed(PackedOp.Movapd, dst, src) }
+    if o.places.storedAtDef.get(u32.toUsize(v)) { let home = o.places.homeWord(v, 0) run o.a.storeDouble(Mem.at(Reg.Rsp, home.disp), src) }
+    return ()
+  }
+  run o.a.storeDouble(Mem.at(Reg.Rsp, word.disp), src)
+}
+/// dst = the double in word w (a double register or a home slot).
+effect fn loadF64(o: &mut Opt, dst: Xmm, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_XMM { let src = x64_moves.xmmOf(w.reg) if src != dst { run o.a.packed(PackedOp.Movapd, dst, src) } return () }
+  if w.kind == WORD_STACK { run o.a.loadDouble(dst, Mem.at(Reg.Rsp, w.disp)) return () }
+  Intrinsic.trap("x64_opt_numbers: a double in no place it reads")
+}
+/// dst = dst op (the double in w).
+effect fn scalarWith(o: &mut Opt, op: ScalarOp, dst: Xmm, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_XMM { run o.a.scalar(op, dst, x64_moves.xmmOf(w.reg)) return () }
+  if w.kind == WORD_STACK { run o.a.scalarLoad(op, dst, Mem.at(Reg.Rsp, w.disp)) return () }
+  Intrinsic.trap("x64_opt_numbers: a double in no place it reads")
+}
+/// The general register holding the 32 bits in word w (a register, a home slot, a cell of the
+/// baseline frame, an argument cell, a constant): its own, or r11 loaded with them.
+effect fn in32(o: &mut Opt, w: Word) -> Reg ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_GPR { return x64_moves.gprOf(w.reg) }
+  if w.kind == WORD_FRAME { run o.a.load(Width.W32, Reg.R11, Mem.at(Reg.Rbp, w.disp)) return Reg.R11 }
+  if w.kind == WORD_ARGUMENT {
+    let argv = o.argv
+    run o.a.load(Width.W64, Reg.R11, argv)
+    run o.a.load(Width.W32, Reg.R11, Mem.at(Reg.R11, w.disp))
+    return Reg.R11
+  }
+  run load32(&mut o, Reg.R11, w)
+  return Reg.R11
+}
+/// dst = the 64 bits of payload word w (a register, a home slot, a cell, an argument cell) as
+/// a double.
+effect fn bitsF64(o: &mut Opt, dst: Xmm, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_GPR { run o.a.bitsToDouble(dst, x64_moves.gprOf(w.reg)) return () }
+  if w.kind == WORD_XMM || w.kind == WORD_STACK { run loadF64(&mut o, dst, w) return () }
+  if w.kind == WORD_FRAME { run o.a.loadDouble(dst, Mem.at(Reg.Rbp, w.disp)) return () }
+  if w.kind == WORD_ARGUMENT {
+    let argv = o.argv
+    run o.a.load(Width.W64, Reg.R11, argv)
+    run o.a.loadDouble(dst, Mem.at(Reg.R11, w.disp))
+    return ()
+  }
+  run o.a.movImm64(Reg.R11, w.value)
+  run o.a.bitsToDouble(dst, Reg.R11)
+}
+
+/// Lowers one f64 instruction.
+effect fn instructionF64(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let op = inst.op
+  if op == Op.BoxF64 { return () }
+  if op == Op.ConstF64 {
+    let bits = function.numbers.get(i32.toUsize(inst.k))
+    let target = targetF64(&o, inst.result)
+    if bits == 0 { run o.a.packed(PackedOp.Xorpd, target, target) }
+    else { run o.a.movImm64(Reg.R11, bits) run o.a.bitsToDouble(target, Reg.R11) }
+    run finishF64(&mut o, inst.result, target)
+    return ()
+  }
+  if op == Op.UnboxF64 { run unboxF64(&mut o, &function, inst) return () }
+  if op == Op.ExactI32 { run exactI32(&mut o, &function, inst) return () }
+  if op == Op.ToF64 {
+    let source = o.place(&function, inst.a)
+    let target = targetF64(&o, inst.result)
+    let src = run in32(&mut o, source.w0)
+    run o.a.intToDouble(Width.W32, target, src)
+    run finishF64(&mut o, inst.result, target)
+    return ()
+  }
+  if op == Op.CmpF64 {
+    let at = o.places.order.pos(o.cursor)
+    let cond = run compareF64(&mut o, &function, inst, at)
+    let target = o.target(inst.result)
+    run o.a.setcc(cond, target)
+    let eq = inst.k == u8.toI32(Cmp.value(Cmp.Eq))
+    if eq || inst.k == u8.toI32(Cmp.value(Cmp.Ne)) {
+      // An unordered pair (a NaN) is never equal: false for `eq`, true for `ne`.
+      let ordered = run o.a.label()
+      run o.a.jcc(Cond.NoParity, ordered)
+      if eq { run o.a.movImm32(target, 0) } else { run o.a.movImm32(target, 1) }
+      o.a.bind(ordered)
+    }
+    run o.a.zeroExtend8(target, target)
+    run o.finish(inst.result, target)
+    return ()
+  }
+  // add, sub, mul, div: IEEE, no guard. In the result's register when the right operand is
+  // elsewhere (or, commuted, the left); else in xmm15.
+  let mut scalar = ScalarOp.Add
+  if op == Op.SubF64 { scalar = ScalarOp.Sub } else if op == Op.MulF64 { scalar = ScalarOp.Mul } else if op == Op.DivF64 { scalar = ScalarOp.Div }
+  let left = o.place(&function, inst.a)
+  let right = o.place(&function, inst.b)
+  let target = targetF64(&o, inst.result)
+  let rightInTarget = right.w0.kind == WORD_XMM && x64_moves.xmmOf(right.w0.reg) == target
+  let leftInTarget = left.w0.kind == WORD_XMM && x64_moves.xmmOf(left.w0.reg) == target
+  if !rightInTarget || leftInTarget {
+    run loadF64(&mut o, target, left.w0)
+    run scalarWith(&mut o, scalar, target, right.w0)
+    run finishF64(&mut o, inst.result, target)
+    return ()
+  }
+  if op == Op.AddF64 || op == Op.MulF64 {
+    run scalarWith(&mut o, scalar, target, left.w0)
+    run finishF64(&mut o, inst.result, target)
+    return ()
+  }
+  run loadF64(&mut o, Xmm.Xmm15, left.w0)
+  run scalarWith(&mut o, scalar, Xmm.Xmm15, right.w0)
+  run finishF64(&mut o, inst.result, Xmm.Xmm15)
+}
+
+/// `int.f64 a`: the double a as an i32, exiting unless it is one exactly and not -0: the
+/// truncation converted back compares equal and ordered, and a zero has a clear sign bit. A
+/// double in its home slot is compared by its bits, which also tells -0 and NaN apart.
+effect fn exactI32(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let x = o.place(&function, inst.a).w0
+  let reg = o.target(inst.result)
+  run o.stress(inst.exit)
+  let exit = run o.deopt(inst.exit)
+  if x.kind == WORD_XMM {
+    let xr = x64_moves.xmmOf(x.reg)
+    run o.a.doubleToInt(Width.W32, reg, xr)
+    run o.a.intToDouble(Width.W32, Xmm.Xmm15, reg)
+    run o.a.packed(PackedOp.Ucomisd, xr, Xmm.Xmm15)
+    run o.a.jcc(Cond.Parity, exit)
+    run o.a.jcc(Cond.NotEqual, exit)
+    let fine = run o.a.label()
+    run o.a.test(Width.W32, reg, reg)
+    run o.a.jcc(Cond.NotEqual, fine)
+    run o.a.doubleToBits(Reg.R11, xr)
+    run o.a.test(Width.W64, Reg.R11, Reg.R11)
+    run o.a.jcc(Cond.Sign, exit)
+    run o.a.movImm32(reg, 0)
+    o.a.bind(fine)
+  } else {
+    run loadF64(&mut o, Xmm.Xmm15, x)
+    run o.a.doubleToInt(Width.W32, reg, Xmm.Xmm15)
+    run o.a.intToDouble(Width.W32, Xmm.Xmm15, reg)
+    run o.a.doubleToBits(Reg.R11, Xmm.Xmm15)
+    run o.a.aluLoad(Alu.Cmp, Width.W64, Reg.R11, Mem.at(Reg.Rsp, x.disp))
+    run o.a.jcc(Cond.NotEqual, exit)
+    if reg == Reg.R11 { run o.a.doubleToInt(Width.W32, Reg.R11, Xmm.Xmm15) }
+  }
+  run o.finish(inst.result, reg)
+}
+
+/// `unbox.f64 a`: exits unless a is a number; a Float64 is its payload's bits, an Int
+/// converts exactly. A value whose tag the code knows needs no test (as `unbox.i32`).
+effect fn unboxF64(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let value = o.place(&function, inst.a)
+  let target = targetF64(&o, inst.result)
+  if value.tag != TAG_UNKNOWN {
+    let def = function.value(inst.a).def
+    if def != NONE && function.inst(def).op == Op.Imm {
+      o.exits.want(inst.exit, LEAVE_DECLINED)
+      run o.a.jmp(o.exits.declined(inst.exit))
+      return ()
+    }
+    if value.tag == 0 {
+      let src = run in32(&mut o, value.w1)
+      run o.a.intToDouble(Width.W32, target, src)
+    } else if value.tag == 8 { run loadF64(&mut o, target, value.w1) }
+    else { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) return () }
+    run finishF64(&mut o, inst.result, target)
+    return ()
+  }
+  run o.stress(inst.exit)
+  let layout = o.settings.layout
+  let notFloat = run o.a.label()
+  let done = run o.a.label()
+  run tagCompare(&mut o, value.w0, layout.float64())
+  run o.a.jcc(Cond.NotEqual, notFloat)
+  run bitsF64(&mut o, target, value.w1)
+  run o.a.jmp(done)
+  o.a.bind(notFloat)
+  run tagCompare(&mut o, value.w0, layout.int())
+  let exit = run o.deopt(inst.exit)
+  run o.a.jcc(Cond.NotEqual, exit)
+  let src = run in32(&mut o, value.w1)
+  run o.a.intToDouble(Width.W32, target, src)
+  o.a.bind(done)
+  run finishF64(&mut o, inst.result, target)
+}
+
+/// The flags of `cmp.f64` compare's operands, as they are at position `at` (a compare fused
+/// into its branch is lowered there), and the condition under which an order holds: `lt`
+/// and `le` compare the right operand with the left, so that an unordered pair (a NaN)
+/// leaves every order false; `eq` and `ne` answer Equal and NotEqual, which the caller
+/// completes with the parity flag. With both operands in home slots, xmm14 lends itself
+/// through the status word, which only a soft safepoint's slow path uses between its call and
+/// its test.
+pub effect fn compareF64(o: &mut Opt, function: &Function, compare: Inst, at: u32) -> Cond ! OutOfMemoryError ? &mut Allocator {
+  let left = o.placeAt(&function, compare.a, at).w0
+  let right = o.placeAt(&function, compare.b, at).w0
+  let k = compare.k
+  let swapped = k == u8.toI32(Cmp.value(Cmp.Lt)) || k == u8.toI32(Cmp.value(Cmp.Le))
+  let first = if swapped { right } else { left }
+  let second = if swapped { left } else { right }
+  let mut x = Xmm.Xmm15
+  if first.kind == WORD_XMM { x = x64_moves.xmmOf(first.reg) } else { run loadF64(&mut o, Xmm.Xmm15, first) }
+  if second.kind == WORD_XMM { run o.a.packed(PackedOp.Ucomisd, x, x64_moves.xmmOf(second.reg)) }
+  else if x != Xmm.Xmm15 {
+    run loadF64(&mut o, Xmm.Xmm15, second)
+    run o.a.packed(PackedOp.Ucomisd, x, Xmm.Xmm15)
+  } else {
+    let lent = Mem.at(Reg.Rsp, o.areas.status)
+    run o.a.storeDouble(lent, Xmm.Xmm14)
+    run loadF64(&mut o, Xmm.Xmm14, second)
+    run o.a.packed(PackedOp.Ucomisd, Xmm.Xmm15, Xmm.Xmm14)
+    run o.a.loadDouble(Xmm.Xmm14, lent)
+  }
+  if k == u8.toI32(Cmp.value(Cmp.Eq)) { return Cond.Equal }
+  if k == u8.toI32(Cmp.value(Cmp.Ne)) { return Cond.NotEqual }
+  if k == u8.toI32(Cmp.value(Cmp.Lt)) || k == u8.toI32(Cmp.value(Cmp.Gt)) { return Cond.Above }
+  return Cond.AboveOrEqual
 }

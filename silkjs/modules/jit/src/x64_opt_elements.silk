@@ -1,0 +1,197 @@
+//! The register backend's element templates (step 1 design 6.9), increment 4: `check.array`,
+//! and `get.elem` and `put.elem` of a fast Array (ELEM_ARRAY: their object is a
+//! `check.array` result, so they test no class). ssa_repr checks every plain element access
+//! that earlier code did not leave at (its `arrays` part); an access it leaves general keeps
+//! its function on the slot backend (`covered`), as typed arrays and arguments objects do
+//! until increment 6N.
+//!
+//! An access tests its index against the element count (unsigned, so a negative index fails
+//! too) and leaves at its exit when it is out of range. A read is the two words of the
+//! element, and a tag test right after it is fused into it as for a field read
+//! (x64_opt_objects.readSlot, F6). A store is counted as a field store is
+//! (x64_opt_objects.counted: +1 on the stored value when it is a heap reference, -1 on the
+//! one it displaces, whose last count goes to jitDisplaced, the DISPLACED leaf call); when
+//! the stored value is a heap reference it also clears the array's `plain` byte and lowers
+//! its `clearHead` to the index, as FastArrayData.store does.
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u32
+import silk.num.u64
+import asm_x64 { Alu, Cond, Label, Mem, Reg, Scale, Shift, Width }
+import ssa { Function, Inst, Op, NONE }
+import x64_moves { Word, WORD_GPR, WORD_CONST }
+import x64_moves
+import x64_ra { Need, SAFEPOINT_NONE, HINT_NONE, HINT_A }
+import x64_opt { Opt, TAG_UNKNOWN }
+import x64_opt_numbers as numbers
+import x64_opt_objects as objects
+
+/// Whether the backend has a template here for `op`.
+pub fn templated(op: Op) -> bool { return op == Op.CheckArray || op == Op.GetElem || op == Op.PutElem }
+
+/// Whether `inst` of the translated form (x64_opt.covers, before the uncounted pipeline) is
+/// one these templates take once the pipeline has run: a plain element access gets its
+/// `check.array` unless earlier code left at its exit's pc (`sites`; ssa_repr.arrays); a
+/// for-of step's read (ELEM_TRY) and a general access do not.
+pub fn covered(function: &Function, sites: &List<u32>, inst: Inst) -> bool {
+  let op = inst.op
+  if op != Op.GetElem && op != Op.PutElem { return true }
+  if op == Op.GetElem && inst.k != 0 { return false }
+  let pc = function.exit(inst.exit).pc
+  let mut i: usize = 0
+  while i < sites.length() { if sites.get(i) == pc { return false } i = i + 1 }
+  return true
+}
+/// Whether element access `inst` of the uncounted form is a fast Array's (x64_opt.supported).
+pub fn supported(function: &Function, inst: Inst) -> bool {
+  let op = inst.op
+  if op != Op.GetElem && op != Op.PutElem { return true }
+  if op == Op.GetElem && inst.k != 0 { return false }
+  let def = function.value(inst.a).def
+  return def != NONE && function.inst(def).op == Op.CheckArray
+}
+
+/// What `inst` asks of the allocator: `check.array` is best in its operand's register; a
+/// store takes three temporaries (the old value's two words, the element's address).
+pub fn needOf(inst: Inst) -> Need {
+  if inst.op == Op.CheckArray { return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_A } }
+  if inst.op == Op.PutElem { return Need { safepoint: SAFEPOINT_NONE, temps: 3, blocked: 0, hint: HINT_NONE } }
+  return Need.none()
+}
+
+/// Lowers one element instruction.
+pub effect fn instruction(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  if inst.op == Op.CheckArray { run checkArray(&mut o, &function, inst) return () }
+  if inst.op == Op.GetElem {
+    let array = o.place(&function, inst.a).w0
+    let index = o.place(&function, inst.b).w0
+    run o.stress(inst.exit)
+    let exit = run o.deopt(inst.exit)
+    let disp = run elementAddress(&mut o, array, index, Reg.R11, exit)
+    run objects.readSlot(&mut o, &function, inst, Reg.R11, disp, true)
+    return ()
+  }
+  run putElem(&mut o, &function, inst)
+}
+
+/// `check.array a`: exits unless the object a is a fast Array (class Array and the fast
+/// array flag; one compare when the flags byte and the 16-bit class share a word); the same
+/// pointer.
+effect fn checkArray(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let f = o.fields
+  let object = o.place(&function, inst.a).w0
+  run o.stress(inst.exit)
+  let exit = run o.deopt(inst.exit)
+  let base = run objects.refIn(&mut o, object, Reg.R11)
+  if f.objectClass == f.objectFlags + 2 && f.arrayClass < 65536 && f.fastArray < 256 {
+    run o.a.load(Width.W32, Reg.R11, Mem.at(base, u32.wrappingToI32(f.objectFlags)))
+    run o.a.aluImm(Alu.And, Width.W32, Reg.R11, u32.wrappingToI32(u32.bitOr(0xffff0000, f.fastArray)))
+    run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, u32.wrappingToI32(u32.bitOr(u32.shiftLeft(f.arrayClass, 16), f.fastArray)))
+    run o.a.jcc(Cond.NotEqual, exit)
+  } else {
+    run o.a.cmp16MemImm(Mem.at(base, u32.wrappingToI32(f.objectClass)), u32.wrappingToU16(f.arrayClass))
+    run o.a.jcc(Cond.NotEqual, exit)
+    run o.a.test8MemImm(Mem.at(base, u32.wrappingToI32(f.objectFlags)), u32.wrappingToU8(f.fastArray))
+    run o.a.jcc(Cond.Equal, exit)
+  }
+  let target = o.target(inst.result)
+  run objects.load64(&mut o, target, object)
+  run o.finish(inst.result, target)
+}
+
+/// dst = the address of element `index` (an i32 word) of the fast Array whose pointer is
+/// word `array`, less the answer, a displacement; a jump to `exit` when the index is not
+/// below the element count. `dst` is r11 or a temporary of the instruction. With the array
+/// and the index both in home slots and dst r11, the elements' address waits in the status
+/// word, which only a soft safepoint's slow path uses between its call and its test.
+effect fn elementAddress(o: &mut Opt, array: Word, index: Word, dst: Reg, exit: Label) -> i32 ! OutOfMemoryError ? &mut Allocator {
+  let f = o.fields
+  let count = u32.wrappingToI32(f.elementCount)
+  let elements = u32.wrappingToI32(f.elements)
+  if index.kind == WORD_CONST && index.value < 0x4000000 {
+    let c = u64.wrappingToI32(index.value)
+    let base = run objects.refIn(&mut o, array, dst)
+    run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(base, count), c)
+    run o.a.jcc(Cond.BelowOrEqual, exit)
+    run o.a.load(Width.W64, dst, Mem.at(base, elements))
+    return c * 16
+  }
+  if array.kind == WORD_GPR {
+    let base = x64_moves.gprOf(array.reg)
+    run numbers.load32(&mut o, dst, index)
+    run o.a.aluLoad(Alu.Cmp, Width.W32, dst, Mem.at(base, count))
+    run o.a.jcc(Cond.AboveOrEqual, exit)
+    run o.a.shiftImm(Shift.Shl, Width.W64, dst, 4)
+    run o.a.aluLoad(Alu.Add, Width.W64, dst, Mem.at(base, elements))
+    return 0
+  }
+  if index.kind == WORD_GPR {
+    // An i32 in a register is zero-extended: twice index * 8 is the element's offset.
+    let i = x64_moves.gprOf(index.reg)
+    run objects.load64(&mut o, dst, array)
+    run o.a.aluLoad(Alu.Cmp, Width.W32, i, Mem.at(dst, count))
+    run o.a.jcc(Cond.AboveOrEqual, exit)
+    run o.a.load(Width.W64, dst, Mem.at(dst, elements))
+    run o.a.lea(Width.W64, dst, Mem.indexed(dst, i, Scale.Eight, 0))
+    run o.a.lea(Width.W64, dst, Mem.indexed(dst, i, Scale.Eight, 0))
+    return 0
+  }
+  if dst != Reg.R11 {
+    run objects.load64(&mut o, Reg.R11, array)
+    run numbers.load32(&mut o, dst, index)
+    run o.a.aluLoad(Alu.Cmp, Width.W32, dst, Mem.at(Reg.R11, count))
+    run o.a.jcc(Cond.AboveOrEqual, exit)
+    run o.a.shiftImm(Shift.Shl, Width.W64, dst, 4)
+    run o.a.aluLoad(Alu.Add, Width.W64, dst, Mem.at(Reg.R11, elements))
+    return 0
+  }
+  let at = Mem.at(Reg.Rsp, index.disp)
+  let lent = Mem.at(Reg.Rsp, o.areas.status)
+  run objects.load64(&mut o, Reg.R11, array)
+  run o.a.load(Width.W32, Reg.R11, Mem.at(Reg.R11, count))
+  run o.a.aluStore(Alu.Cmp, Width.W32, at, Reg.R11)
+  run o.a.jcc(Cond.AboveOrEqual, exit)
+  run objects.load64(&mut o, Reg.R11, array)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, elements))
+  run o.a.store(Width.W64, lent, Reg.R11)
+  run o.a.load(Width.W32, Reg.R11, at)
+  run o.a.shiftImm(Shift.Shl, Width.W64, Reg.R11, 4)
+  run o.a.aluLoad(Alu.Add, Width.W64, Reg.R11, lent)
+  return 0
+}
+
+/// `put.elem a, v, k`: v over element k of the fast Array a, counted; exits when k is not
+/// below the element count. A heap reference stored also clears the array's `plain` byte and
+/// lowers its `clearHead` to k (FastArrayData.store).
+effect fn putElem(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let f = o.fields
+  let cursor = o.cursor
+  let t0 = o.places.temp(cursor, 0)
+  let t1 = o.places.temp(cursor, 1)
+  let t2 = o.places.temp(cursor, 2)
+  let array = o.place(&function, inst.a).w0
+  let value = o.place(&function, inst.b)
+  let index = o.place(&function, i32.wrappingToU32(inst.k)).w0
+  run o.stress(inst.exit)
+  let exit = run o.deopt(inst.exit)
+  let disp = run elementAddress(&mut o, array, index, t2, exit)
+  if value.tag == TAG_UNKNOWN || objects.heapTag(&o, value.tag) {
+    let plain = run o.a.label()
+    if value.tag == TAG_UNKNOWN {
+      let tag = run objects.refIn(&mut o, value.w0, t0)
+      run o.heapTest(tag, plain)
+    }
+    let base = run objects.refIn(&mut o, array, Reg.R11)
+    run o.a.alu(Alu.Xor, Width.W32, t1, t1)
+    run o.a.store8(Mem.at(base, u32.wrappingToI32(f.arrayPlain)), t1)
+    run numbers.load32(&mut o, t0, index)
+    run o.a.aluLoad(Alu.Cmp, Width.W32, t0, Mem.at(base, u32.wrappingToI32(f.arrayClearHead)))
+    run o.a.jcc(Cond.AboveOrEqual, plain)
+    run o.a.store(Width.W32, Mem.at(base, u32.wrappingToI32(f.arrayClearHead)), t0)
+    o.a.bind(plain)
+  }
+  let done = run o.a.label()
+  run objects.counted(&mut o, &function, inst, t2, disp, done)
+  o.a.bind(done)
+}

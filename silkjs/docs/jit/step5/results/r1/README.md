@@ -8,6 +8,12 @@ exec runs in the interpreter exactly as before, through the new `Matcher`. Built
 at `1c03c47` and merged with M5a (`934fb45`) before the checks. Shell and engine: one-unit
 release builds of `02767c7`, kept as `~/bin/sjs-laneC-02767c7` and `~/bin/engine-02767c7`.
 
+Commit names. The three merges into the lane were reworded before R1 merged, so that every
+commit carries the subject form and the trailers; the trees did not change. This note names the
+commits as they were built and measured. On the branch they are: `edaa748` is `4242090`,
+`391d99e` is `6e81924`, `02767c7` is `0bf8629`, `11143e5` is `3dbe5c2`, `9f9c468` is `280b7b9`,
+`89f6032` is `9305af1` and `c47c8d6` is `b230fb6`. The binaries in `~/bin` keep the old names.
+
 ## What landed
 
 - **`engine/src/regexp_native.silk`** (new): the ABI of regexp code. The run block
@@ -79,6 +85,7 @@ release builds of `02767c7`, kept as `~/bin/sjs-laneC-02767c7` and `~/bin/engine
 | interpreter budget against `de946cf` | within 0.5% on all eight; worst Splay +0.37%, as before; RegExp +0.28%, below the branch head (below) |
 | embed-smoke | `silk check` passes |
 | after merging the branch's CD verification (`4ed072b`, jit files only), at `9f9c468`: `silk check` in the four packages, `silk test` in `jit`, `baseline_scripts.py` and `regexp_scripts.py` on its release shell, the eight x20 runs | pass, no warnings; 122 passed; 56 scripts at every threshold and both stress modes agree; 7 scripts agree; all print `done`. The engine did not change, so the engine checks and the budget stand |
+| after merging M4 (`e05b2da`, which changes engine files: a compiler's view in `FieldLayout` and `FastArrayData`), at `c47c8d6`, rebuilt: `silk check` in the four packages, `check.py --skip-bench`, `silk test` in `jit`, `baseline_scripts.py`, `regexp_scripts.py`, `regexp_corpus.py`, the x20 runs, differential 500 over the eight configurations (seeds 82001 to 82500), the budget, G3 | pass, no warnings; all checks passed; 124 passed; 57 scripts agree; 7 scripts agree; 107,060 lines agree; all print `done`; 500 agree, 0 mismatch (register backend 1,011 compiles in `opt`; the first run was stopped with the session that started it and was run again whole); within 0.5% (below); G3 within 5% of M0 (below). The QuickJS verifiers and the Test262 subset were not run again: no regexp source changed in that merge |
 
 Not run, and why: memcheck (R1 adds no script; the engine paths it adds without a host are a
 null test, and the native paths run in the engine tests); flavour runs (R1 names no flavour;
@@ -90,7 +97,9 @@ the light 500 over all eight configurations ran).
 **Functions on the register backend** (`--jit-stats`, x20 runs at `--jit-opt=20
 --jit-threshold=20`), optimized-register / optimized-slots: Richards 2 / 12, DeltaBlue 18 / 93,
 Crypto 1 / 166, RayTrace 8 / 127, EarleyBoyer 4 / 30, RegExp 0 / 8, Splay 2 / 42,
-NavierStokes 0 / 3. The same as M5a: R1 changes no JIT file.
+NavierStokes 0 / 3 at `02767c7`, the same as M5a (R1 changes no JIT file). At `c47c8d6`, with
+M4's `am3` op set merged: Richards 2 / 12, DeltaBlue 21 / 90, Crypto 13 / 154, RayTrace 17 / 118,
+EarleyBoyer 4 / 30, RegExp 0 / 8, Splay 2 / 42, NavierStokes 0 / 3.
 
 **G3, by instruction count.** Whole-process callgrind of the x20 runs, release shell `02767c7`,
 against M0's recorded counts (`../../../step1/results/m0/README.md`) and M5a's
@@ -107,7 +116,30 @@ against M0's recorded counts (`../../../step1/results/m0/README.md`) and M5a's
 | splay | 1,773,531,279 | 1,773,523,173 | 1,773,549,874 | +0.00% |
 | navier-stokes | 14,016,951,582 | 14,017,386,225 | 14,017,385,984 | +0.00% |
 
-RegExp reads 1.36% (215.7M instructions) below M5a in the optimizer configuration, where the
+**G3 after M4 came in**, same method, release shell `c47c8d6` (21:30 to 21:45 UTC), against M0
+and M4's recorded counts (`../../../step1/results/4/README.md`):
+
+| benchmark | M0 | M4 | merged c47c8d6 | / M0 | / M4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 1,763,213,080 | 1,635,872,658 | 1,635,872,775 | -7.22% | +0.00% |
+| deltablue | 6,684,639,785 | 5,451,536,134 | 5,410,975,259 | -19.05% | -0.74% |
+| crypto | 25,248,366,576 | 13,938,014,462 | 13,939,538,342 | -44.79% | +0.01% |
+| raytrace | 21,060,701,547 | 20,882,384,162 | 20,882,380,335 | -0.85% | -0.00% |
+| earley-boyer | 19,330,347,104 | 19,401,147,292 | 19,400,698,089 | +0.36% | -0.00% |
+| regexp | 15,584,079,521 | 15,591,386,308 | 15,697,317,745 | +0.73% | +0.68% |
+| splay | 1,773,531,279 | 1,773,754,151 | 1,773,782,083 | +0.01% | +0.00% |
+| navier-stokes | 14,016,951,582 | 14,017,485,765 | 14,017,486,247 | +0.00% | +0.00% |
+
+Every benchmark is within 5% of M0. RegExp is 106M (0.68%) above M4, and M4's shell gives
+15,590,979,722 again in this session, so the difference is R1's. Split by function (callgrind
+of both shells, inclusive): `builtinExec` +85M over 3,480,266 calls, about 24 instructions per
+call, and `latinReplace` +20M over 1,493,835 calls. `builtinExec` is the entry compiled code
+reaches through `exec`; the interpreter's own exec goes through `quickExec`, which R1 tuned
+(table below), so the interpreter budget sees only +0.10% on RegExp. Handover: `execute`
+behind `builtinExec` (a `Matcher` plus `validateMatch`) has not had the per-instruction pass that
+`quickExec` and `latinReplace` had; R3 makes it the native entry, which is the place to do it.
+
+RegExp at `02767c7`, before M4, read 1.36% (215.7M instructions) below M5a in the optimizer configuration, where the
 benchmark's execs and replaces reach the engine through the same entries; the profile was not
 split by function. DeltaBlue reads 40M (0.7%) below M5a; R1 changes nothing its compiled code
 runs, and the optimizer's compile decisions vary between runs (M5a notes it for Crypto); not
@@ -132,7 +164,22 @@ this increment's (`02767c7`).
 | navier-stokes | 1,138,502,745 | 1,140,546,566 | 1,140,546,473 | +0.18% | -0.000% |
 
 A second run of RegExp, RayTrace and Splay at 20:20 gave the same counts within 20
-instructions. Worst against `de946cf`: Splay +0.37%, unchanged. RegExp is 1.11M below the head
+instructions. After M4 came in, the merged engine `c47c8d6` against M4's engine `a73ceff`
+and the reference, with the measurement lock and both build slots held (21:28 UTC):
+
+| benchmark | de946cf | M4 a73ceff | merged c47c8d6 | c47c8d6 / de946cf | c47c8d6 / M4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 515,948,124 | 514,989,111 | 514,989,150 | -0.19% | +0.000% |
+| deltablue | 730,286,314 | 707,917,449 | 707,917,245 | -3.06% | -0.000% |
+| crypto | 3,160,922,551 | 3,164,898,735 | 3,165,083,817 | +0.13% | +0.006% |
+| raytrace | 1,051,615,740 | 1,047,701,002 | 1,048,014,689 | -0.34% | +0.030% |
+| earley-boyer | 1,072,571,916 | 1,075,958,935 | 1,075,958,836 | +0.32% | -0.000% |
+| regexp | 1,165,550,704 | 1,167,664,018 | 1,168,823,157 | +0.28% | +0.099% |
+| splay | 1,080,417,920 | 1,084,404,188 | 1,084,404,550 | +0.37% | +0.000% |
+| navier-stokes | 1,138,502,767 | 1,140,546,432 | 1,140,546,517 | +0.18% | +0.000% |
+
+An earlier run of the same three engines at 20:50 UTC, without the lock, gave the same picture.
+Worst against `de946cf`: Splay +0.37%, unchanged. RegExp is 1.11M below the head
 in this session. The head's RegExp reads 1,169.92M here against 1,167.66M in M5a's session
 (`../../../step1/results/5a/README.md`) for the same binary; taken against that lower reading,
 R1 would be +1.14M (+0.10%), which is also what the tuning runs measured (table below), and

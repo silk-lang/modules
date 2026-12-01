@@ -21,6 +21,7 @@ fields (`entries`, `count`, `activations`, `activationWords`, `activationTop`, `
 | M1E | `CompiledTable` | `reconciling` | `bool` | 1 (8 with padding) | no | |
 | M1E | `BaselineFrame` | `site` | `usize` | 8 | no (baseline code never writes it) | |
 | M1E | `BaselineFrame` | `link` | `usize` | 8 | no | |
+| MCD | `CompiledTable` | `watchEnded` | `?*const u8` | 8 | no: only when a watched binding is written (`js_var_refs.store`, `js_gc.watchEnded`) | Splay +0.37% (unchanged); every benchmark within 0.5%, `cd/README.md` |
 
 M1E totals: `RuntimeState` +48 bytes (all in `CompiledTable`), `BaselineFrame` +16 bytes (a
 baseline frame's record, `recordBytes`, grows by 16), `FunctionBytecode` unchanged.
@@ -36,3 +37,9 @@ Budget at M3, worst against `de946cf`: Splay +0.37%, as at M1E; every benchmark 
 MF45 adds no field. Its engine change is two functions only a compiler calls
 (`js_compiled_inline.recordFromCache`, `js_shapes.hashedShapeOf`); budget on the merging engine
 `56864af` (with M3): worst Splay +0.37%, every benchmark within 0.5% (`f45/README.md`).
+
+
+MCD totals: `RuntimeState` +8 bytes (in `CompiledTable`). `VarRef.isConst` (bool) became
+`VarRef.flags` (u8) in the same byte: the fast write paths test `VARREF_CONST | VARREF_WATCHED`
+where they tested `isConst` (VarRef is not a ledger struct; noted because its test is on the
+interpreter's `put_var` path). The jit's `BaselineEnv` gains `invalidated` (4,096 bytes).

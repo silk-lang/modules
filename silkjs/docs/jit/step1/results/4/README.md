@@ -288,3 +288,7 @@ run), the note's number to the instruction; the fixed shell 114.7 (188,439,700; 
 
 **Interpreter budget.** Not measured again: the fixes change no engine file, and the other lane's
 builds held the machine. The note's measurement of `a73ceff` stands.
+
+**After merging the branch** (Step 5's R2 came in): `silk check` in the four packages passes,
+`silk test` in `jit` 129 passed, differential of the eight configurations, 500 programs, seeds
+97001 to 97500, all agree, and 300 more generated programs (seeds 2001 to 2300) agree.

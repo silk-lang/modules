@@ -198,3 +198,97 @@ the same instructions, Crypto's 0.0003% being its run-to-run variation. No field
   neither operand (decision 3). The status word doubles as a scratch word outside soft
   safepoints (decision 5): a template that keeps something there across a call must not.
 - `x64_opt.prepare` fuses a branch's condition past boxes and constants between them.
+
+## Verification
+
+1 December 2026, a separate worktree (`wt/verify4`) at `e05b2da`, a fresh one-unit release shell
+(identical to the lane's `~/bin/sjs-head-e05b2da`) and the dev test build.
+
+**Read against the contract, the design and the plan.** Increment 4 owns the f64 templates, the
+element templates with the counted store and the `DISPLACED` leaf call, and the `displaced`
+counter; they are there, and `int.f64` joining early (decision 6) is needed, as the note says.
+`check.array` tests the class and the fast flag in one compare where the layout allows, two
+otherwise. Both element accesses test the index unsigned against the element count (a negative
+index fails too); the index-in-a-register form relies on an `i32` register being zero-extended,
+which every template that writes one keeps (32-bit operations, 64-bit stores of homes). The
+store updates `plain` and `clearHead` exactly as `FastArrayData.store` does (only for a heap
+value, `clearHead` lowered only when the index is below it), and the old value's count follows
+`put.field`'s order (retain, then load, store, release). `cmp.f64` gets NaN right: the orders
+compare with the unordered pair false (`lt` and `le` swap their operands so `Above` and
+`AboveOrEqual` hold), only orders fuse into branches, and `eq` and `ne` fix their bool from the
+parity flag. `const.f64` materializes `+0` with `xorpd` and other bits through r11. Decision 2
+(`ssa_repr.finish`) never names a value by the unbox whose own exit it is, and `unbox.i32` takes
+Int tags only, so an exit writes the same number. Decision 4 moves a victim's home start only
+back to a loop start after the victim's definition, and a spilled value is stored at its
+definition, so the home is valid there. Decision 5 holds: the status word is written by a soft
+call's return and read right after the unpins and restores, with no template code between, and
+every borrow (`mul`'s rax, `cmp.f64`'s xmm14, `get.elem`'s elements address) is returned before
+its template ends, with no exit in between.
+
+**Two bugs found by generated programs, and fixed (`f4cb1f3`).**
+
+1. *Exit values clobbered by a result written early.* Decision 3 made `add`, `sub` and `mul.i32`
+   compute in the result's register when it holds neither operand, and the new `int.f64` always
+   did, all before their exits. x64_ra may give the result the register of a value the
+   instruction's exit still names: a victim evicted for the result, which moves to its home slot
+   only after the instruction. The exit then read the result's bits as that value. Seen as a
+   segmentation fault in `jitFrameExit` (a double's payload under a stale tag retained as a heap
+   cell) and as wrong numbers. `x64_opt_numbers.beforeExit` gives the result's register only when
+   the exit names no value there (else r11, as before decision 3); `int.f64` uses it too. `am3`
+   has one such multiply: 114.7 instructions per inner iteration after the fix (113.7 before), one
+   register move more.
+2. *A hint across register classes.* A `box.f64` feeding a block parameter of type `value`
+   hinted the parameter's tag word with its root's register, the double's XMM register; x64_ra's
+   hints carry no class, so xmm4 became general register 4, rsp, and the loop's entry moves wrote
+   a tag into the stack pointer. Hints now name only a register of the segment's own class.
+
+No baseline script number was free in Step 1's ranges, so the regression is the jit test
+`jit_engine_tests.exitsReadNoResultRegister` (both loops at the test engine's thresholds): it
+stops the test process before the fix and passes after.
+
+**Targeted generators** (`gen4.py`, scratchpad, not kept): each program has three to five
+call-free kernels of four kinds (f64 loops and straight code with every comparison, `!`, `&&`
+and `||` over NaN, -0, infinities, denormals and values past the int32 range; element loops that
+store numbers, objects, strings and `null` into arrays of other kinds, swap, compact, shift up
+past the end and change `length` mid-loop, then `indexOf`, `lastIndexOf` and `includes`; loops
+with 12 to 21 int or double values live at once), warmed with stable arrays, then given holes,
+too-short and too-long counts, negative counts, frozen, sealed and non-extensible arrays, arrays
+with an accessor or a read-only element, a subclass, a changed prototype, typed arrays, strings,
+array-likes, mixed elements, and late an `Array.prototype` getter and setter at an index past
+the elements. Compared with the interpreter at `--jit-opt=20 --jit-threshold=20`,
+`--jit-opt=2 --jit-threshold=1` (plain, `--jit-opt-stress=1`, `--jit-opt-stress=3`,
+`--jit-reconcile-every-safepoint`) and `--jit-opt=5 --jit-threshold=3`.
+
+| programs | shell | failed programs | notes |
+| --- | --- | ---: | --- |
+| 500 (seeds 1 to 500) | `e05b2da` | 47 | 156 configuration runs: segmentation faults and wrong numbers |
+| 500 (seeds 1 to 500) | first fix only | 4 | all the rsp hint |
+| 2,000 (seeds 1 to 2000) | `f4cb1f3` | 0 | seeds 1501 to 2000, `opt20`: 3,968 register compiles, 16,627 `jitDisplaced` calls |
+
+**Checks on the fixed tree.**
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 125 passed, 0 failed (124 and the new test) |
+| `baseline_scripts.py`, release shell | 57 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| differential, eight configurations, `--count 1500 --timeout 60`, seeds 90001 to 91500 (`plain` and `observed` on the jit shell's interpreter) | 1,500 agree; register backend in `opt` 3,319 compiles, `opt-eager` 4,824, `opt-stress` 6,048, `opt-reconcile` 4,824 |
+| flavours `elements,intloop,numloop`, 1,500, seeds 95001 to 96500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 1,500 agree; register backend in `opt` 8,388 compiles |
+| memcheck, release shell, `t75.js` and both regression loops at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 9 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done`; register compiles and `displaced` as the note's table, Crypto 13 (12 in the note) |
+
+The repository's differential agreed on all 1,500 programs before the fixes too: its programs
+rarely put a loop with more live values than registers, or a double loop parameter, on the
+register backend.
+
+**The headline, measured again.** Callgrind of `am3.js` (`make_am3.py`, sha256 as recorded) at
+`--jit-opt=20 --jit-threshold=20`, `opclass.py --iters 1642800`: the head shell `e05b2da` runs
+113.7 instructions per inner iteration (186,797,677 in optimized code, 254,486,669 the whole
+run), the note's number to the instruction; the fixed shell 114.7 (188,439,700; 252,818,468).
+
+**Interpreter budget.** Not measured again: the fixes change no engine file, and the other lane's
+builds held the machine. The note's measurement of `a73ceff` stands.
+
+**After merging the branch** (Step 5's R2 came in): `silk check` in the four packages passes,
+`silk test` in `jit` 129 passed, differential of the eight configurations, 500 programs, seeds
+97001 to 97500, all agree, and 300 more generated programs (seeds 2001 to 2300) agree.

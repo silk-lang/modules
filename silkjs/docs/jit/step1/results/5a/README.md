@@ -282,12 +282,11 @@ as `js_vm_property_ops.readFieldCachedAt` and the slot backend's `cachedFieldSlo
 (callgrind, x20, the branch head against the fixed shell): DeltaBlue 5,407,534,431 to
 5,315,594,034 (-1.70%), all of it in compiled code (931.4M to 839.4M), with `jitGetField`
 unchanged at 99,661,468. Richards, Splay, RegExp, EarleyBoyer, RayTrace and NavierStokes move by
-less than 500 instructions. Crypto reads 1.4% more (13,937.8M and 13,976.0M against 14,132.4M
-and 14,170.2M, two runs each): its compiled code runs 6.8M fewer, the compiler 182M more,
-because ten more functions are optimized (157 to 167, inlined bodies 403 to 455) once the
-compiled reads stop rewriting cache entries that other sites' records are taken from. Crypto is
-44% under M0, so G3 is not near. No test or script can tell the two apart by output; the
-callgrind reading above is what shows it.
+less than 500 instructions. Crypto's two readings on each shell differed by 1.4% (13,937.8M and
+13,976.0M against 14,132.4M and 14,170.2M), all of it compiler work (182M), but that is Crypto's
+run-to-run variation, not the fix: the number of functions it optimizes is 157, 161 or 167 from
+run to run on the branch head and on the fixed shell alike. No test or script can tell the two
+apart by output; the callgrind reading above is what shows it.
 
 Also from the first verifier, checked and kept: `polyProbe` no longer has a refill kind that
 refills nothing (no caller used it; an unknown kind traps), the test

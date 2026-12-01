@@ -1,39 +1,171 @@
-//! The register backend's object templates (step 1 design 6.9), from increment 5a: `to.ref`,
-//! `check.tag`, and `get.field` at a site lowered against one constant key (a keyed site that
-//! has not left, ssa_shapes' `keys`), proven or tested. `box.ref` has no code (x64_opt). The
-//! rest of 5a's set (the other site forms, stores, the shape dispatch) follows in this file.
+//! The register backend's object templates (step 1 design 6.9), increment 5a: `to.ref`,
+//! `check.tag`, `check.shape`, `get.field` and `put.field` in their site forms, `tag.is`,
+//! `get.var`, `equals`, `atom.value`, `box.bool`, `unbox.bool`, `check.callee`, `is.callee`,
+//! `inline.frame`, the shape dispatch, and the `optref` family (`to.optref`, `nonnull.ref`,
+//! `is.null`, `box.optref`). `box.ref`, `box.bool` and `inline.frame` have no code (a box is
+//! its operand with a tag the code knows; an inlined body's frame is built where a helper
+//! needs it, from its exact target's closure, which is a constant).
 //!
-//! A field read's object is a `ref` (ssa_repr put a `to.ref` in front of every object
-//! operation), so the read itself tests no tag. Its shape is tested against the key's
-//! version unless ssa_shapes proved it there (FACT_SHAPE); a miss exits before the read, and
-//! the slot's two words go to the result's place. The value is held, not counted (design 3.1).
+//! A field site's object is a `ref` (ssa_repr put a `to.ref` in front of every object
+//! operation), so its templates test no tag. Its forms (ssa_shapes):
+//!
+//! - keyed (`Shapes.key`): the shape test against the key's version, unless ssa_shapes proved
+//!   the shape there (FACT_SHAPE), then the slot. A miss exits.
+//! - the shapes the site recorded (`Shapes.read`): a test per pair, as `siteSlot` makes them;
+//!   a miss exits, or, at a site that left before (FACT_HEDGED), takes the helper.
+//! - a site with neither, by its inline key (`fieldSlot`) or by the runtime's site cache
+//!   (`cachedFieldSlot`), with the helper behind it.
+//! - a method read whose method is known (ssa.TARGET_KNOWN): the target's closure while the
+//!   receiver has one of its shapes and the objects it is read through stay watched
+//!   (`knownOne`); several known targets after one read make a shape dispatch straight into
+//!   their bodies (`knownArms`, `armEntry`).
+//!
+//! The helper behind a read first probes the runtime's polyFields table and refills the site,
+//! as the interpreter's refill does (G2: `polyProbe`, which the slot backend's general reads
+//! share).
+//! A helper is called at a soft safepoint (x64_opt.softCall), a read's for a borrowed answer:
+//! the code holds what it reads without a count (design 3.1). A store is counted: +1 on the
+//! stored value when it is a heap reference, -1 on the one it displaces, whose last count goes
+//! to jitDisplaced (design 3.3). A tag test of the value a field read just produced compares
+//! the tag in memory, fused into the read (F6: `fusible`).
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
 import silk.num.u8
 import silk.num.u32
 import silk.num.u64
-import asm_x64 { Alu, Cond, Mem, Reg, Width, Xmm }
-import ssa { Function, Inst, Op }
-import ssa_shapes { Shapes, FACT_OBJECT, FACT_SHAPE }
-import x64_moves { Word, WORD_GPR, WORD_STACK, WORD_FRAME, WORD_ARGUMENT, WORD_CONST }
+import silk.num.usize
+import asm_x64 { Alu, Assembler, Cond, Label, Mem, Reg, Scale, Shift, Width, Xmm }
+import ssa { Function, Inst, Op, NONE, VAR_OWNED, TARGET_KNOWN, TARGET_EXACT, KNOWN_CHAIN }
+import ssa_shapes { Shapes, FACT_OBJECT, FACT_SHAPE, FACT_HEDGED, FACT_PAIR, FACT_KNOWN, versionOf, knownTarget, fieldSite, keyedRead }
+import ssa_translate { FunctionInput, SiteShape }
+import silkjs.js_compiled_objects { FieldLayout }
+import x64_moves { Word, WORD_GPR, WORD_XMM, WORD_STACK, WORD_FRAME, WORD_ARGUMENT, WORD_CONST }
 import x64_moves
-import x64_opt { Opt, TAG_UNKNOWN }
+import x64_ra { Need, SAFEPOINT_NONE, SAFEPOINT_SOFT, HINT_NONE }
+import x64_safepoints { Target }
+import x64_frame { signed }
+import x64_opt { Opt, Out, Place, TAG_UNKNOWN }
 import x64_opt_numbers as numbers
+import baseline_env
+import jit_helpers as helpers
 
-/// Whether the field read at instruction `inst` has a template here: its site is lowered
-/// against one constant key (x64_opt.covers takes only those, by ssa_shapes.keyedRead).
-pub fn keyed(shapes: &Shapes, inst: u32) -> bool { return shapes.key(inst) != 0 && shapes.read(inst) == 0 }
+/// Out.what of an object template's out-of-line code (x64_opt.later).
+/// The read of a field site that missed its inline tests: polyFields, then the helper.
+const LATER_READ: u8 = 1
+/// A store's general way: the helper.
+const LATER_WRITE: u8 = 2
+/// A store's displaced last count: jitDisplaced on the old value in the temporaries.
+const LATER_DISPLACED: u8 = 3
+/// A variable read through the helper.
+const LATER_VARIABLE: u8 = 4
+/// `atom.value`: the helper, and the answer adopted.
+const LATER_ATOM: u8 = 5
+/// `equals` the template could not answer: the helper.
+const LATER_EQUALS: u8 = 6
+/// A fused tag test (F6) that failed: the read's value to its place, then the test's exit.
+const LATER_FUSED: u8 = 7
 
-/// Lowers one object instruction.
-pub effect fn instruction(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
-  let op = inst.op
-  if op == Op.ToRef { run toRef(&mut o, &function, inst) return () }
-  if op == Op.CheckTag { run checkTag(&mut o, &function, inst) return () }
-  if op == Op.GetField { run getField(&mut o, &function, inst) return () }
-  Intrinsic.trap("x64_opt_objects: an instruction with no template")
+/// The outgoing cells of a helper call (x64_opt.CELLS_BYTES): two operands, then the answer.
+const CELL_A: i32 = 0
+const CELL_B: i32 = 16
+const CELL_OUT: i32 = 32
+
+/// Whether the backend has a template here for `op`.
+pub fn templated(op: Op) -> bool {
+  return op == Op.ToRef || op == Op.CheckTag || op == Op.BoxRef || op == Op.GetField || op == Op.CheckShape || op == Op.PutField
+    || op == Op.TagIs || op == Op.GetVar || op == Op.Equals || op == Op.AtomValue || op == Op.BoxBool || op == Op.UnboxBool
+    || op == Op.CheckCallee || op == Op.IsCallee || op == Op.InlineFrame
+    || op == Op.ToOptRef || op == Op.NonNullRef || op == Op.IsNull || op == Op.BoxOptRef
 }
 
+// ---- forms ----
+
+/// A field read's form (`readForm`), from what ssa_shapes found at its site.
+const READ_KEYED: u8 = 1
+const READ_SITE: u8 = 2
+const READ_INLINE: u8 = 3
+const READ_CACHED: u8 = 4
+fn readForm(shapes: &Shapes, index: u32, inst: Inst) -> u8 {
+  if shapes.key(index) != 0 { return READ_KEYED }
+  if shapes.read(index) != 0 { return READ_SITE }
+  if (inst.k & 1) == 0 { return READ_INLINE }
+  return READ_CACHED
+}
+/// Whether the field read at `index` may call the helper.
+fn readCalls(shapes: &Shapes, index: u32, inst: Inst) -> bool {
+  let form = readForm(&shapes, index, inst)
+  let fact = shapes.fact(index)
+  if form == READ_KEYED { return false }
+  if form == READ_SITE { return (fact & FACT_HEDGED) != 0 }
+  if form == READ_CACHED && (fact & FACT_KNOWN) != 0 { return false }
+  return true
+}
+/// A field store's form: by one key, by the shapes its site recorded, or along an add in
+/// place and then by its inline key, with the helper behind it.
+const WRITE_KEYED: u8 = 1
+const WRITE_SITE: u8 = 2
+const WRITE_GENERAL: u8 = 3
+fn writeForm(shapes: &Shapes, index: u32) -> u8 {
+  if shapes.key(index) != 0 { return WRITE_KEYED }
+  if shapes.read(index) != 0 { return WRITE_SITE }
+  return WRITE_GENERAL
+}
+/// Whether a variable read is inline (a cell the closure holds, read as baseline code reads it).
+fn variableInline(o: &Opt, k: i32) -> bool { return o.fr.plan.f.refTag != u32.MAX && (k & (VAR_OWNED - 1)) <= 4096 }
+
+/// What instruction `inst` (at `index`) asks of the allocator, with `shapes` the facts.
+pub fn needOf(function: &Function, shapes: &Shapes, index: u32, inst: Inst) -> Need {
+  let op = inst.op
+  let mut need = Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_NONE }
+  if op == Op.GetField {
+    if readForm(&shapes, index, inst) != READ_KEYED { need.temps = 3 }
+    // The helper, after the polyFields probe and its refill (readSlow).
+    if readCalls(&shapes, index, inst) { need.safepoint = SAFEPOINT_SOFT if probes(inst) { need.temps = 6 } }
+  } else if op == Op.PutField {
+    need.temps = 3
+    if writeForm(&shapes, index) == WRITE_GENERAL { need.temps = 4 need.safepoint = SAFEPOINT_SOFT }
+  } else if op == Op.GetVar {
+    if (inst.k & VAR_OWNED) == 0 || inst.frame == 0 { need.safepoint = SAFEPOINT_SOFT }
+  } else if op == Op.Equals {
+    need.temps = 2
+    need.safepoint = SAFEPOINT_SOFT
+  } else if op == Op.AtomValue {
+    need.safepoint = SAFEPOINT_SOFT
+  } else if op == Op.CheckCallee || op == Op.IsCallee || op == Op.TagIs {
+    need.temps = 1
+  }
+  return need
+}
+
+/// Whether `inst` of the translated form (covers, before the uncounted pipeline) may need
+/// the CompiledFrame of the body it is in, or its closure: a helper call or a variable read.
+pub fn needsFrame(function: &Function, input: &FunctionInput, sites: &List<u32>, inst: Inst) -> bool {
+  let op = inst.op
+  if op == Op.GetVar || op == Op.AtomValue { return true }
+  if op == Op.GetField { return !keyedRead(&function, &input, &sites, inst) }
+  if op == Op.PutField {
+    let found = fieldSite(&function, &input, &sites, inst)
+    return !(found.key != 0 && found.site.count < 2)
+  }
+  return false
+}
+/// The same, of the uncounted form with its facts (x64_opt.supported).
+pub fn framed(shapes: &Shapes, index: u32, inst: Inst) -> bool {
+  let op = inst.op
+  if op == Op.GetVar { return (inst.k & VAR_OWNED) == 0 }
+  if op == Op.AtomValue { return true }
+  if op == Op.GetField { return readCalls(&shapes, index, inst) }
+  if op == Op.PutField { return writeForm(&shapes, index) == WRITE_GENERAL }
+  return false
+}
+
+// ---- words ----
+
 /// dst = the word w: a register, a home slot, a cell of the baseline frame, an argument cell
-/// (through r11) or a constant.
+/// (through r11), a constant or a double register's bits.
 pub effect fn load64(o: &mut Opt, dst: Reg, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
   if w.kind == WORD_GPR { let src = x64_moves.gprOf(w.reg) if src != dst { run o.a.mov(Width.W64, dst, src) } return () }
   if w.kind == WORD_STACK { run o.a.load(Width.W64, dst, Mem.at(Reg.Rsp, w.disp)) return () }
@@ -45,13 +177,42 @@ pub effect fn load64(o: &mut Opt, dst: Reg, w: Word) -> () ! OutOfMemoryError ? 
     return ()
   }
   if w.kind == WORD_CONST { run o.a.movImm64(dst, w.value) return () }
+  if w.kind == WORD_XMM { run o.a.doubleToBits(dst, x64_moves.xmmOf(w.reg)) return () }
   Intrinsic.trap("x64_opt_objects: a word in no place it reads")
+}
+/// [mem] = the word w. Clobbers r11 and xmm15 unless w is in a register; mem must not be
+/// based on r11.
+effect fn storeWord(o: &mut Opt, w: Word, mem: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_GPR { run o.a.store(Width.W64, mem, x64_moves.gprOf(w.reg)) return () }
+  if w.kind == WORD_XMM { run o.a.storeDouble(mem, x64_moves.xmmOf(w.reg)) return () }
+  if w.kind == WORD_STACK { run o.a.loadDouble(Xmm.Xmm15, Mem.at(Reg.Rsp, w.disp)) run o.a.storeDouble(mem, Xmm.Xmm15) return () }
+  if w.kind == WORD_FRAME { run o.a.loadDouble(Xmm.Xmm15, Mem.at(Reg.Rbp, w.disp)) run o.a.storeDouble(mem, Xmm.Xmm15) return () }
+  if w.kind == WORD_CONST {
+    let value = u64.wrappingToI64(w.value)
+    if value >= -2147483648 && value <= 2147483647 { run o.a.storeImm(Width.W64, mem, i64.wrappingToI32(value)) return () }
+  }
+  run load64(&mut o, Reg.R11, w)
+  run o.a.store(Width.W64, mem, Reg.R11)
+}
+/// The `value` (or `ref`, as an Object) at `place` as a ValueBits in [rsp + at]: a helper's
+/// operand cell. Clobbers r11 and xmm15.
+effect fn cellOf(o: &mut Opt, place: Place, at: i32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  if place.words == 1 {
+    // A ref: the Object with its pointer.
+    run storeWord(&mut o, place.w0, Mem.at(Reg.Rsp, at + 8))
+    run o.a.movImm64(Reg.R11, layout.tagWord(layout.object()))
+    run o.a.store(Width.W64, Mem.at(Reg.Rsp, at), Reg.R11)
+    return ()
+  }
+  run storeWord(&mut o, place.w0, Mem.at(Reg.Rsp, at))
+  run storeWord(&mut o, place.w1, Mem.at(Reg.Rsp, at + 8))
 }
 
 /// The `value` v, the result of the instruction being lowered, from the two words at
 /// [base + disp] (the ValueBits layout: tag word, then payload): to its place, and to its home
 /// slot when it is stored at its definition. A word whose place is its home slot goes through
-/// xmm15. `base` must not be an allocatable register (r11).
+/// xmm15. `base` is r11, rsp or a temporary of the instruction (no register of v's).
 pub effect fn loadValue(o: &mut Opt, v: u32, base: Reg, disp: i32) -> () ! OutOfMemoryError ? &mut Allocator {
   let at = o.places.order.pos(o.cursor) + 1
   let stored = o.places.storedAtDef.get(u32.toUsize(v))
@@ -70,6 +231,133 @@ pub effect fn loadValue(o: &mut Opt, v: u32, base: Reg, disp: i32) -> () ! OutOf
     part = part + 1
   }
 }
+/// The `value` v, the result of the instruction being lowered, is an Object: tag word OBJECT,
+/// payload the address `symbol` names (a closure). Clobbers r11.
+effect fn defineObject(o: &mut Opt, v: u32, symbol: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let at = o.places.order.pos(o.cursor) + 1
+  let stored = o.places.storedAtDef.get(u32.toUsize(v))
+  let mut part: u8 = 0
+  while part < 2 {
+    let to = o.places.wordAt(v, part, at)
+    let mut r = Reg.R11
+    if to.kind == WORD_GPR { r = x64_moves.gprOf(to.reg) }
+    if part == 0 { run o.a.movImm64(r, layout.tagWord(layout.object())) } else { run o.a.movSymbol(r, symbol) }
+    if to.kind != WORD_GPR { run o.a.store(Width.W64, Mem.at(Reg.Rsp, to.disp), r) }
+    else if stored { let home = o.places.homeWord(v, part) run o.a.store(Width.W64, Mem.at(Reg.Rsp, home.disp), r) }
+    part = part + 1
+  }
+}
+/// The register a `ref` operand's pointer (or any word) is in, or `scratch` loaded with it.
+effect fn refIn(o: &mut Opt, w: Word, scratch: Reg) -> Reg ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_GPR { return x64_moves.gprOf(w.reg) }
+  run load64(&mut o, scratch, w)
+  return scratch
+}
+/// Whether a tag the code knows is a heap reference's.
+fn heapTag(o: &Opt, tag: i32) -> bool {
+  let field = o.settings.layout.tagOf(tag)
+  return field >= o.settings.layout.heapLowest && field <= o.settings.layout.heapHighest
+}
+/// dst = the tag field (zero-extended) of the value whose tag word is w.
+effect fn tagInto(o: &mut Opt, dst: Reg, w: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  if w.kind == WORD_GPR {
+    run o.a.mov(Width.W64, dst, x64_moves.gprOf(w.reg))
+    if layout.tagOffset != 0 { run o.a.shiftImm(Shift.Shr, Width.W64, dst, u32.wrappingToU8(layout.tagOffset * 8)) }
+    run o.a.zeroExtend8(dst, dst)
+    return ()
+  }
+  if w.kind == WORD_CONST { run o.a.movImm32(dst, u64.wrappingToU32(u64.bitAnd(u64.shiftRight(w.value, u32.toU64(layout.tagOffset * 8)), 255))) return () }
+  let mem = run numbers.tagByte(&mut o, w)
+  run o.a.loadZero8(dst, mem)
+}
+
+// ---- instructions ----
+
+/// Lowers one object instruction.
+pub effect fn instruction(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let op = inst.op
+  let index = o.cursor
+  let at = o.places.order.pos(index)
+  if op == Op.BoxRef || op == Op.BoxBool || op == Op.InlineFrame { return () }
+  if op == Op.ToRef { run toRef(&mut o, &function, inst) return () }
+  if op == Op.CheckTag { run checkTag(&mut o, &function, inst) return () }
+  if op == Op.GetField { run getField(&mut o, &function, inst) return () }
+  if op == Op.CheckShape { run checkShape(&mut o, &function, inst) return () }
+  if op == Op.PutField { run putField(&mut o, &function, inst) return () }
+  if op == Op.TagIs { run tagIs(&mut o, &function, inst) return () }
+  if op == Op.GetVar { run getVar(&mut o, &function, inst) return () }
+  if op == Op.Equals {
+    run equalsFlags(&mut o, &function, index, at)
+    run setResult(&mut o, inst.result, Cond.Equal)
+    return ()
+  }
+  if op == Op.AtomValue {
+    let slow = run o.a.label()
+    let back = run o.a.label()
+    run o.a.jmp(slow)
+    run o.later(slow, back, 0, LATER_ATOM, 0)
+    o.a.bind(back)
+    return ()
+  }
+  if op == Op.UnboxBool { run unboxBool(&mut o, &function, inst) return () }
+  if op == Op.CheckCallee { run checkCallee(&mut o, &function, inst) return () }
+  if op == Op.IsCallee {
+    run calleeFlags(&mut o, &function, index, at)
+    run setResult(&mut o, inst.result, Cond.Equal)
+    return ()
+  }
+  if op == Op.ToOptRef { run toOptRef(&mut o, &function, inst) return () }
+  if op == Op.NonNullRef {
+    let value = o.place(&function, inst.a)
+    let target = o.target(inst.result)
+    run o.stress(inst.exit)
+    let exit = run o.deopt(inst.exit)
+    let r = run refIn(&mut o, value.w0, target)
+    run o.a.test(Width.W64, r, r)
+    run o.a.jcc(Cond.Equal, exit)
+    if r != target { run o.a.mov(Width.W64, target, r) }
+    run o.finish(inst.result, target)
+    return ()
+  }
+  if op == Op.IsNull {
+    let cond = run nullFlags(&mut o, &function, inst, at)
+    run setResult(&mut o, inst.result, cond)
+    return ()
+  }
+  if op == Op.BoxOptRef { run boxOptRef(&mut o, &function, inst) return () }
+  Intrinsic.trap("x64_opt_objects: an instruction with no template")
+}
+/// The bool v, the result of the instruction being lowered, from the flags: 1 under `cond`.
+effect fn setResult(o: &mut Opt, v: u32, cond: Cond) -> () ! OutOfMemoryError ? &mut Allocator {
+  let target = o.target(v)
+  run o.a.setcc(cond, target)
+  run o.a.zeroExtend8(target, target)
+  run o.finish(v, target)
+}
+
+/// Whether `inst` is a test a branch can take as its flags (x64_opt.prepare): `tag.is` of
+/// one tag (or of undefined and null when their tags are neighbours), `is.callee`,
+/// `equals`, `is.null`.
+pub fn flagged(o: &Opt, function: &Function, inst: Inst) -> bool {
+  let op = inst.op
+  if op == Op.IsCallee || op == Op.Equals || op == Op.IsNull { return true }
+  if op != Op.TagIs { return false }
+  let layout = o.settings.layout
+  let k = inst.k & 7
+  let neighbours = layout.undefined() == layout.null() + 1 || layout.null() == layout.undefined() + 1
+  return k == 1 || k == 2 || k == 4 || (k == 3 && neighbours)
+}
+/// The flags of the test at `index` that a branch reads (flagged), its operands where they
+/// are at position `at`: the condition under which the test holds.
+pub effect fn flags(o: &mut Opt, function: &Function, index: u32, at: u32) -> Cond ! OutOfMemoryError ? &mut Allocator {
+  let inst = function.inst(index)
+  if inst.op == Op.IsCallee { run calleeFlags(&mut o, &function, index, at) return Cond.Equal }
+  if inst.op == Op.Equals { run equalsFlags(&mut o, &function, index, at) return Cond.Equal }
+  if inst.op == Op.IsNull { return run nullFlags(&mut o, &function, inst, at) }
+  return run tagFlags(&mut o, &function, inst, at)
+}
 
 /// `to.ref a`: exits unless a is an Object; the pointer, its payload. A `box.ref` is its
 /// operand, an operand ssa_shapes proved an object needs no test, and any other known tag
@@ -78,12 +366,12 @@ effect fn toRef(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemor
   let value = o.place(&function, inst.a)
   let target = o.target(inst.result)
   if value.tag != TAG_UNKNOWN {
-    if value.tag != -1 { let exit = o.deopt(inst.exit) run o.a.jmp(exit) return () }
+    if value.tag != -1 { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) return () }
   } else if (o.shapes.fact(o.cursor) & FACT_OBJECT) == 0 {
     run o.stress(inst.exit)
     let object = o.settings.layout.object()
     run numbers.tagCompare(&mut o, value.w0, object)
-    let exit = o.deopt(inst.exit)
+    let exit = run o.deopt(inst.exit)
     run o.a.jcc(Cond.NotEqual, exit)
   }
   run load64(&mut o, target, value.w1)
@@ -95,36 +383,1357 @@ effect fn toRef(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemor
 effect fn checkTag(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
   let value = o.place(&function, inst.a)
   if value.tag != TAG_UNKNOWN {
-    if value.tag != inst.k { let exit = o.deopt(inst.exit) run o.a.jmp(exit) }
+    if value.tag != inst.k { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) }
     return ()
   }
   if inst.k == -1 && (o.shapes.fact(o.cursor) & FACT_OBJECT) != 0 { return () }
   run o.stress(inst.exit)
   let field = o.settings.layout.tagOf(inst.k)
   run numbers.tagCompare(&mut o, value.w0, field)
-  let exit = o.deopt(inst.exit)
+  let exit = run o.deopt(inst.exit)
   run o.a.jcc(Cond.NotEqual, exit)
 }
 
-/// `get.field r` at a site lowered against one constant key (shape version << 16 | slot): the
-/// shape test unless ssa_shapes proved the shape there, then the slot's two words.
-effect fn getField(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
-  let key = o.shapes.key(o.cursor)
+/// `unbox.bool a`: exits unless a is a Bool; its payload's low bit.
+effect fn unboxBool(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let value = o.place(&function, inst.a)
+  let target = o.target(inst.result)
+  if value.tag != TAG_UNKNOWN {
+    if value.tag != 1 { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) return () }
+  } else {
+    run o.stress(inst.exit)
+    let boolean = o.settings.layout.boolean()
+    run numbers.tagCompare(&mut o, value.w0, boolean)
+    let exit = run o.deopt(inst.exit)
+    run o.a.jcc(Cond.NotEqual, exit)
+  }
+  run load64(&mut o, target, value.w1)
+  run o.a.aluImm(Alu.And, Width.W32, target, 1)
+  run o.finish(inst.result, target)
+}
+
+/// `check.shape r, k`: exits unless the object's shape's version is k, unless ssa_shapes
+/// proved it. The block's arm label follows it when it begins its block (armEntry).
+effect fn checkShape(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
   let fact = o.shapes.fact(o.cursor)
+  if (fact & FACT_SHAPE) == 0 {
+    let fields = o.fields
+    let w = o.place(&function, inst.a).w0
+    run o.stress(inst.exit)
+    let object = run refIn(&mut o, w, Reg.R11)
+    let version = run o.versionSymbol(i32.toU64(inst.k))
+    run o.a.load(Width.W64, Reg.R11, Mem.at(object, u32.wrappingToI32(fields.objectShape)))
+    run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(Reg.R11, u32.wrappingToI32(fields.shapeVersion)), version)
+    let exit = run o.deopt(inst.exit)
+    run o.a.jcc(Cond.NotEqual, exit)
+  }
+  if function.blocks.get(u32.toUsize(inst.block)).firstInst == o.cursor { o.a.bind(o.armLabels.get(u32.toUsize(inst.block))) }
+}
+
+// ---- field reads ----
+
+/// `get.field r` in the form its site has (the file comment).
+effect fn getField(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let form = readForm(&o.shapes, index, inst)
+  let fact = o.shapes.fact(index)
   let fields = o.fields
   let object = o.place(&function, inst.a).w0
-  let mut base = Reg.R11
-  if object.kind == WORD_GPR { base = x64_moves.gprOf(object.reg) } else { run load64(&mut o, Reg.R11, object) }
-  if (fact & FACT_SHAPE) == 0 {
-    run o.stress(inst.exit)
-    run o.a.load(Width.W64, Reg.R11, Mem.at(base, u32.wrappingToI32(fields.objectShape)))
-    run o.a.aluStoreImm(Alu.Cmp, Width.W64, Mem.at(Reg.R11, u32.wrappingToI32(fields.shapeVersion)), u64.wrappingToI32(u64.shiftRight(key, 16)))
-    let exit = o.deopt(inst.exit)
-    run o.a.jcc(Cond.NotEqual, exit)
-    // The shape took r11: the object again, from where it is kept.
-    if base == Reg.R11 { run load64(&mut o, Reg.R11, object) }
+  if form == READ_KEYED {
+    let key = o.shapes.key(index)
+    let base = run refIn(&mut o, object, Reg.R11)
+    if (fact & FACT_SHAPE) == 0 {
+      run o.stress(inst.exit)
+      let version = run o.versionSymbol(u64.shiftRight(key, 16))
+      run o.a.load(Width.W64, Reg.R11, Mem.at(base, u32.wrappingToI32(fields.objectShape)))
+      run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(Reg.R11, u32.wrappingToI32(fields.shapeVersion)), version)
+      let exit = run o.deopt(inst.exit)
+      run o.a.jcc(Cond.NotEqual, exit)
+      // The shape took r11: the object again, from where it is kept.
+      if base == Reg.R11 { run load64(&mut o, Reg.R11, object) }
+    }
+    run o.a.load(Width.W64, Reg.R11, Mem.at(base, u32.wrappingToI32(fields.objectSlots)))
+    run readSlot(&mut o, &function, inst, Reg.R11, u64.wrappingToI32(u64.bitAnd(key, 65535)) * 16, true)
+    return ()
   }
-  run o.a.load(Width.W64, Reg.R11, Mem.at(base, u32.wrappingToI32(fields.objectSlots)))
-  let at = u64.wrappingToI32(u64.bitAnd(key, 65535)) * 16
-  run loadValue(&mut o, inst.result, Reg.R11, at)
+  let t0 = o.places.temp(index, 0)
+  let t1 = o.places.temp(index, 1)
+  let t2 = o.places.temp(index, 2)
+  let after = run o.a.label()
+  let slow = run o.a.label()
+  if form == READ_SITE {
+    let site = o.shapes.sites.get(u32.toUsize(o.shapes.read(index) - 1))
+    let hedged = (fact & FACT_HEDGED) != 0
+    let mut miss = slow
+    if !hedged { miss = run o.deopt(inst.exit) }
+    let mut target = knownRead(&o, &function, index)
+    let mut proven: u64 = 0
+    if u8.shiftRight(fact, FACT_PAIR) != 0 { proven = versionOf(site.keys[u8.toUsize(u8.shiftRight(fact, FACT_PAIR)) - 1]) }
+    if target != NONE && proven != 0 && !knownFor(&function, target, proven) { target = NONE }
+    let mut arms = List<u32>.make()
+    if target == NONE && !hedged { run shapeArms(&o, &function, index, &mut arms) }
+    let single = arms.length() == 0 && target == NONE && !hedged
+    if arms.length() != 0 {
+      let general = run o.a.label()
+      run knownArms(&mut o, &function, inst, &arms, general)
+      o.a.bind(general)
+    }
+    if target != NONE {
+      let general = run o.a.label()
+      run knownOne(&mut o, &function, inst, target, proven, general)
+      run skipOrJoin(&mut o, &function, inst, target, after)
+      o.a.bind(general)
+    }
+    if !hedged { run o.stress(inst.exit) }
+    run siteSlot(&mut o, object, &site, fact, miss, t0, t1, t2)
+    run readSlot(&mut o, &function, inst, Reg.R11, 0, single)
+    o.a.bind(after)
+    if hedged { run o.later(slow, after, 0, LATER_READ, 0) }
+    return ()
+  }
+  if form == READ_CACHED {
+    // The known path or the read's exit, nothing else (FACT_KNOWN): what the facts proved
+    // of the object holds after it.
+    let leaves = (fact & FACT_KNOWN) != 0
+    let mut target = NONE
+    if (fact & FACT_HEDGED) == 0 { target = knownRead(&o, &function, index) }
+    let mut proven: u64 = 0
+    if leaves { proven = o.shapes.provenAt(index) }
+    if target != NONE && proven != 0 && !knownFor(&function, target, proven) { target = NONE }
+    let mut arms = List<u32>.make()
+    if target == NONE && (fact & FACT_HEDGED) == 0 && !leaves { run shapeArms(&o, &function, index, &mut arms) }
+    if arms.length() != 0 {
+      let general = run o.a.label()
+      run knownArms(&mut o, &function, inst, &arms, general)
+      o.a.bind(general)
+    }
+    if target != NONE {
+      let mut general = run o.a.label()
+      if leaves { run o.stress(inst.exit) general = run o.deopt(inst.exit) }
+      run knownOne(&mut o, &function, inst, target, proven, general)
+      run skipOrJoin(&mut o, &function, inst, target, after)
+      if !leaves { o.a.bind(general) }
+    } else if leaves { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) }
+    if leaves { o.a.bind(after) return () }
+    run cachedFieldSlot(&mut o, &function, inst, object, slow, t0, t1, t2)
+  } else {
+    run fieldSlot(&mut o, &function, inst, object, slow, t0, t1, t2)
+  }
+  run readSlot(&mut o, &function, inst, Reg.R11, 0, false)
+  o.a.bind(after)
+  run o.later(slow, after, 0, LATER_READ, 0)
+}
+
+/// After a known method read's path (knownOne), which proved the callee test that follows
+/// the read: past that test, or on to `after`.
+effect fn skipOrJoin(o: &mut Opt, function: &Function, inst: Inst, target: u32, after: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let block = function.blocks.get(u32.toUsize(inst.block))
+  let next = o.cursor + 1
+  if o.skipAt == NONE && next < block.firstInst + block.instCount {
+    let test = function.inst(next)
+    if test.op == Op.CheckCallee && test.a == inst.result && i32.wrappingToU32(test.k) == target {
+      o.skipAt = next
+      o.skipLabel = run o.a.label()
+      run o.a.jmp(o.skipLabel)
+      return ()
+    }
+  }
+  run o.a.jmp(after)
+}
+
+/// The value read from the slot at [base + disp] into the result of the read `inst` (the
+/// instruction being lowered). With `single` (the read has no other way to its result), a
+/// tag test of that value right after it, read by nothing else, is fused into the read (F6,
+/// `fusible`): the tag byte is compared in memory and only the payload is loaded, into the
+/// test's result; the test's way out loads the value first (LATER_FUSED).
+effect fn readSlot(o: &mut Opt, function: &Function, inst: Inst, base: Reg, disp: i32, single: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  if !single || !fusible(&o, &function, index) { run loadValue(&mut o, inst.result, base, disp) return () }
+  let test = function.inst(index + 1)
+  let layout = o.settings.layout
+  o.skipped.set(u32.toUsize(index + 1), true)
+  let failed = run o.a.label()
+  let mut tag: i32 = -1
+  if test.op == Op.Unbox { tag = 0 } else if test.op == Op.UnboxBool { tag = 1 }
+  let tested = !(test.op == Op.ToRef && (o.shapes.fact(index + 1) & FACT_OBJECT) != 0)
+  if tested {
+    if o.settings.stress != 0 {
+      run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R12, baseline_env.STRESS_OFFSET), 1)
+      run o.a.jcc(Cond.LessOrEqual, failed)
+    }
+    run o.a.cmp8MemImm(Mem.at(base, disp + u32.wrappingToI32(layout.tagOffset)), u32.wrappingToU8(layout.tagOf(tag)))
+    run o.a.jcc(Cond.NotEqual, failed)
+  }
+  // The test's result, at the test's own position.
+  o.cursor = index + 1
+  let target = o.target(test.result)
+  if test.op == Op.ToRef { run o.a.load(Width.W64, target, Mem.at(base, disp + 8)) }
+  else {
+    run o.a.load(Width.W32, target, Mem.at(base, disp + 8))
+    if test.op == Op.UnboxBool { run o.a.aluImm(Alu.And, Width.W32, target, 1) }
+  }
+  run o.finish(test.result, target)
+  if tested { run o.later(failed, failed, disp, LATER_FUSED, Reg.value(base)) }
+  o.cursor = index
+}
+/// Whether the read at `index` (a field read with one way to its result) and the
+/// instruction after it fuse (F6): `to.ref`, `unbox.i32` or `unbox.bool` of the read's value,
+/// in the same block, which nothing else reads but that test's own exit.
+fn fusible(o: &Opt, function: &Function, index: u32) -> bool {
+  let read = function.inst(index)
+  let block = function.blocks.get(u32.toUsize(read.block))
+  if index + 1 >= block.firstInst + block.instCount || o.settings.layout.tagWidth != 1 { return false }
+  let test = function.inst(index + 1)
+  if !(test.op == Op.ToRef || test.op == Op.Unbox || test.op == Op.UnboxBool) || test.a != read.result || test.result == NONE { return false }
+  let mut readers: u32 = 1
+  if test.exit != NONE {
+    let exit = function.exit(test.exit)
+    let mut s: u32 = 0
+    while s < function.slotCount(exit) { if function.slot(exit, s).value == read.result { readers = readers + 1 } s = s + 1 }
+  }
+  return o.uses.get(u32.toUsize(read.result)) == readers
+}
+
+/// The inline target whose method the cached read at `index` reads when that method is known
+/// (ssa.TARGET_KNOWN) and the read is one the known path serves (ssa_shapes.knownTarget), or
+/// NONE.
+fn knownRead(o: &Opt, function: &Function, index: u32) -> u32 {
+  let read = function.inst(index)
+  if read.op != Op.GetField || read.result == NONE || o.shapes.key(index) != 0 || (read.k & 1) != 1 { return NONE }
+  if (o.shapes.fact(index) & FACT_HEDGED) != 0 { return NONE }
+  return knownTarget(function, index)
+}
+/// Whether inline target k's method is known for receivers of shape version `version`.
+fn knownFor(function: &Function, k: u32, version: u64) -> bool {
+  let known = function.inlineShapes.get(u32.toUsize(k))
+  let mut n: usize = 0
+  while n < 4 && known.shapes[n] != 0 {
+    if u32.toU64(known.shapes[n]) == version { return true }
+    n = n + 1
+  }
+  return false
+}
+fn known(function: &Function, k: u32) -> bool { return u32.bitAnd(function.inlineTargets.get(u32.toUsize(k)), TARGET_KNOWN) != 0 }
+fn exact(function: &Function, k: u32) -> bool { return u32.bitAnd(function.inlineTargets.get(u32.toUsize(k)), TARGET_EXACT) != 0 }
+
+/// The arms of a shape dispatch at the cached read at `index` (pairs: an inline target, the
+/// block its body begins in), in the order the code tests the callee. The read's block has
+/// nothing after the read that is code but the test of what it read against a target (fused
+/// into the branch on it) and the frames' names, and so has each block the tests go on in;
+/// an arm is a test whose target's method is known for one shape and whose edge passes
+/// nothing. The arms end at the first block that does more.
+effect fn shapeArms(o: &Opt, function: &Function, index: u32, arms: &mut List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let read = function.inst(index)
+  if read.op != Op.GetField || read.result == NONE || function.inlineShapes.length() == 0 { return () }
+  let mut block = read.block
+  let mut at = index + 1
+  let mut hops: u32 = 0
+  while hops < 4 {
+    let here = function.blocks.get(u32.toUsize(block))
+    if here.instCount == 0 { return () }
+    let last = here.firstInst + here.instCount - 1
+    let mut test = NONE
+    while at < last {
+      let inst = function.inst(at)
+      if inst.op == Op.IsCallee && inst.a == read.result && test == NONE && o.fused.get(u32.toUsize(at)) { test = at }
+      else if inst.op != Op.InlineFrame { return () }
+      at = at + 1
+    }
+    if test == NONE { return () }
+    let tested = function.inst(test)
+    let branch = function.inst(last)
+    if branch.op != Op.Branch || branch.a != tested.result { return () }
+    let hit = function.edge(branch.edge)
+    let miss = function.edge(branch.edge + 1)
+    let k = i32.wrappingToU32(tested.k)
+    if hit.argCount == 0 && tested.frame == read.frame && u32.toUsize(k) < function.inlineShapes.length() && function.inlineShapes.get(u32.toUsize(k)).shapes[0] != 0
+      && function.inlineSites.get(u32.toUsize(k)) == read.pc && known(&function, k) && exact(&function, k) {
+      run arms.append(k)
+      run arms.append(hit.target)
+    }
+    if miss.argCount != 0 { return () }
+    block = miss.target
+    at = function.blocks.get(u32.toUsize(block)).firstInst
+    hops = hops + 1
+  }
+}
+/// The tests of a known method's shapes for inline target k (its receiver's shape at
+/// [shape], unless the facts proved it to be `proven`, when that is not 0): falls through
+/// when the object has one of the target's shapes and every object its read goes through is
+/// still watched, else `general`. Clobbers `scratch`.
+effect fn knownShapes(o: &mut Opt, function: &Function, k: u32, proven: u64, shape: Reg, scratch: Reg, general: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  let known = function.inlineShapes.get(u32.toUsize(k))
+  let hit = run o.a.label()
+  let mut pair: usize = 0
+  while pair < 4 && known.shapes[pair] != 0 {
+    let last = pair == 3 || known.shapes[pair + 1] == 0
+    let mut next = general
+    if !last { next = run o.a.label() }
+    if proven == 0 {
+      let version = run o.versionSymbol(u32.toU64(known.shapes[pair]))
+      run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(shape, u32.wrappingToI32(fields.shapeVersion)), version)
+      run o.a.jcc(Cond.NotEqual, next)
+    }
+    if proven == 0 || proven == u32.toU64(known.shapes[pair]) {
+      let mut j: u32 = 0
+      while j < u8.toU32(known.lengths[pair]) {
+        let watched = run o.holderSymbol(&function, k, usize.toU32(pair) * KNOWN_CHAIN + j)
+        run o.a.movSymbol(scratch, watched)
+        run o.a.test8MemImm(Mem.at(scratch, u32.wrappingToI32(fields.objectRoles)), u32.wrappingToU8(fields.watched))
+        run o.a.jcc(Cond.Equal, general)
+        j = j + 1
+      }
+      if !last { run o.a.jmp(hit) }
+    }
+    if !last { o.a.bind(next) }
+    pair = pair + 1
+  }
+  o.a.bind(hit)
+}
+/// The known path of a cached read whose method is inline target `target`'s (knownRead): an
+/// object of one of the target's shapes that is not exotic reads the target's closure while
+/// the prototypes it is read through are watched; the closure is then the read's value. Any
+/// other case goes to `general`. `proven` is the version the facts proved of the object's
+/// shape, or 0.
+effect fn knownOne(o: &mut Opt, function: &Function, inst: Inst, target: u32, proven: u64, general: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  let t0 = o.places.temp(o.cursor, 0)
+  let t1 = o.places.temp(o.cursor, 1)
+  let w = o.place(&function, inst.a).w0
+  let object = run refIn(&mut o, w, Reg.R11)
+  run o.a.test8MemImm(Mem.at(object, u32.wrappingToI32(fields.objectFlags)), u32.wrappingToU8(fields.exotic))
+  run o.a.jcc(Cond.NotEqual, general)
+  if proven == 0 { run o.a.load(Width.W64, t0, Mem.at(object, u32.wrappingToI32(fields.objectShape))) }
+  run knownShapes(&mut o, &function, target, proven, t0, t1, general)
+  let closure = run o.closureSymbol(&function, target)
+  run defineObject(&mut o, inst.result, closure)
+}
+/// The shape dispatch of a cached read followed by nothing but the tests of what it read
+/// (shapeArms): the receiver's shape tells the callee. An object of one of an arm's shapes
+/// that is not exotic, while the prototypes the method is read through are watched, has the
+/// arm's closure as its method: that is the read's value, and the code goes on in the arm's
+/// body (past its shape test when the dispatch proved it, armEntry). Any other receiver goes
+/// to `general`.
+effect fn knownArms(o: &mut Opt, function: &Function, inst: Inst, arms: &List<u32>, general: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  let t0 = o.places.temp(o.cursor, 0)
+  let t1 = o.places.temp(o.cursor, 1)
+  let w = o.place(&function, inst.a).w0
+  let object = run refIn(&mut o, w, Reg.R11)
+  run o.a.test8MemImm(Mem.at(object, u32.wrappingToI32(fields.objectFlags)), u32.wrappingToU8(fields.exotic))
+  run o.a.jcc(Cond.NotEqual, general)
+  run o.a.load(Width.W64, t0, Mem.at(object, u32.wrappingToI32(fields.objectShape)))
+  let mut arm: usize = 0
+  while arm < arms.length() {
+    let k = arms.get(arm)
+    let mut next = general
+    if arm + 2 < arms.length() { next = run o.a.label() }
+    run knownShapes(&mut o, &function, k, 0, t0, t1, next)
+    let closure = run o.closureSymbol(&function, k)
+    run defineObject(&mut o, inst.result, closure)
+    let block = arms.get(arm + 1)
+    let mut to = o.blockLabels.get(u32.toUsize(block))
+    if armEntry(&o, &function, block, inst.a, k) { to = o.armLabels.get(u32.toUsize(block)) }
+    run o.jumpTo(&function, block, to)
+    if arm + 2 < arms.length() { o.a.bind(next) }
+    arm = arm + 2
+  }
+}
+/// Whether `block`, an arm of a shape dispatch for inline target k (knownArms) on `object`,
+/// begins with the `check.shape` of that object for k's one shape: the dispatch proved it,
+/// and goes past it (x64_opt.Opt.armLabels).
+fn armEntry(o: &Opt, function: &Function, block: u32, object: u32, k: u32) -> bool {
+  let here = function.blocks.get(u32.toUsize(block))
+  if here.instCount == 0 { return false }
+  let first = function.inst(here.firstInst)
+  if first.op != Op.CheckShape || o.places.roots.get(u32.toUsize(first.a)) != o.places.roots.get(u32.toUsize(object)) { return false }
+  let shapes = function.inlineShapes.get(u32.toUsize(k)).shapes
+  return shapes[1] == 0 && u32.wrappingToI32(shapes[0]) == first.k
+}
+
+/// r11 = the address of the slot a cached field site reads in the object at `object`, by the
+/// shapes the site was seen with (ssa_translate.SiteShape), or a jump to `miss`: its shape is
+/// none of them, the prototype's shape is not the one seen with it, or it is exotic and not
+/// a fast Array (js_vm_property_ops.readFieldCachedAt answers a prototype entry under the
+/// same tests). `fact`: what earlier code proved. Clobbers t0 to t2.
+effect fn siteSlot(o: &mut Opt, object: Word, site: &SiteShape, fact: u8, miss: Label, t0: Reg, t1: Reg, t2: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  let found = run o.a.label()
+  run load64(&mut o, Reg.R11, object)
+  // 1 + the pair the object is known to have the shape of, or 0.
+  let known = u8.toU32(u8.shiftRight(fact, FACT_PAIR))
+  if known == 0 || site.protoKeys[u32.toUsize(known - 1)] != 0 { run o.a.load(Width.W64, t0, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectShape))) }
+  let mut i: u32 = 0
+  while i < site.count {
+    if known != 0 && known - 1 != i { i = i + 1 continue }
+    let key = site.keys[u32.toUsize(i)]
+    let protoKey = site.protoKeys[u32.toUsize(i)]
+    let last = known != 0 || i + 1 == site.count
+    let mut next = miss
+    if !last { next = run o.a.label() }
+    if known == 0 {
+      let version = run o.versionSymbol(versionOf(key))
+      run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(t0, u32.wrappingToI32(fields.shapeVersion)), version)
+      run o.a.jcc(Cond.NotEqual, next)
+    }
+    if protoKey != 0 {
+      let plain = run o.a.label()
+      run o.a.loadZero8(t1, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectFlags)))
+      run o.a.testImm(Width.W32, t1, u32.wrappingToI32(fields.exotic))
+      run o.a.jcc(Cond.Equal, plain)
+      run o.a.testImm(Width.W32, t1, u32.wrappingToI32(fields.fastArray))
+      run o.a.jcc(Cond.Equal, miss)
+      run o.a.loadZero16(t1, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectClass)))
+      run o.a.aluImm(Alu.Cmp, Width.W32, t1, u32.wrappingToI32(fields.arrayClass))
+      run o.a.jcc(Cond.NotEqual, miss)
+      o.a.bind(plain)
+      // The version fixes the prototype; its shape's version fixes the slot.
+      let version = run o.versionSymbol(u64.shiftRight(protoKey, 16))
+      run o.a.load(Width.W64, t2, Mem.at(t0, u32.wrappingToI32(fields.shapePrototype)))
+      run o.a.load(Width.W64, t1, Mem.at(t2, u32.wrappingToI32(fields.objectShape)))
+      run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(t1, u32.wrappingToI32(fields.shapeVersion)), version)
+      run o.a.jcc(Cond.NotEqual, miss)
+      run o.a.load(Width.W64, t2, Mem.at(t2, u32.wrappingToI32(fields.objectSlots)))
+      run o.a.lea(Width.W64, Reg.R11, Mem.at(t2, u64.wrappingToI32(u64.bitAnd(protoKey, 65535)) * 16))
+    } else {
+      run o.a.load(Width.W64, t2, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectSlots)))
+      run o.a.lea(Width.W64, Reg.R11, Mem.at(t2, u64.wrappingToI32(u64.bitAnd(key, 65535)) * 16))
+    }
+    if !last { run o.a.jmp(found) o.a.bind(next) }
+    i = i + 1
+  }
+  o.a.bind(found)
+}
+/// dst = the first byte of the code `inst` belongs to (CompiledFrame.code): an inlined
+/// body's is its target's, a link-time constant.
+effect fn codeInto(o: &mut Opt, function: &Function, inst: Inst, dst: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  if inst.frame != 0 { let code = run o.codeSymbol(&function, inst.frame - 1) run o.a.movSymbol(dst, code) return () }
+  let p = o.fr.plan
+  run o.a.load(Width.W64, dst, p.rec(p.f.code))
+}
+/// r11 = the address of the slot that the inline key of the field site of `inst` names in the
+/// object at `object`, or a jump to `miss`: the key's shape version (key >> 16, slot index
+/// in the low 16 bits, at code + pc + 5 as js_vm_property_ops.fieldKeyAt reads it) is not its
+/// shape's. Clobbers t0 to t2.
+effect fn fieldSlot(o: &mut Opt, function: &Function, inst: Inst, object: Word, miss: Label, t0: Reg, t1: Reg, t2: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  run load64(&mut o, Reg.R11, object)
+  run o.a.load(Width.W64, t0, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectShape)))
+  run o.a.load(Width.W64, t0, Mem.at(t0, u32.wrappingToI32(fields.shapeVersion)))
+  run codeInto(&mut o, &function, inst, t1)
+  run o.a.load(Width.W64, t1, Mem.at(t1, u32.wrappingToI32(inst.pc + 5)))
+  run o.a.mov(Width.W64, t2, t1)
+  run o.a.shiftImm(Shift.Shr, Width.W64, t2, 16)
+  run o.a.alu(Alu.Cmp, Width.W64, t2, t0)
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.aluImm(Alu.And, Width.W32, t1, 65535)
+  run o.a.shiftImm(Shift.Shl, Width.W64, t1, 4)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectSlots)))
+  run o.a.alu(Alu.Add, Width.W64, Reg.R11, t1)
+}
+/// r11 = the address of the slot the runtime's site cache entry of `inst`'s site names for
+/// the object at `object` (its own slot, or a prototype's while the entry's epoch is the
+/// runtime's and the object is not exotic), or a jump to `miss`. Clobbers t0 to t2.
+effect fn cachedFieldSlot(o: &mut Opt, function: &Function, inst: Inst, object: Word, miss: Label, t0: Reg, t1: Reg, t2: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fields = o.fields
+  let entries = u32.wrappingToI32(fields.fieldCache)
+  let proto = run o.a.label()
+  let found = run o.a.label()
+  let r = run refIn(&mut o, object, Reg.R11)
+  run o.a.load(Width.W64, t0, Mem.at(r, u32.wrappingToI32(fields.objectShape)))
+  run o.a.load(Width.W64, t0, Mem.at(t0, u32.wrappingToI32(fields.shapeVersion)))
+  // t1 = the site (the operand's address), t2 = its entry less the cache's offset.
+  run codeInto(&mut o, &function, inst, t1)
+  run o.a.lea(Width.W64, t1, Mem.at(t1, u32.wrappingToI32(inst.pc + 1)))
+  run o.a.mov(Width.W64, t2, t1)
+  run o.a.aluImm(Alu.And, Width.W32, t2, 4095)
+  run o.a.imulImm(Width.W64, t2, t2, u32.wrappingToI32(fields.entryStride))
+  run o.a.alu(Alu.Add, Width.W64, t2, Reg.R13)
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t1, Mem.at(t2, entries + u32.wrappingToI32(fields.entrySite)))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(t2, entries + u32.wrappingToI32(fields.entryKey)))
+  run o.a.mov(Width.W64, t1, Reg.R11)
+  run o.a.shiftImm(Shift.Shr, Width.W64, t1, 16)
+  run o.a.alu(Alu.Cmp, Width.W64, t1, t0)
+  run o.a.jcc(Cond.NotEqual, proto)
+  run o.a.aluImm(Alu.And, Width.W32, Reg.R11, 65535)
+  run o.a.shiftImm(Shift.Shl, Width.W64, Reg.R11, 4)
+  let own = run refIn(&mut o, object, t1)
+  run o.a.load(Width.W64, t1, Mem.at(own, u32.wrappingToI32(fields.objectSlots)))
+  run o.a.alu(Alu.Add, Width.W64, Reg.R11, t1)
+  run o.a.jmp(found)
+  o.a.bind(proto)
+  let held = run refIn(&mut o, object, t1)
+  run o.a.test8MemImm(Mem.at(held, u32.wrappingToI32(fields.objectFlags)), u32.wrappingToU8(fields.exotic))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.movImm64(t1, fields.protoKey)
+  run o.a.alu(Alu.Or, Width.W64, t0, t1)
+  run o.a.alu(Alu.Cmp, Width.W64, Reg.R11, t0)
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.load(Width.W64, t1, Mem.at(t2, entries + u32.wrappingToI32(fields.entryEpoch)))
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t1, Mem.at(Reg.R13, u32.wrappingToI32(fields.shapeEpoch)))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(t2, entries + u32.wrappingToI32(fields.entryHolder)))
+  run o.a.load(Width.W64, t1, Mem.at(t2, entries + u32.wrappingToI32(fields.entryHolderIndex)))
+  run o.a.shiftImm(Shift.Shl, Width.W64, t1, 4)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, u32.wrappingToI32(fields.objectSlots)))
+  run o.a.alu(Alu.Add, Width.W64, Reg.R11, t1)
+  o.a.bind(found)
+}
+
+/// How a template names an atom: by its link table symbol (the register backend) or by its
+/// number (the slot backend, which has no link table).
+pub struct AtomRef { pub symbol: bool, pub value: u32 }
+impl Copy for AtomRef {}
+/// What a probe that answers writes back for the code of its site, as the interpreter's
+/// refill does, so that the site's own inline tests (and baseline code of the same site) find
+/// the receiver's shape next time: the site cache entry of a cached site (REFILL_CACHED,
+/// `site` holding the site's operand address, code + pc + 1), or the inline key of a keyed
+/// site (REFILL_KEYED, `site` holding the key's address, code + pc + 5). `site`, `t3` and `t4`
+/// are scratch registers the probe may change.
+pub const REFILL_CACHED: u8 = 1
+pub const REFILL_KEYED: u8 = 2
+pub struct Refill { pub kind: u8, pub site: Reg, pub t3: Reg, pub t4: Reg }
+impl Copy for Refill {}
+/// r11 = the address of the slot an ordinary object's read of the atom finds as
+/// js_vm_property_ops.refillFieldCached and refillFieldKey answer it (G2): a cached site's
+/// spare entry first (spareSlot); then the runtime's polyFields table, the object's own slot
+/// (POLY_OWN) or a prototype's (POLY_PROTO, while the entry's epoch is the runtime's), with the
+/// site refilled as they refill it (`refill`);
+/// anything else jumps to `miss` (an exotic object, another entry, an absent property, a
+/// getter). `object` holds the object (kept); r13 is the runtime. Clobbers t1, t2 and the
+/// refill's registers. The slot backend's general reads call it too.
+pub effect fn polyProbe(a: &mut Assembler, f: &FieldLayout, object: Reg, atom: AtomRef, t1: Reg, t2: Reg, refill: Refill, miss: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let proto = run a.label()
+  let slot = run a.label()
+  let found = run a.label()
+  run a.test8MemImm(Mem.at(object, u32.wrappingToI32(f.objectFlags)), u32.wrappingToU8(f.exotic))
+  run a.jcc(Cond.NotEqual, miss)
+  run a.load(Width.W64, t2, Mem.at(object, u32.wrappingToI32(f.objectShape)))
+  run a.load(Width.W64, t2, Mem.at(t2, u32.wrappingToI32(f.shapeVersion)))
+  if refill.kind == REFILL_CACHED { run spareSlot(&mut a, &f, object, t1, t2, refill, found) }
+  // The entry: runtime + polyFields + stride * ((version ^ atom << shift) * multiplier >> shift).
+  if atom.symbol { run a.movSymbol(Reg.R11, atom.value) } else { run a.movImm32(Reg.R11, atom.value) }
+  run a.shiftImm(Shift.Shl, Width.W64, Reg.R11, u32.wrappingToU8(f.polyAtomShift))
+  run a.alu(Alu.Xor, Width.W64, Reg.R11, t2)
+  run a.movImm64(t1, f.polyMultiplier)
+  run a.imul(Width.W64, Reg.R11, t1)
+  run a.shiftImm(Shift.Shr, Width.W64, Reg.R11, u32.wrappingToU8(f.polyShift))
+  run a.imulImm(Width.W64, Reg.R11, Reg.R11, u32.wrappingToI32(f.polyStride))
+  run a.lea(Width.W64, Reg.R11, Mem.indexed(Reg.R13, Reg.R11, Scale.One, u32.wrappingToI32(f.polyFields)))
+  run a.aluLoad(Alu.Cmp, Width.W64, t2, Mem.at(Reg.R11, u32.wrappingToI32(f.polyVersion)))
+  run a.jcc(Cond.NotEqual, miss)
+  let atomAt = Mem.at(Reg.R11, u32.wrappingToI32(f.polyAtom))
+  if atom.symbol { run a.aluStoreSymbol(Alu.Cmp, Width.W32, atomAt, atom.value) } else { run a.aluStoreImm(Alu.Cmp, Width.W32, atomAt, u32.wrappingToI32(atom.value)) }
+  run a.jcc(Cond.NotEqual, miss)
+  // An ordinary receiver's answer (no class above the kind's low byte).
+  run a.load(Width.W32, t1, Mem.at(Reg.R11, u32.wrappingToI32(f.polyKind)))
+  run a.aluImm(Alu.Cmp, Width.W32, t1, 255)
+  run a.jcc(Cond.Above, miss)
+  run a.aluImm(Alu.And, Width.W32, t1, u32.wrappingToI32(f.polyAnswer))
+  run a.load(Width.W64, t2, Mem.at(Reg.R11, u32.wrappingToI32(f.polyStamp)))
+  run a.aluImm(Alu.Cmp, Width.W32, t1, u32.wrappingToI32(f.polyOwn))
+  run a.jcc(Cond.NotEqual, proto)
+  // An own slot: the key version << 16 | slot, in the inline key or the site's entry.
+  if refill.kind != 0 {
+    run a.load(Width.W64, t1, Mem.at(Reg.R11, u32.wrappingToI32(f.polyVersion)))
+    run a.shiftImm(Shift.Shl, Width.W64, t1, 16)
+    run a.mov(Width.W32, refill.t3, t2)
+    run a.aluImm(Alu.And, Width.W32, refill.t3, 65535)
+    run a.alu(Alu.Or, Width.W64, t1, refill.t3)
+    if refill.kind == REFILL_KEYED { run a.store(Width.W64, Mem.at(refill.site, 0), t1) }
+    else {
+      run entryFor(&mut a, &f, refill)
+      let e = refill.t4
+      let fc = u32.wrappingToI32(f.fieldCache)
+      run a.store(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryKey)), t1)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryProtoKey)), 0)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryMidKey)), 0)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryFarKey)), 0)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryEpoch)), 0)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryHolder)), 0)
+      run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryHolderIndex)), 0)
+    }
+  }
+  run a.load(Width.W64, Reg.R11, Mem.at(object, u32.wrappingToI32(f.objectSlots)))
+  run a.jmp(slot)
+  a.bind(proto)
+  run a.aluImm(Alu.Cmp, Width.W32, t1, u32.wrappingToI32(f.polyProto))
+  run a.jcc(Cond.NotEqual, miss)
+  run a.mov(Width.W64, t1, t2)
+  run a.shiftImm(Shift.Shr, Width.W64, t1, 16)
+  run a.aluLoad(Alu.Cmp, Width.W64, t1, Mem.at(Reg.R13, u32.wrappingToI32(f.shapeEpoch)))
+  run a.jcc(Cond.NotEqual, miss)
+  run a.aluImm(Alu.And, Width.W32, t2, 65535)
+  if refill.kind == REFILL_CACHED {
+    // A prototype's slot: the key FIELD_PROTO_KEY | version << 16, the epoch, the holder
+    // and its slot (a keyed site's refill writes nothing for one).
+    let high = u64.shiftLeft(f.protoKey, 16)
+    if u64.bitAnd(high, 0xffffffff) != 0 { Intrinsic.trap("x64_opt_objects: a prototype key with bits in its low word") }
+    run entryFor(&mut a, &f, refill)
+    let e = refill.t4
+    let fc = u32.wrappingToI32(f.fieldCache)
+    let key = Mem.at(e, fc + u32.wrappingToI32(f.entryKey))
+    run a.load(Width.W64, refill.t3, Mem.at(Reg.R11, u32.wrappingToI32(f.polyVersion)))
+    run a.shiftImm(Shift.Shl, Width.W64, refill.t3, 16)
+    run a.store(Width.W64, key, refill.t3)
+    run a.aluStoreImm(Alu.Or, Width.W32, Mem.at(e, fc + u32.wrappingToI32(f.entryKey) + 4), u32.wrappingToI32(u64.wrappingToU32(u64.shiftRight(high, 32))))
+    run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryProtoKey)), 0)
+    run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryMidKey)), 0)
+    run a.storeImm(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryFarKey)), 0)
+    run a.store(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryEpoch)), t1)
+    run a.load(Width.W64, refill.t3, Mem.at(Reg.R11, u32.wrappingToI32(f.polyHolder)))
+    run a.store(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryHolder)), refill.t3)
+    run a.store(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entryHolderIndex)), t2)
+  }
+  run a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, u32.wrappingToI32(f.polyHolder)))
+  run a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, u32.wrappingToI32(f.objectSlots)))
+  a.bind(slot)
+  run a.aluImm(Alu.And, Width.W32, t2, 65535)
+  run a.shiftImm(Shift.Shl, Width.W64, t2, 4)
+  run a.alu(Alu.Add, Width.W64, Reg.R11, t2)
+  a.bind(found)
+}
+/// The cached site's spare entry first, as js_vm_property_ops.refillFieldCached reads it before
+/// polyFields: when it is the site's and names the object's version (t2), r11 = the slot it
+/// names (its own, or a prototype's while the entry's epoch is the runtime's) and a jump to
+/// `found`, with nothing refilled; else on. Clobbers t1, refill.t3 and refill.t4.
+effect fn spareSlot(a: &mut Assembler, f: &FieldLayout, object: Reg, t1: Reg, t2: Reg, refill: Refill, found: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let fc = u32.wrappingToI32(f.fieldCache)
+  let e = refill.t4
+  let other = run a.label()
+  let on = run a.label()
+  run a.mov(Width.W64, e, refill.site)
+  run a.aluImm(Alu.And, Width.W32, e, 4095)
+  run a.aluImm(Alu.Xor, Width.W32, e, u32.wrappingToI32(f.fieldSpare))
+  run a.imulImm(Width.W64, e, e, u32.wrappingToI32(f.entryStride))
+  run a.alu(Alu.Add, Width.W64, e, Reg.R13)
+  run a.aluLoad(Alu.Cmp, Width.W64, refill.site, Mem.at(e, fc + u32.wrappingToI32(f.entrySite)))
+  run a.jcc(Cond.NotEqual, on)
+  run a.load(Width.W64, refill.t3, Mem.at(e, fc + u32.wrappingToI32(f.entryKey)))
+  run a.mov(Width.W64, t1, refill.t3)
+  run a.shiftImm(Shift.Shr, Width.W64, t1, 16)
+  run a.alu(Alu.Cmp, Width.W64, t1, t2)
+  run a.jcc(Cond.NotEqual, other)
+  run a.aluImm(Alu.And, Width.W32, refill.t3, 65535)
+  run a.shiftImm(Shift.Shl, Width.W64, refill.t3, 4)
+  run a.load(Width.W64, Reg.R11, Mem.at(object, u32.wrappingToI32(f.objectSlots)))
+  run a.alu(Alu.Add, Width.W64, Reg.R11, refill.t3)
+  run a.jmp(found)
+  a.bind(other)
+  // A prototype's: the key's version part is the prototype key's with the object's version.
+  run a.movImm64(Reg.R11, f.protoKey)
+  run a.alu(Alu.Or, Width.W64, Reg.R11, t2)
+  run a.alu(Alu.Cmp, Width.W64, t1, Reg.R11)
+  run a.jcc(Cond.NotEqual, on)
+  run a.load(Width.W64, Reg.R11, Mem.at(e, fc + u32.wrappingToI32(f.entryEpoch)))
+  run a.aluLoad(Alu.Cmp, Width.W64, Reg.R11, Mem.at(Reg.R13, u32.wrappingToI32(f.shapeEpoch)))
+  run a.jcc(Cond.NotEqual, on)
+  run a.load(Width.W64, refill.t3, Mem.at(e, fc + u32.wrappingToI32(f.entryHolderIndex)))
+  run a.shiftImm(Shift.Shl, Width.W64, refill.t3, 4)
+  run a.load(Width.W64, Reg.R11, Mem.at(e, fc + u32.wrappingToI32(f.entryHolder)))
+  run a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, u32.wrappingToI32(f.objectSlots)))
+  run a.alu(Alu.Add, Width.W64, Reg.R11, refill.t3)
+  run a.jmp(found)
+  a.bind(on)
+}
+/// refill.t4 = the runtime + the offset of the site cache slot of the site at refill.site,
+/// less the cache's own offset, the site's entry to be written there: the entry the slot
+/// holds moves to its spare first when it is the site's own, as
+/// js_vm_property_ops.refillFieldCached moves it; another site's is overwritten. Clobbers
+/// refill.site and refill.t3.
+effect fn entryFor(a: &mut Assembler, f: &FieldLayout, refill: Refill) -> () ! OutOfMemoryError ? &mut Allocator {
+  let e = refill.t4
+  let site = refill.site
+  let fc = u32.wrappingToI32(f.fieldCache)
+  let fresh = run a.label()
+  let written = run a.label()
+  run a.mov(Width.W64, e, site)
+  run a.aluImm(Alu.And, Width.W32, e, 4095)
+  run a.imulImm(Width.W64, e, e, u32.wrappingToI32(f.entryStride))
+  run a.alu(Alu.Add, Width.W64, e, Reg.R13)
+  run a.aluLoad(Alu.Cmp, Width.W64, site, Mem.at(e, fc + u32.wrappingToI32(f.entrySite)))
+  run a.jcc(Cond.NotEqual, fresh)
+  run a.aluImm(Alu.And, Width.W32, site, 4095)
+  run a.aluImm(Alu.Xor, Width.W32, site, u32.wrappingToI32(f.fieldSpare))
+  run a.imulImm(Width.W64, site, site, u32.wrappingToI32(f.entryStride))
+  run a.alu(Alu.Add, Width.W64, site, Reg.R13)
+  let mut w: u32 = 0
+  while w < f.entryStride {
+    run a.load(Width.W64, refill.t3, Mem.at(e, fc + u32.wrappingToI32(w)))
+    run a.store(Width.W64, Mem.at(site, fc + u32.wrappingToI32(w)), refill.t3)
+    w = w + 8
+  }
+  run a.jmp(written)
+  a.bind(fresh)
+  run a.store(Width.W64, Mem.at(e, fc + u32.wrappingToI32(f.entrySite)), site)
+  a.bind(written)
+}
+
+// ---- field stores ----
+
+/// `put.field r, v` in the form its site has: the slot by one key or by the shapes the site
+/// recorded (a miss exits), or an add in place along the memo entry its inline key names and
+/// then the slot its inline key names, with the helper behind them. The store is counted.
+effect fn putField(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let fields = o.fields
+  let form = writeForm(&o.shapes, index)
+  let fact = o.shapes.fact(index)
+  let t0 = o.places.temp(index, 0)
+  let t1 = o.places.temp(index, 1)
+  let t2 = o.places.temp(index, 2)
+  let object = o.place(&function, inst.a).w0
+  let done = run o.a.label()
+  if form == WRITE_KEYED {
+    let key = o.shapes.key(index)
+    run load64(&mut o, t2, object)
+    if (fact & FACT_SHAPE) == 0 {
+      run o.stress(inst.exit)
+      let version = run o.versionSymbol(u64.shiftRight(key, 16))
+      run o.a.load(Width.W64, t0, Mem.at(t2, u32.wrappingToI32(fields.objectShape)))
+      run o.a.aluStoreSymbol(Alu.Cmp, Width.W64, Mem.at(t0, u32.wrappingToI32(fields.shapeVersion)), version)
+      let exit = run o.deopt(inst.exit)
+      run o.a.jcc(Cond.NotEqual, exit)
+    }
+    run o.a.load(Width.W64, t2, Mem.at(t2, u32.wrappingToI32(fields.objectSlots)))
+    run counted(&mut o, &function, inst, t2, u64.wrappingToI32(u64.bitAnd(key, 65535)) * 16, done)
+    o.a.bind(done)
+    return ()
+  }
+  if form == WRITE_SITE {
+    // A site that stored to several shapes: each in turn.
+    let site = o.shapes.sites.get(u32.toUsize(o.shapes.read(index) - 1))
+    run o.stress(inst.exit)
+    let miss = run o.deopt(inst.exit)
+    run siteSlot(&mut o, object, &site, fact, miss, t0, t1, t2)
+    run o.a.mov(Width.W64, t2, Reg.R11)
+    run counted(&mut o, &function, inst, t2, 0, done)
+    o.a.bind(done)
+    return ()
+  }
+  let slow = run o.a.label()
+  let add = o.shapes.add(index)
+  let atom = o.shapes.atom(index)
+  if add != 0 && atom != 0 && u64.wrappingToU32(u64.shiftRight(add, 32)) == fields.addKey {
+    // The add the site's inline key names, in place; anything else takes the general way.
+    let general = run o.a.label()
+    let memo = u64.wrappingToU32(add) & (fields.memoEntries - 1)
+    run addInPlace(&mut o, &function, inst, memo, atom, general)
+    run o.a.jmp(done)
+    o.a.bind(general)
+  }
+  run fieldSlot(&mut o, &function, inst, object, slow, t0, t1, t2)
+  run o.a.mov(Width.W64, t2, Reg.R11)
+  run counted(&mut o, &function, inst, t2, 0, done)
+  o.a.bind(done)
+  run o.later(slow, done, 0, LATER_WRITE, 0)
+}
+/// +1 on the value at `value` when it is a heap reference (its tag word read into `t0`, its
+/// payload into `t1` when they are not in registers).
+effect fn retain(o: &mut Opt, value: Place, t0: Reg, t1: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value.tag == TAG_UNKNOWN {
+    let plain = run o.a.label()
+    let tag = run refIn(&mut o, value.w0, t0)
+    run o.heapTest(tag, plain)
+    let payload = run refIn(&mut o, value.w1, t1)
+    run o.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(payload, 0), 1)
+    o.a.bind(plain)
+  } else if heapTag(&o, value.tag) {
+    let payload = run refIn(&mut o, value.w1, t1)
+    run o.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(payload, 0), 1)
+  }
+}
+/// The counted store of the value of `inst` (a `put.field`, the instruction being lowered)
+/// into the slot at [base + disp]: +1 on the value when it is a heap reference, then the old
+/// value's words into the first two temporaries, the new ones in place, and -1 on the old
+/// value when it is a heap reference; a count that reaches zero goes to jitDisplaced out of
+/// line (LATER_DISPLACED), which comes back to `done`. `base` is the third temporary.
+effect fn counted(o: &mut Opt, function: &Function, inst: Inst, base: Reg, disp: i32, done: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let t0 = o.places.temp(o.cursor, 0)
+  let t1 = o.places.temp(o.cursor, 1)
+  let value = o.place(&function, inst.b)
+  // Retained before the old value goes, in case the two are one.
+  run retain(&mut o, value, t0, t1)
+  run o.a.load(Width.W64, t0, Mem.at(base, disp))
+  run o.a.load(Width.W64, t1, Mem.at(base, disp + 8))
+  run storeWord(&mut o, value.w0, Mem.at(base, disp))
+  run storeWord(&mut o, value.w1, Mem.at(base, disp + 8))
+  run o.heapTest(t0, done)
+  let last = run o.a.label()
+  run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(t1, 0), 1)
+  run o.a.jcc(Cond.Equal, last)
+  run o.later(last, done, 0, LATER_DISPLACED, 0)
+}
+/// `put.field` of `inst` as an add along memo entry `memo` of `atom` (js_vm_property_ops
+/// writeFieldAddFast as swapAdd makes it): the object adds in place, the entry is still that
+/// add from the object's shape with its prototype chain unchanged since it held (the epoch
+/// test of js_shapes.verifiedAddAtFast), the slots have room, and the old shape keeps another
+/// owner while the target has one. Then the target takes a count from the old shape and the
+/// value is the new last slot, counted. Anything else jumps to `miss` with nothing changed.
+effect fn addInPlace(o: &mut Opt, function: &Function, inst: Inst, memo: u32, atom: u32, miss: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let f = o.fields
+  let t0 = o.places.temp(o.cursor, 0)
+  let t1 = o.places.temp(o.cursor, 1)
+  let t2 = o.places.temp(o.cursor, 2)
+  let t3 = o.places.temp(o.cursor, 3)
+  let object = o.place(&function, inst.a).w0
+  run load64(&mut o, Reg.R11, object)
+  run o.a.loadZero16(t0, Mem.at(Reg.R11, u32.wrappingToI32(f.objectClass)))
+  run o.a.aluImm(Alu.Cmp, Width.W32, t0, u32.wrappingToI32(f.plainClass))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.loadZero8(t0, Mem.at(Reg.R11, u32.wrappingToI32(f.objectFlags)))
+  run o.a.aluImm(Alu.And, Width.W32, t0, u32.wrappingToI32(f.addFlags))
+  run o.a.aluImm(Alu.Cmp, Width.W32, t0, u32.wrappingToI32(f.extensibleFlag))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.test8MemImm(Mem.at(Reg.R11, u32.wrappingToI32(f.objectRoles)), u32.wrappingToU8(f.prototypeRole))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.load(Width.W64, t1, Mem.at(Reg.R11, u32.wrappingToI32(f.objectShape)))
+  // t2 = the memo entry. Shape versions are never reused, so the base version names the
+  // entry's base shape.
+  let entry = run o.memoSymbol(memo, atom, u32.toUsize(f.transitions + memo * f.transitionStride))
+  let atomSymbol = run o.atomSymbol(atom)
+  run o.a.movSymbol(t2, entry)
+  run o.a.alu(Alu.Add, Width.W64, t2, Reg.R13)
+  run o.a.load(Width.W64, t0, Mem.at(t1, u32.wrappingToI32(f.shapeVersion)))
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t0, Mem.at(t2, u32.wrappingToI32(f.transitionVersion)))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.aluStoreSymbol(Alu.Cmp, Width.W32, Mem.at(t2, u32.wrappingToI32(f.transitionAtom)), atomSymbol)
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.cmp8MemImm(Mem.at(t2, u32.wrappingToI32(f.transitionFlags)), u32.wrappingToU8(f.plainAdd))
+  run o.a.jcc(Cond.NotEqual, miss)
+  // The entry's prototype chain held at the current epoch (js_shapes.verifiedAddAtFast).
+  run o.a.load(Width.W64, t0, Mem.at(Reg.R13, u32.wrappingToI32(f.shapeEpoch)))
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t0, Mem.at(t2, u32.wrappingToI32(f.transitionEpoch)))
+  run o.a.jcc(Cond.NotEqual, miss)
+  run o.a.load(Width.W64, t3, Mem.at(t2, u32.wrappingToI32(f.transitionTarget)))
+  run o.a.test(Width.W64, t3, t3)
+  run o.a.jcc(Cond.Equal, miss)
+  run o.a.load(Width.W32, t0, Mem.at(Reg.R11, u32.wrappingToI32(f.slotCount)))
+  run o.a.load(Width.W32, t2, Mem.at(Reg.R11, u32.wrappingToI32(f.slotMeta)))
+  run o.a.aluImm(Alu.And, Width.W32, t2, u32.wrappingToI32(f.capacityMask))
+  run o.a.alu(Alu.Cmp, Width.W32, t0, t2)
+  run o.a.jcc(Cond.AboveOrEqual, miss)
+  let count = u32.wrappingToI32(f.referenceCount)
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(t1, count), 1)
+  run o.a.jcc(Cond.LessOrEqual, miss)
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(t3, count), 0)
+  run o.a.jcc(Cond.Equal, miss)
+  run o.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(t3, count), 1)
+  run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(t1, count), 1)
+  run o.a.store(Width.W64, Mem.at(Reg.R11, u32.wrappingToI32(f.objectShape)), t3)
+  run o.a.load(Width.W64, t2, Mem.at(Reg.R11, u32.wrappingToI32(f.objectSlots)))
+  run o.a.lea(Width.W32, t1, Mem.at(t0, 1))
+  run o.a.store(Width.W32, Mem.at(Reg.R11, u32.wrappingToI32(f.slotCount)), t1)
+  run o.a.shiftImm(Shift.Shl, Width.W64, t0, 4)
+  run o.a.alu(Alu.Add, Width.W64, t2, t0)
+  // The new slot held nothing a count needs dropping for: the value goes in with its own.
+  let value = o.place(&function, inst.b)
+  run retain(&mut o, value, t0, t1)
+  run storeWord(&mut o, value.w0, Mem.at(t2, 0))
+  run storeWord(&mut o, value.w1, Mem.at(t2, 8))
+}
+
+// ---- tests ----
+
+/// The flags of `tag.is a, k` (flagged): Equal when it holds, or BelowOrEqual for undefined
+/// and null as neighbours. A tag the code knows decides it.
+effect fn tagFlags(o: &mut Opt, function: &Function, inst: Inst, at: u32) -> Cond ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let value = o.placeAt(&function, inst.a, at)
+  let k = inst.k & 7
+  if value.tag != TAG_UNKNOWN {
+    let mut holds = false
+    if (k & 1) != 0 && value.tag == 3 { holds = true }
+    if (k & 2) != 0 && value.tag == 2 { holds = true }
+    if (k & 4) != 0 && value.tag == 4 { holds = true }
+    run o.a.alu(Alu.Xor, Width.W32, Reg.R11, Reg.R11)
+    if holds { run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 0) } else { run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 1) }
+    return Cond.Equal
+  }
+  if k == 3 {
+    // Undefined and null are neighbours: one unsigned compare of the tag less the lower.
+    let mut low = layout.null()
+    if layout.undefined() < low { low = layout.undefined() }
+    run tagInto(&mut o, Reg.R11, value.w0)
+    run o.a.aluImm(Alu.Sub, Width.W32, Reg.R11, u32.wrappingToI32(low))
+    run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 1)
+    return Cond.BelowOrEqual
+  }
+  let mut tag = layout.undefined()
+  if k == 2 { tag = layout.null() }
+  if k == 4 { tag = layout.uninitialized() }
+  run numbers.tagCompare(&mut o, value.w0, tag)
+  return Cond.Equal
+}
+/// `tag.is a, k` as a bool: whether a is undefined (k bit 0), null (bit 1) or uninitialized
+/// (bit 2).
+effect fn tagIs(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let value = o.place(&function, inst.a)
+  let target = o.target(inst.result)
+  let t0 = o.places.temp(o.cursor, 0)
+  let mut tags = List<u32>.make()
+  if (inst.k & 1) != 0 { run tags.append(layout.undefined()) }
+  if (inst.k & 2) != 0 { run tags.append(layout.null()) }
+  if (inst.k & 4) != 0 { run tags.append(layout.uninitialized()) }
+  run tagInto(&mut o, t0, value.w0)
+  let done = run o.a.label()
+  run o.a.movImm32(target, 1)
+  let mut n: usize = 0
+  while n < tags.length() {
+    run o.a.aluImm(Alu.Cmp, Width.W32, t0, u32.wrappingToI32(tags.get(n)))
+    run o.a.jcc(Cond.Equal, done)
+    n = n + 1
+  }
+  run o.a.movImm32(target, 0)
+  o.a.bind(done)
+  run o.finish(inst.result, target)
+}
+/// The flags of `is.null a` (an `optref`): Equal when it is null.
+effect fn nullFlags(o: &mut Opt, function: &Function, inst: Inst, at: u32) -> Cond ! OutOfMemoryError ? &mut Allocator {
+  let w = o.placeAt(&function, inst.a, at).w0
+  if w.kind == WORD_GPR { let r = x64_moves.gprOf(w.reg) run o.a.test(Width.W64, r, r) return Cond.Equal }
+  if w.kind == WORD_CONST {
+    run o.a.alu(Alu.Xor, Width.W32, Reg.R11, Reg.R11)
+    if w.value != 0 { run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 1) }
+    return Cond.Equal
+  }
+  run o.a.aluStoreImm(Alu.Cmp, Width.W64, Mem.at(Reg.Rsp, w.disp), 0)
+  return Cond.Equal
+}
+/// `to.optref a`: exits unless a is an Object or null; its pointer, or 0 for null.
+effect fn toOptRef(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let value = o.place(&function, inst.a)
+  let target = o.target(inst.result)
+  if value.tag != TAG_UNKNOWN {
+    if value.tag == 2 { run o.a.alu(Alu.Xor, Width.W32, target, target) run o.finish(inst.result, target) return () }
+    if value.tag != -1 { let exit = run o.deopt(inst.exit) run o.a.jmp(exit) return () }
+    run load64(&mut o, target, value.w1)
+    run o.finish(inst.result, target)
+    return ()
+  }
+  run o.stress(inst.exit)
+  let exit = run o.deopt(inst.exit)
+  let object = run o.a.label()
+  let done = run o.a.label()
+  run numbers.tagCompare(&mut o, value.w0, layout.object())
+  run o.a.jcc(Cond.Equal, object)
+  run numbers.tagCompare(&mut o, value.w0, layout.null())
+  run o.a.jcc(Cond.NotEqual, exit)
+  run o.a.alu(Alu.Xor, Width.W32, target, target)
+  run o.a.jmp(done)
+  o.a.bind(object)
+  run load64(&mut o, target, value.w1)
+  o.a.bind(done)
+  run o.finish(inst.result, target)
+}
+/// `box.optref a`: the `value` of the `optref` a, null for 0. The payload goes first: the
+/// tag word's register may be a's, which the test reads last.
+effect fn boxOptRef(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let v = inst.result
+  let at = o.places.order.pos(o.cursor) + 1
+  let stored = o.places.storedAtDef.get(u32.toUsize(v))
+  let pointer = o.place(&function, inst.a).w0
+  let w0 = o.places.wordAt(v, 0, at)
+  let w1 = o.places.wordAt(v, 1, at)
+  let mut payload = Reg.R11
+  if w1.kind == WORD_GPR { payload = x64_moves.gprOf(w1.reg) }
+  run load64(&mut o, payload, pointer)
+  if w1.kind != WORD_GPR { run o.a.store(Width.W64, Mem.at(Reg.Rsp, w1.disp), payload) }
+  else if stored { let home = o.places.homeWord(v, 1) run o.a.store(Width.W64, Mem.at(Reg.Rsp, home.disp), payload) }
+  run o.a.test(Width.W64, payload, payload)
+  let mut tag = Reg.R11
+  if w0.kind == WORD_GPR { tag = x64_moves.gprOf(w0.reg) }
+  let done = run o.a.label()
+  run o.a.movImm64(tag, layout.tagWord(layout.object()))
+  run o.a.jcc(Cond.NotEqual, done)
+  run o.a.movImm64(tag, layout.tagWord(layout.null()))
+  o.a.bind(done)
+  if w0.kind != WORD_GPR { run o.a.store(Width.W64, Mem.at(Reg.Rsp, w0.disp), tag) }
+  else if stored { let home = o.places.homeWord(v, 0) run o.a.store(Width.W64, Mem.at(Reg.Rsp, home.disp), tag) }
+}
+
+/// `check.callee r, k`: exits unless r is inline target k's callee: for an exact target its
+/// one closure (by address), else a bytecode closure whose FunctionBytecode cell is the
+/// target's. No code when the known read before it proved the callee (FACT_KNOWN, F5).
+effect fn checkCallee(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  if (o.shapes.fact(o.cursor) & FACT_KNOWN) != 0 { return () }
+  let k = i32.wrappingToU32(inst.k)
+  let f = o.fr.plan.f
+  let t0 = o.places.temp(o.cursor, 0)
+  let w = o.place(&function, inst.a).w0
+  run o.stress(inst.exit)
+  let exit = run o.deopt(inst.exit)
+  if exact(&function, k) {
+    let closure = run o.closureSymbol(&function, k)
+    run o.a.movSymbol(t0, closure)
+    if w.kind == WORD_GPR { run o.a.alu(Alu.Cmp, Width.W64, t0, x64_moves.gprOf(w.reg)) }
+    else { run o.a.aluLoad(Alu.Cmp, Width.W64, t0, Mem.at(Reg.Rsp, w.disp)) }
+    run o.a.jcc(Cond.NotEqual, exit)
+    return ()
+  }
+  let object = run refIn(&mut o, w, Reg.R11)
+  run o.a.loadZero16(t0, Mem.at(object, signed(f.objectClass)))
+  run o.a.aluImm(Alu.Cmp, Width.W32, t0, signed(f.bytecodeClass))
+  run o.a.jcc(Cond.NotEqual, exit)
+  let cell = run o.cellSymbol(&function, k)
+  run o.a.movSymbol(t0, cell)
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t0, Mem.at(object, signed(f.closureBytecode)))
+  run o.a.jcc(Cond.NotEqual, exit)
+}
+/// The flags of `is.callee a, k` (at `index`, its operands where they are at `at`): Equal
+/// when a is inline target k's callee (an Object, then as checkCallee tests it).
+effect fn calleeFlags(o: &mut Opt, function: &Function, index: u32, at: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let test = function.inst(index)
+  let k = i32.wrappingToU32(test.k)
+  let f = o.fr.plan.f
+  let t0 = o.places.temp(index, 0)
+  let value = o.placeAt(&function, test.a, at)
+  let other = run o.a.label()
+  let mut pointer = value.w0
+  if value.words == 2 {
+    pointer = value.w1
+    if value.tag == TAG_UNKNOWN {
+      let object = o.settings.layout.object()
+      run numbers.tagCompare(&mut o, value.w0, object)
+      run o.a.jcc(Cond.NotEqual, other)
+    } else if value.tag != -1 {
+      // Never an Object: the flags say not equal.
+      run o.a.alu(Alu.Xor, Width.W32, Reg.R11, Reg.R11)
+      run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 1)
+      return ()
+    }
+  }
+  if exact(&function, k) {
+    let closure = run o.closureSymbol(&function, k)
+    run o.a.movSymbol(t0, closure)
+    let r = run refIn(&mut o, pointer, Reg.R11)
+    run o.a.alu(Alu.Cmp, Width.W64, t0, r)
+    o.a.bind(other)
+    return ()
+  }
+  let object = run refIn(&mut o, pointer, Reg.R11)
+  run o.a.loadZero16(t0, Mem.at(object, signed(f.objectClass)))
+  run o.a.aluImm(Alu.Cmp, Width.W32, t0, signed(f.bytecodeClass))
+  run o.a.jcc(Cond.NotEqual, other)
+  let cell = run o.cellSymbol(&function, k)
+  run o.a.movSymbol(t0, cell)
+  run o.a.aluLoad(Alu.Cmp, Width.W64, t0, Mem.at(object, signed(f.closureBytecode)))
+  o.a.bind(other)
+}
+
+// ---- variables ----
+
+/// `get.var k`: a cell of an exact inlined body's closure that owns its value for good, by
+/// its address (VAR_OWNED); else, as baseline code reads it, the closure's variable cell when
+/// it owns an initialized value; else the helper (a soft safepoint) for a borrowed value.
+effect fn getVar(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let f = o.fr.plan.f
+  let k = i32.wrappingToU32(inst.k & (VAR_OWNED - 1))
+  if (inst.k & VAR_OWNED) != 0 && inst.frame != 0 {
+    let cell = run o.variableSymbol(&function, inst.frame - 1, k)
+    run o.a.movSymbol(Reg.R11, cell)
+    run loadValue(&mut o, inst.result, Reg.R11, signed(f.refValue))
+    return ()
+  }
+  let slow = run o.a.label()
+  let back = run o.a.label()
+  if !variableInline(&o, inst.k) {
+    run o.a.jmp(slow)
+    run o.later(slow, back, 0, LATER_VARIABLE, 0)
+    o.a.bind(back)
+    return ()
+  }
+  if inst.frame == 0 { let own = o.fr.plan.sf(f.currentFunction + 8) run o.a.load(Width.W64, Reg.R11, own) }
+  else { let closure = run o.closureSymbol(&function, inst.frame - 1) run o.a.movSymbol(Reg.R11, closure) }
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, signed(f.closureVarRefs)))
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.R11, signed(f.boxHeader + k * 8)))
+  run o.a.test(Width.W64, Reg.R11, Reg.R11)
+  run o.a.jcc(Cond.Equal, slow)
+  run o.a.cmp8MemImm(Mem.at(Reg.R11, signed(f.refTag)), u32.wrappingToU8(f.refDetached))
+  run o.a.jcc(Cond.NotEqual, slow)
+  let uninitialized = o.settings.layout.uninitialized()
+  run o.a.cmp8MemImm(Mem.at(Reg.R11, signed(f.refValue + o.settings.layout.tagOffset)), u32.wrappingToU8(uninitialized))
+  run o.a.jcc(Cond.Equal, slow)
+  run loadValue(&mut o, inst.result, Reg.R11, signed(f.refValue))
+  o.a.bind(back)
+  run o.later(slow, back, 0, LATER_VARIABLE, 0)
+}
+
+// ---- equality ----
+
+/// A tag field the code knows, or one in a register.
+struct Tag { known: bool, value: u32, reg: Reg }
+impl Copy for Tag {}
+effect fn tagOf(o: &mut Opt, place: Place, reg: Reg) -> Tag ! OutOfMemoryError ? &mut Allocator {
+  if place.tag != TAG_UNKNOWN { return Tag { known: true, value: o.settings.layout.tagOf(place.tag), reg: reg } }
+  run tagInto(&mut o, reg, place.w0)
+  return Tag { known: false, value: 0, reg: reg }
+}
+/// Jumps to `to` unless the tag is `field`.
+effect fn unlessTag(o: &mut Opt, tag: Tag, field: u32, to: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  if tag.known { if tag.value != field { run o.a.jmp(to) } return () }
+  run o.a.aluImm(Alu.Cmp, Width.W32, tag.reg, u32.wrappingToI32(field))
+  run o.a.jcc(Cond.NotEqual, to)
+}
+/// The tag in its register (a known one loaded there).
+effect fn tagReg(o: &mut Opt, tag: Tag) -> Reg ! OutOfMemoryError ? &mut Allocator {
+  if tag.known { run o.a.movImm32(tag.reg, tag.value) }
+  return tag.reg
+}
+/// Compares dst with the payload of the value at `place` (`width` bits); `scratch` holds an
+/// argument cell's or a wide constant's payload.
+effect fn comparePayload(o: &mut Opt, width: Width, dst: Reg, place: Place, scratch: Reg) -> () ! OutOfMemoryError ? &mut Allocator {
+  let w = place.w1
+  if w.kind == WORD_GPR { run o.a.alu(Alu.Cmp, width, dst, x64_moves.gprOf(w.reg)) return () }
+  if w.kind == WORD_STACK { run o.a.aluLoad(Alu.Cmp, width, dst, Mem.at(Reg.Rsp, w.disp)) return () }
+  if w.kind == WORD_FRAME { run o.a.aluLoad(Alu.Cmp, width, dst, Mem.at(Reg.Rbp, w.disp)) return () }
+  if w.kind == WORD_CONST && (width == Width.W32 || w.value <= 2147483647) { run o.a.aluImm(Alu.Cmp, width, dst, u64.wrappingToI32(w.value)) return () }
+  if w.kind == WORD_ARGUMENT {
+    let argv = o.argv
+    run o.a.load(Width.W64, scratch, argv)
+    run o.a.aluLoad(Alu.Cmp, width, dst, Mem.at(scratch, w.disp))
+    return ()
+  }
+  run load64(&mut o, scratch, w)
+  run o.a.alu(Alu.Cmp, width, dst, scratch)
+}
+
+/// The flags of `equals a, b, k` (at `index`, operands where they are at `at`): Equal when
+/// `a === b` (k 1) or `a == b` (k 0) holds, answered in place where neither text nor a
+/// coercion is involved: two objects are equal when they are one; an object and anything of
+/// another kind are not (loosely, only null and undefined are answered, and not for the
+/// falsy kind of object); two int32s or two booleans are equal when their payloads are; null
+/// is null and undefined is undefined. Everything else goes to the helper (LATER_EQUALS, a
+/// soft safepoint), which exits when it would coerce. A tag the code knows (a constant, a
+/// box: a global ssa_consts folded) is not tested.
+effect fn equalsFlags(o: &mut Opt, function: &Function, index: u32, at: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let inst = function.inst(index)
+  let layout = o.settings.layout
+  let fields = o.fields
+  let strict = inst.k == 1
+  let a = o.placeAt(&function, inst.a, at)
+  let b = o.placeAt(&function, inst.b, at)
+  let t0 = o.places.temp(index, 0)
+  let t1 = o.places.temp(index, 1)
+  let general = run o.a.label()
+  let flagged = run o.a.label()
+  let answered = run o.a.label()
+  let helper = run o.a.label()
+  let yes = run o.a.label()
+  let no = run o.a.label()
+  let ta = run tagOf(&mut o, a, t0)
+  let tb = run tagOf(&mut o, b, t1)
+  // Two int32s first, the most common: their payloads' flags are the answer.
+  run unlessTag(&mut o, ta, layout.int(), general)
+  run unlessTag(&mut o, tb, layout.int(), general)
+  run load64(&mut o, Reg.R11, a.w1)
+  run comparePayload(&mut o, Width.W32, Reg.R11, b, t0)
+  run o.a.jmp(flagged)
+  o.a.bind(general)
+  let ra = run tagReg(&mut o, ta)
+  let rb = run tagReg(&mut o, tb)
+  let unlike = run o.a.label()
+  let other = run o.a.label()
+  let neither = run o.a.label()
+  let payloads = run o.a.label()
+  run o.a.aluImm(Alu.Cmp, Width.W32, ra, u32.wrappingToI32(layout.object()))
+  run o.a.jcc(Cond.NotEqual, unlike)
+  run load64(&mut o, Reg.R11, a.w1)
+  run o.a.aluImm(Alu.Cmp, Width.W32, rb, u32.wrappingToI32(layout.object()))
+  run o.a.jcc(Cond.NotEqual, other)
+  run comparePayload(&mut o, Width.W64, Reg.R11, b, ra)
+  run o.a.jcc(Cond.Equal, yes)
+  run o.a.jmp(no)
+  // The left one is no object.
+  o.a.bind(unlike)
+  run o.a.aluImm(Alu.Cmp, Width.W32, rb, u32.wrappingToI32(layout.object()))
+  run o.a.jcc(Cond.NotEqual, neither)
+  run load64(&mut o, Reg.R11, b.w1)
+  run o.a.mov(Width.W32, rb, ra)
+  // An object in r11 and the tag of what is none in rb.
+  o.a.bind(other)
+  if strict { run o.a.jmp(no) }
+  else {
+    let nullish = run o.a.label()
+    run o.a.aluImm(Alu.Cmp, Width.W32, rb, u32.wrappingToI32(layout.null()))
+    run o.a.jcc(Cond.Equal, nullish)
+    run o.a.aluImm(Alu.Cmp, Width.W32, rb, u32.wrappingToI32(layout.undefined()))
+    run o.a.jcc(Cond.NotEqual, helper)
+    o.a.bind(nullish)
+    run o.a.test8MemImm(Mem.at(Reg.R11, u32.wrappingToI32(fields.objectFlags)), u32.wrappingToU8(fields.falsy))
+    run o.a.jcc(Cond.NotEqual, helper)
+    run o.a.jmp(no)
+  }
+  // Neither is an object: of one kind, the payloads tell for int32s and booleans.
+  o.a.bind(neither)
+  run o.a.alu(Alu.Cmp, Width.W32, ra, rb)
+  run o.a.jcc(Cond.NotEqual, helper)
+  run o.a.aluImm(Alu.Cmp, Width.W32, ra, u32.wrappingToI32(layout.int()))
+  run o.a.jcc(Cond.Equal, payloads)
+  run o.a.aluImm(Alu.Cmp, Width.W32, ra, u32.wrappingToI32(layout.boolean()))
+  run o.a.jcc(Cond.Equal, payloads)
+  run o.a.aluImm(Alu.Cmp, Width.W32, ra, u32.wrappingToI32(layout.null()))
+  run o.a.jcc(Cond.Equal, yes)
+  run o.a.aluImm(Alu.Cmp, Width.W32, ra, u32.wrappingToI32(layout.undefined()))
+  run o.a.jcc(Cond.NotEqual, helper)
+  o.a.bind(yes)
+  run o.a.movImm32(Reg.R11, 1)
+  run o.a.jmp(answered)
+  o.a.bind(payloads)
+  run load64(&mut o, Reg.R11, a.w1)
+  run comparePayload(&mut o, Width.W32, Reg.R11, b, ra)
+  run o.a.jcc(Cond.Equal, yes)
+  o.a.bind(no)
+  run o.a.movImm32(Reg.R11, 0)
+  o.a.bind(answered)
+  run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 1)
+  o.a.bind(flagged)
+  // The helper, out of line, at the equals' own position.
+  let cursor = o.cursor
+  o.cursor = index
+  run o.later(helper, answered, 0, LATER_EQUALS, 0)
+  o.cursor = cursor
+}
+
+// ---- out of line ----
+
+/// An object template's out-of-line code (x64_opt.later), with the cursor at its instruction.
+pub effect fn out(o: &mut Opt, function: &Function, piece: Out) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = piece.inst
+  let inst = function.inst(index)
+  if piece.what == LATER_FUSED {
+    // The read's value to its place at the read's position, then the test's exit; a stress
+    // run's counter starts again, as at a stress stub.
+    let base = x64_moves.gprOf(piece.reg)
+    if o.settings.stress != 0 { run o.a.storeImm(Width.W32, Mem.at(Reg.R12, baseline_env.STRESS_OFFSET), u32.wrappingToI32(o.settings.stress)) }
+    o.cursor = index - 1
+    run loadValue(&mut o, function.inst(index - 1).result, base, piece.disp)
+    o.cursor = index
+    let exit = run o.deopt(inst.exit)
+    run o.a.jmp(exit)
+    return ()
+  }
+  if piece.what == LATER_DISPLACED {
+    let t0 = o.places.temp(index, 0)
+    let t1 = o.places.temp(index, 1)
+    run o.displaced(index, Word.gpr(t0), Word.gpr(t1))
+    run o.a.jmp(piece.back)
+    return ()
+  }
+  if piece.what == LATER_READ { run readSlow(&mut o, &function, inst, piece.back) return () }
+  // A helper call at a soft safepoint (x64_opt.softCall).
+  let across = run o.spillForHelper(&function, index)
+  let at = o.places.order.pos(index)
+  let mut cells: u32 = 0
+  let mut helper = helpers.GET_VAR
+  if piece.what == LATER_EQUALS {
+    // equals(env, left, right, strict) -> 0 or 1, 2 to decline.
+    let a = o.placeAt(&function, inst.a, at)
+    let b = o.placeAt(&function, inst.b, at)
+    run cellOf(&mut o, a, CELL_A)
+    run cellOf(&mut o, b, CELL_B)
+    run o.a.lea(Width.W64, Reg.Rsi, Mem.at(Reg.Rsp, CELL_A))
+    run o.a.lea(Width.W64, Reg.Rdx, Mem.at(Reg.Rsp, CELL_B))
+    run o.a.movImm32(Reg.Rcx, i32.wrappingToU32(inst.k))
+    cells = 2
+    helper = helpers.EQUALS
+  } else if piece.what == LATER_WRITE {
+    // put_field(env, frame, site, object, value) -> WRITE_STORED (1) when done.
+    let a = o.placeAt(&function, inst.a, at)
+    let b = o.placeAt(&function, inst.b, at)
+    run cellOf(&mut o, a, CELL_A)
+    run cellOf(&mut o, b, CELL_B)
+    run o.frameInto(&function, index, Reg.Rsi)
+    run o.a.movImm64(Reg.Rdx, u64.bitOr(u32.toU64(inst.pc), helpers.PUT_FIELD_RELEASE_LAST))
+    run o.a.lea(Width.W64, Reg.Rcx, Mem.at(Reg.Rsp, CELL_A))
+    run o.a.lea(Width.W64, Reg.R8, Mem.at(Reg.Rsp, CELL_B))
+    cells = 2
+    helper = helpers.PUT_FIELD
+  } else if piece.what == LATER_VARIABLE {
+    // get_var(env, frame, index | borrowed << 31, out) -> 1 when out holds the value.
+    run o.frameInto(&function, index, Reg.Rsi)
+    run o.a.movImm32(Reg.Rdx, u32.bitOr(i32.wrappingToU32(inst.k & (VAR_OWNED - 1)), 0x80000000))
+    run o.a.lea(Width.W64, Reg.Rcx, Mem.at(Reg.Rsp, CELL_OUT))
+  } else {
+    // atom_value(env, frame, site, out) -> 1 when out holds the owned string.
+    run o.frameInto(&function, index, Reg.Rsi)
+    run o.a.movImm32(Reg.Rdx, u32.bitOr(inst.pc, u32.shiftLeft(i32.wrappingToU32(inst.k), 31)))
+    run o.a.lea(Width.W64, Reg.Rcx, Mem.at(Reg.Rsp, CELL_OUT))
+    helper = helpers.ATOM_VALUE
+  }
+  run o.softCall(&function, index, &across, Target.Helper { index: helper }, cells)
+  let exit = run o.deopt(inst.exit)
+  let status = Mem.at(Reg.Rsp, o.areas.status)
+  if piece.what == LATER_EQUALS {
+    run o.a.load(Width.W32, Reg.R11, status)
+    run o.a.aluImm(Alu.Cmp, Width.W32, Reg.R11, 2)
+    run o.a.jcc(Cond.Equal, exit)
+    run o.a.jmp(piece.back)
+    return ()
+  }
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, status, 1)
+  run o.a.jcc(Cond.NotEqual, exit)
+  if piece.what == LATER_WRITE { run o.a.jmp(piece.back) return () }
+  if piece.what == LATER_ATOM {
+    // The owned string, adopted: the code holds it without a count (design 3.1).
+    let kept = run o.a.label()
+    run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, CELL_OUT))
+    run o.heapTest(Reg.R11, kept)
+    run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, CELL_OUT + 8))
+    run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, 0), 1)
+    run o.a.jcc(Cond.NotEqual, kept)
+    run o.displaced(index, Word.stack(CELL_OUT), Word.stack(CELL_OUT + 8))
+    o.a.bind(kept)
+  }
+  run loadValue(&mut o, inst.result, Reg.Rsp, CELL_OUT)
+  run o.a.jmp(piece.back)
+}
+/// Whether the polyFields probe goes before the helper at the field read `inst` (G2): in the
+/// function's own code. An inlined body's site is also its callee's own, whose baseline code
+/// runs wherever the callee is not inlined and reads the same site cache; the helper's slow
+/// path keeps that cache as the interpreter would.
+pub fn probes(inst: Inst) -> bool { return inst.frame == 0 }
+/// The read of a field site that missed its inline tests: in the function's own code, the
+/// runtime's polyFields entry for an ordinary object, the site refilled as the interpreter
+/// refills it (polyProbe); else get_field(env, frame, site, object, out) for a borrowed value,
+/// at a soft safepoint; an exit when it declines.
+effect fn readSlow(o: &mut Opt, function: &Function, inst: Inst, back: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let helper = run o.a.label()
+  let atom = o.shapes.atom(index)
+  let object = o.place(&function, inst.a)
+  if atom != 0 && probes(inst) {
+    let t0 = o.places.temp(index, 0)
+    let t1 = o.places.temp(index, 1)
+    let t2 = o.places.temp(index, 2)
+    let refill = Refill { kind: if (inst.k & 1) != 0 { REFILL_CACHED } else { REFILL_KEYED }, site: o.places.temp(index, 3), t3: o.places.temp(index, 4), t4: o.places.temp(index, 5) }
+    let symbol = run o.atomSymbol(atom)
+    run load64(&mut o, t0, object.w0)
+    run codeInto(&mut o, &function, inst, refill.site)
+    if refill.kind == REFILL_CACHED { run o.a.lea(Width.W64, refill.site, Mem.at(refill.site, u32.wrappingToI32(inst.pc + 1))) }
+    else { run o.a.lea(Width.W64, refill.site, Mem.at(refill.site, u32.wrappingToI32(inst.pc + 5))) }
+    let fields = o.fields
+    run polyProbe(&mut o.a, &fields, t0, AtomRef { symbol: true, value: symbol }, t1, t2, refill, helper)
+    run loadValue(&mut o, inst.result, Reg.R11, 0)
+    run o.a.jmp(back)
+  }
+  o.a.bind(helper)
+  let across = run o.spillForHelper(&function, index)
+  run cellOf(&mut o, object, CELL_A)
+  run o.frameInto(&function, index, Reg.Rsi)
+  // site: pc | borrowed << 30 | cached << 31.
+  run o.a.movImm32(Reg.Rdx, u32.bitOr(u32.bitOr(inst.pc, 0x40000000), u32.shiftLeft(i32.wrappingToU32(inst.k & 1), 31)))
+  run o.a.lea(Width.W64, Reg.Rcx, Mem.at(Reg.Rsp, CELL_A))
+  run o.a.lea(Width.W64, Reg.R8, Mem.at(Reg.Rsp, CELL_OUT))
+  run o.softCall(&function, index, &across, Target.Helper { index: helpers.GET_FIELD }, 1)
+  let exit = run o.deopt(inst.exit)
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(Reg.Rsp, o.areas.status), 0)
+  run o.a.jcc(Cond.Equal, exit)
+  run loadValue(&mut o, inst.result, Reg.Rsp, CELL_OUT)
+  run o.a.jmp(back)
 }

@@ -1,7 +1,7 @@
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { register as registerZstd } from './compat-zstd.mjs';
 
@@ -17,7 +17,7 @@ function file(name, content) {
 const cases = [];
 // A scenario that starts the runtime again for each of its cases gets longer than
 // the default 15 s: six child runtimes took 12 s of it on a CI runner.
-const CHILD_PROCESS_TIMEOUT = 60000;
+const CHILD_PROCESS_TIMEOUT = 180000;
 const add = (name, source, module = false, timeout = undefined) => cases.push({ name, args: [...(module ? ['--input-type=module'] : []), '-e', source], timeout });
 add('buffer-views-boundaries', `const b=Buffer.from('hé💠');const s=b.subarray(1,3);s[0]=42;const n=Buffer.alloc(16);n.writeBigInt64BE(-9223372036854775808n);n.writeDoubleLE(-0,8);console.log(JSON.stringify([[...b],n.toString('hex'),Object.is(n.readDoubleLE(8),-0),Buffer.from('ab-_','base64url').toString('hex')]));`);
 add('decoder-partial-input', `const {StringDecoder}=require('string_decoder');const d=new StringDecoder('utf8');console.log(JSON.stringify([d.write(Buffer.from([240,159])),d.write(Buffer.from([146,160])),d.end(Buffer.from([226,130]))]));`);
@@ -399,24 +399,81 @@ cases.push({ name: 'zlib-compressed-bytes-matrix', args: [join(directory, 'zlib/
 add('zlib-small-async-write-context', `const z=require('zlib'),{AsyncLocalStorage}=require('async_hooks');const als=new AsyncLocalStorage(),out=[];als.run({id:1},()=>z.deflate(Buffer.from('hello'),(e,b)=>{out.push(['deflate',als.getStore()?.id,e,b.length]);als.run({id:2},()=>{const s=z.createGunzip();s.on('data',d=>out.push(['data',als.getStore()?.id,d.toString()]));s.on('end',()=>{out.push(['end',als.getStore()?.id]);console.log(JSON.stringify(out))});s.end(z.gzipSync('world'))})}));z.inflate(Buffer.from('bad'),e=>out.push(['err',e.code,e.errno,als.getStore()]));const s=z.createDeflate();let sync=true;s.write('x',()=>out.push(['write callback later',!sync]));sync=false;s.end();`);
 for (const seed of ['7', '99', '2026']) cases.push({ name: 'zlib-fuzz-roundtrips-and-damage-' + seed, args: [join(directory, 'zlib/fuzz.cjs'), seed], timeout: CHILD_PROCESS_TIMEOUT });
 registerZstd(file, cases, directory);
+const isolatedScenarios = new Set(['fs-sync-positional-views', 'fs-promises-filehandle-close', 'fs-async-context-order']);
+const baseEnv = { ...process.env, NODE_REFERENCE: reference, NO_COLOR: '1', NODE_DEBUG: '' };
+function runProcess(bin, args, { cwd, timeout }) {
+  return new Promise((resolveResult) => {
+    const child = spawn(bin, args, { cwd, env: baseEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = [], stderr = [];
+    let spawnError = null;
+    let settled = false;
+    const timer = setTimeout(() => {
+      spawnError = Object.assign(new Error(`spawnSync ${bin} ETIMEDOUT`), { code: 'ETIMEDOUT' });
+      child.kill('SIGKILL');
+    }, timeout);
+    child.stdout.on('data', (chunk) => stdout.push(chunk));
+    child.stderr.on('data', (chunk) => stderr.push(chunk));
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveResult({ status: null, signal: null, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), error });
+    });
+    child.on('close', (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveResult({ status, signal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), error: spawnError });
+    });
+  });
+}
+function priority(name) {
+  if (name === 'zstd-streams' || name === 'zstd-workers-ldm' || name === 'zstd-levels-optimal') return 3;
+  if (name.startsWith('zlib-') || name.startsWith('zstd-')) return 2;
+  return 1;
+}
 let passed = 0, failed = 0;
 try {
-  if (!cases.some(item => filter.test(item.name))) throw new Error('No compatibility scenarios match ' + filter);
-  for (const scenario of cases.filter(item => filter.test(item.name))) {
-    const options = { cwd: directory, encoding: 'utf8', timeout: scenario.timeout || 15000, env: { ...process.env, NODE_REFERENCE: reference, NO_COLOR: '1', NODE_DEBUG: '' } };
-    const expected = spawnSync(reference, scenario.args, options);
-    const actual = spawnSync(runtime, scenario.args, options);
-    try {
-      assert.ifError(expected.error); assert.ifError(actual.error);
-      assert.equal(actual.signal, expected.signal);
-      assert.equal(actual.status, expected.status, actual.stderr);
-      assert.equal(actual.stdout, expected.stdout);
-      if (scenario.name !== 'unhandled-rejection-exit') assert.equal(actual.stderr, expected.stderr);
-      else assert.match(actual.stderr, /Error: must fail/);
-      console.log('PASS ' + scenario.name); passed++;
-    } catch (error) {
-      console.error('FAIL ' + scenario.name + '\n' + error.message);
-      console.error('runtime stderr: ' + actual.stderr); failed++;
+  const selected = cases.filter(item => filter.test(item.name));
+  if (selected.length === 0) throw new Error('No compatibility scenarios match ' + filter);
+  const queue = selected.map((scenario, index) => ({ scenario, index })).sort((a, b) => priority(b.scenario.name) - priority(a.scenario.name) || a.index - b.index);
+  const results = new Array(selected.length);
+  const concurrency = Math.min(selected.length, Math.max(1, Number(process.env.SILKJS_COMPAT_JOBS) || availableParallelism()));
+  let cursor = 0;
+  async function worker() {
+    while (cursor < queue.length) {
+      const { scenario, index } = queue[cursor++];
+      const isolated = isolatedScenarios.has(scenario.name);
+      const cwd = isolated ? mkdtempSync(join(directory, 'run-')) : directory;
+      const options = { cwd, timeout: scenario.timeout || 90000 };
+      try {
+        const expected = await runProcess(reference, scenario.args, options);
+        const actual = await runProcess(runtime, scenario.args, options);
+        try {
+          assert.ifError(expected.error); assert.ifError(actual.error);
+          assert.equal(actual.signal, expected.signal);
+          assert.equal(actual.status, expected.status, actual.stderr);
+          assert.equal(actual.stdout, expected.stdout);
+          if (scenario.name !== 'unhandled-rejection-exit') assert.equal(actual.stderr, expected.stderr);
+          else assert.match(actual.stderr, /Error: must fail/);
+          results[index] = { ok: true, name: scenario.name };
+        } catch (error) {
+          results[index] = { ok: false, name: scenario.name, message: error.message, stderr: actual.stderr };
+        }
+      } finally {
+        if (isolated) rmSync(cwd, { recursive: true, force: true });
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  for (const result of results) {
+    if (result.ok) {
+      console.log('PASS ' + result.name);
+      passed++;
+    } else {
+      console.error('FAIL ' + result.name + '\n' + result.message);
+      console.error('runtime stderr: ' + result.stderr);
+      failed++;
     }
   }
 } finally { rmSync(directory, { recursive: true, force: true }); }

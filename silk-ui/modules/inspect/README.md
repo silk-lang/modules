@@ -77,8 +77,7 @@ and how many `Events` steps came out different. `copyMutation`, `copyBatch`, `co
 
 ```sh
 silk test --manifest-path modules/inspect/tests/silk.toml --root src/tests.silk
-silk build --manifest-path modules/inspect/tests/silk.toml
-build/x86_64-unknown-linux-gnu/dev/ui-inspect-tests modules/inspect/tests/goldens [--update]
+SILK_UPDATE_GOLDENS=1 silk test --manifest-path modules/inspect/tests/silk.toml --root src/tests.silk --filter golden
 ```
 
 - Queries over the inbox fixture: buttons by role and name, rows named by their text, text

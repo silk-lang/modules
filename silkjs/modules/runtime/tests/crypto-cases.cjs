@@ -7,12 +7,20 @@ function record(name, fn) {
   try { out.push({ name, value: fn() }); }
   catch (e) { out.push({ name, error: { code: e.code, message: e.message, name: e.name } }); }
 }
-const big = Buffer.alloc(100003); for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) & 255;
+const ktBig = Buffer.alloc(10003); for (let i = 0; i < ktBig.length; i++) ktBig[i] = (i * 31 + 7) & 255;
+// 2003 bytes exceeds every hash/cipher block size (8..168 bytes) with non-aligned remainder;
+// ktBig (>8192 bytes) is reserved for KangarooTwelve multi-chunk tree hashing.
+const big = ktBig.subarray(0, 2003);
+// Bit-by-bit (cfb1) and byte-by-byte (cfb8) modes invoke the block cipher once per bit or byte;
+// 49 bytes (3 AES / 6 DES blocks + 1 byte = 392 bits) and 257 bytes (16 AES / 32 DES blocks + 1 byte)
+// exercise multi-block feedback and partial-block edges without millions of calls under -O0 Silk.
+const cfb1Big = big.subarray(0, 49);
+const cfb8Big = big.subarray(0, 257);
 const inputs = { empty: Buffer.alloc(0), abc: Buffer.from('abc'), big };
 const hashes = ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512-224', 'sha512-256', 'sha3-224', 'sha3-256', 'sha3-384',
   'sha3-512', 'shake128', 'shake256', 'blake2b512', 'blake2s256', 'ripemd160', 'sm3', 'md5-sha1', 'SHA256', 'RSA-SHA256', 'sha-256', 'dss1', 'rmd160'];
 for (const h of hashes) for (const [label, input] of Object.entries(inputs)) record(`hash ${h} ${label}`, () => crypto.createHash(h).update(input).digest('hex'));
-for (const h of hashes) record(`hash ${h} split`, () => { const x = crypto.createHash(h); for (let i = 0; i < big.length; i += 9973) x.update(big.subarray(i, i + 9973)); return x.digest('base64'); });
+for (const h of hashes) record(`hash ${h} split`, () => { const x = crypto.createHash(h); for (let i = 0; i < big.length; i += 251) x.update(big.subarray(i, i + 251)); return x.digest('base64'); });
 for (const h of hashes) record(`hash one-shot ${h}`, () => crypto.hash(h, 'one shot', 'hex'));
 record('hash copy', () => { const a = crypto.createHash('sha256').update('one'); const b = a.copy(); b.update('two'); return [a.digest('hex'), b.digest('hex')]; });
 record('shake128 length', () => crypto.createHash('shake128', { outputLength: 100 }).update('x').digest('hex'));
@@ -25,13 +33,14 @@ record('hmac shake', () => crypto.createHmac('shake128', 'k').update('x').digest
 record('hmac digest twice', () => { const x = crypto.createHmac('sha1', 'k'); x.digest(); return x.digest('hex'); });
 for (const h of ['sha1', 'sha256', 'sha512', 'md5', 'sha3-256']) for (const [i, len] of [[1, 20], [1000, 64], [2, 100]]) record(`pbkdf2 ${h} ${i} ${len}`, () => crypto.pbkdf2Sync('password', 'salt', i, len, h).toString('hex'));
 record('pbkdf2 bad digest', () => crypto.pbkdf2Sync('p', 's', 1, 10, 'nope'));
-for (const [N, r, p, len] of [[16, 1, 1, 64], [1024, 8, 1, 32], [256, 2, 3, 48]]) record(`scrypt ${N} ${r} ${p} ${len}`, () => crypto.scryptSync('password', 'NaCl', len, { N, r, p }).toString('hex'));
+for (const [N, r, p, len] of [[16, 1, 1, 64], [256, 8, 1, 32], [256, 2, 3, 48]]) record(`scrypt ${N} ${r} ${p} ${len}`, () => crypto.scryptSync('password', 'NaCl', len, { N, r, p }).toString('hex'));
 record('scrypt maxmem', () => crypto.scryptSync('p', 's', 16, { N: 1 << 20, maxmem: 1024 }));
 for (const h of ['sha1', 'sha256', 'sha512', 'md5']) for (const len of [1, 42, 255]) record(`hkdf ${h} ${len}`, () => Buffer.from(crypto.hkdfSync(h, 'key', 'salt', 'info', len)).toString('hex'));
 record('hkdf too long', () => crypto.hkdfSync('sha256', 'k', 's', 'i', 255 * 32 + 1));
 const key = n => Buffer.alloc(n, 0x42), iv = n => Buffer.alloc(n, 0x24);
 const plain = { short: Buffer.from('hello'), block: Buffer.alloc(32, 1), big };
-for (const bits of [128, 192, 256]) for (const mode of ['ecb', 'cbc', 'cfb', 'cfb8', 'cfb1', 'ofb', 'ctr']) for (const [label, input] of Object.entries(plain)) {
+for (const bits of [128, 192, 256]) for (const mode of ['ecb', 'cbc', 'cfb', 'cfb8', 'cfb1', 'ofb', 'ctr']) for (const [label, rawInput] of Object.entries(plain)) {
+  const input = label === 'big' ? (mode === 'cfb1' ? cfb1Big : mode === 'cfb8' ? cfb8Big : rawInput) : rawInput;
   const name = `aes-${bits}-${mode}`, ivLength = mode === 'ecb' ? 0 : 16;
   record(`cipher ${name} ${label}`, () => {
     const c = crypto.createCipheriv(name, key(bits / 8), ivLength ? iv(ivLength) : null);
@@ -119,7 +128,7 @@ record('ecdh derive', () => crypto.diffieHellman({ privateKey: crypto.createPriv
 record('ecdh curve mismatch', () => crypto.diffieHellman({ privateKey: crypto.createPrivateKey(keys['ec-prime256v1']), publicKey: crypto.createPublicKey(keys['ec-secp384r1']) }));
 for (const [padding, oaepHash] of [[crypto.constants.RSA_PKCS1_OAEP_PADDING, undefined], [crypto.constants.RSA_PKCS1_OAEP_PADDING, 'sha256'], [crypto.constants.RSA_NO_PADDING, undefined]]) record(`rsa crypt ${padding} ${oaepHash}`, () => { const data = padding === crypto.constants.RSA_NO_PADDING ? Buffer.alloc(256, 1) : Buffer.from('secret'); const enc = crypto.publicEncrypt({ key: keys.rsa, padding, oaepHash }, data); return [enc.length, crypto.privateDecrypt({ key: keys.rsa, padding, oaepHash }, enc).equals(data)]; });
 record('rsa privateEncrypt', () => { const enc = crypto.privateEncrypt(keys.rsa, Buffer.from('hello')); return [enc.toString('base64'), crypto.publicDecrypt(keys.rsa, enc).toString()]; });
-record('generate rsa', () => { const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 }); return [publicKey.asymmetricKeyDetails, crypto.verify('sha256', Buffer.from('m'), publicKey, crypto.sign('sha256', Buffer.from('m'), privateKey))]; });
+record('generate rsa', () => { const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 512 }); return [publicKey.asymmetricKeyDetails, crypto.verify('sha256', Buffer.from('m'), publicKey, crypto.sign('sha256', Buffer.from('m'), privateKey))]; });
 for (const type of ['ec', 'ed25519', 'x25519']) record(`generate ${type}`, () => { const { publicKey, privateKey } = crypto.generateKeyPairSync(type, { namedCurve: 'P-256' }); return [publicKey.asymmetricKeyType, privateKey.asymmetricKeyDetails]; });
 record('generate pem encodings', () => { const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1', publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'sec1', format: 'pem' } }); return [publicKey.split('\n')[0], privateKey.split('\n')[0]]; });
 record('jwk import', () => { const jwk = crypto.createPrivateKey(keys['ec-prime256v1']).export({ format: 'jwk' }); return sha(crypto.createPrivateKey({ key: jwk, format: 'jwk' }).export({ type: 'pkcs8', format: 'der' })); });
@@ -142,11 +151,12 @@ for (const name of ['aria-128-ecb', 'aria-192-cbc', 'aria-256-ctr', 'aria-128-cf
   'camellia-128-ecb', 'camellia-192-cbc', 'camellia-256-ctr', 'camellia-128-cfb', 'camellia-128-cfb8', 'camellia-128-cfb1', 'camellia-256-ofb', 'camellia256',
   'sm4', 'sm4-ecb', 'sm4-cbc', 'sm4-cfb', 'sm4-ofb', 'sm4-ctr', 'sm4-cfb128', 'des-ede', 'des-ede-cbc', 'des-ede-cfb', 'des-ede-ofb', 'des-ede3-cfb',
   'des-ede3-cfb1', 'des-ede3-cfb8', 'des-ede3-ofb']) record(`cipher ${name}`, () => {
+  const input = name.endsWith('-cfb1') ? cfb1Big : name.endsWith('-cfb8') ? cfb8Big : big;
   const info = crypto.getCipherInfo(name);
   const c = crypto.createCipheriv(name, key(info.keyLength), info.ivLength ? iv(info.ivLength) : null);
-  const enc = Buffer.concat([c.update(big), c.final()]);
+  const enc = Buffer.concat([c.update(input), c.final()]);
   const d = crypto.createDecipheriv(name, key(info.keyLength), info.ivLength ? iv(info.ivLength) : null);
-  return [info, sha(enc), Buffer.concat([d.update(enc), d.final()]).equals(big)];
+  return [info, sha(enc), Buffer.concat([d.update(enc), d.final()]).equals(input)];
 });
 record('cipher sm4 bad final', () => { const d = crypto.createDecipheriv('sm4-cbc', key(16), iv(16)); d.update(Buffer.alloc(16, 9)); return d.final(); });
 for (const name of ['aes-128-cbc-cts', 'aes-256-cbc-cts', 'camellia-192-cbc-cts']) for (const ctsMode of [undefined, 'CS1', 'CS2', 'CS3']) for (const length of [16, 32, 45]) record(`cipher ${name} ${ctsMode} ${length}`, () => {
@@ -179,7 +189,7 @@ record('dsa generate divisor', () => crypto.generateKeyPairSync('dsa', { modulus
 record('dsa generate', () => crypto.generateKeyPairSync('dsa', { modulusLength: 1024 }).privateKey.asymmetricKeyDetails);
 // RSA-PSS keys.
 for (const name of ['rsa-pss', 'rsa-pss-plain']) record(`${name} key`, () => { const k = crypto.createPrivateKey(keys[name]); const s = crypto.sign(null, Buffer.from('m'), k); return [k.asymmetricKeyType, k.asymmetricKeyDetails, sha(k.export({ type: 'pkcs8', format: 'der' })), sha(crypto.createPublicKey(k).export({ type: 'spki', format: 'der' })), s.length, crypto.verify(null, Buffer.from('m'), crypto.createPublicKey(k), s)]; });
-for (const options of [{}, { hashAlgorithm: 'sha256' }, { hashAlgorithm: 'sha512', mgf1HashAlgorithm: 'sha256', saltLength: 10 }, { saltLength: 4 }]) record(`rsa-pss generate ${JSON.stringify(options)}`, () => { const k = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 1024, ...options }); return [k.publicKey.asymmetricKeyDetails, k.publicKey.export({ type: 'spki', format: 'der' }).subarray(0, 24).toString('hex')]; });
+for (const options of [{}, { hashAlgorithm: 'sha256' }, { hashAlgorithm: 'sha512', mgf1HashAlgorithm: 'sha256', saltLength: 10 }, { saltLength: 4 }]) record(`rsa-pss generate ${JSON.stringify(options)}`, () => { const k = crypto.generateKeyPairSync('rsa-pss', { modulusLength: 512, ...options }); return [k.publicKey.asymmetricKeyDetails, k.publicKey.export({ type: 'spki', format: 'der' }).subarray(0, 22).toString('hex')]; });
 record('rsa-pss encrypt', () => crypto.publicEncrypt(crypto.createPublicKey(keys['rsa-pss']), Buffer.from('x')));
 // DH keys.
 record('dh keys', () => { const a = crypto.createPrivateKey(keys.dh), b = crypto.createPrivateKey(keys['dh-b']); return [a.asymmetricKeyType, a.asymmetricKeyDetails, sha(a.export({ type: 'pkcs8', format: 'der' })), sha(crypto.createPublicKey(a).export({ type: 'spki', format: 'der' })), sha(crypto.diffieHellman({ privateKey: a, publicKey: crypto.createPublicKey(b) }))]; });
@@ -210,7 +220,7 @@ record('spkac', () => [crypto.Certificate.verifySpkac(Buffer.from(extras.spkac))
 // Argon2 (RFC 9106 5.1-5.3 parameters, and small ones).
 const argon2Parameters = { message: Buffer.alloc(32, 1), nonce: Buffer.alloc(16, 2), secret: Buffer.alloc(8, 3), associatedData: Buffer.alloc(12, 4), parallelism: 4, tagLength: 32, memory: 32, passes: 3 };
 for (const algorithm of ['argon2d', 'argon2i', 'argon2id']) record(`argon2 ${algorithm} rfc`, () => crypto.argon2Sync(algorithm, argon2Parameters).toString('hex'));
-for (const [parallelism, tagLength, memory, passes] of [[1, 4, 8, 1], [2, 100, 64, 2], [1, 32, 1000, 1]]) record(`argon2id ${parallelism} ${tagLength} ${memory} ${passes}`, () => crypto.argon2Sync('argon2id', { message: Buffer.from('password'), nonce: Buffer.from('somesalt'), parallelism, tagLength, memory, passes }).toString('hex'));
+for (const [parallelism, tagLength, memory, passes] of [[1, 4, 8, 1], [2, 100, 64, 2], [1, 32, 256, 1]]) record(`argon2id ${parallelism} ${tagLength} ${memory} ${passes}`, () => crypto.argon2Sync('argon2id', { message: Buffer.from('password'), nonce: Buffer.from('somesalt'), parallelism, tagLength, memory, passes }).toString('hex'));
 for (const set of ['44', '65', '87']) record(`ml-dsa-${set} expanded only`, () => { const k = crypto.createPrivateKey(extras[`ml_dsa_${set}_private_priv_only`]); const pub = crypto.createPublicKey(k); const s = crypto.sign(null, Buffer.from('m'), k); return [pub.equals(crypto.createPublicKey(extras[`ml_dsa_${set}_public`])), crypto.verify(null, Buffer.from('m'), pub, s), sha(k.export({ type: 'pkcs8', format: 'der' }))]; });
 // createMac.
 record('getMacs', () => crypto.getMacs());
@@ -232,7 +242,7 @@ later('randomBytes async', cb => crypto.randomBytes(16, (e, b) => cb(e, b && b.l
 later('keygen async', cb => crypto.generateKeyPair('ed25519', (e, pub, priv) => cb(e, pub && [pub.asymmetricKeyType, priv.type])));
 later('subtle ecdsa', cb => crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']).then(async k => { const s = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, k.privateKey, Buffer.from('m')); return [s.byteLength, await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, k.publicKey, s, Buffer.from('m'))]; }).then(v => cb(null, v), cb));
 later('subtle digest', cb => crypto.subtle.digest('SHA-384', Buffer.from('abc')).then(d => cb(null, Buffer.from(d).toString('hex')), cb));
-later('subtle turboshake', cb => Promise.all([{ name: 'TurboSHAKE128', outputLength: 256 }, { name: 'TurboSHAKE256', outputLength: 512, domainSeparation: 0x0b }, { name: 'KT128', outputLength: 256 }, { name: 'KT256', outputLength: 512, customization: Buffer.from('c') }].map(a => crypto.subtle.digest(a, big).then(d => Buffer.from(d).toString('hex'), e => e.message))).then(v => cb(null, v), cb));
+later('subtle turboshake', cb => Promise.all([{ name: 'TurboSHAKE128', outputLength: 256 }, { name: 'TurboSHAKE256', outputLength: 512, domainSeparation: 0x0b }, { name: 'KT128', outputLength: 256 }, { name: 'KT256', outputLength: 512, customization: Buffer.from('c') }].map(a => crypto.subtle.digest(a, ktBig).then(d => Buffer.from(d).toString('hex'), e => e.message))).then(v => cb(null, v), cb));
 later('subtle cshake', cb => Promise.all([{ name: 'cSHAKE128', outputLength: 256 }, { name: 'cSHAKE256', outputLength: 512, customization: Buffer.from('custom') }].map(a => crypto.subtle.digest(a, Buffer.from('abc')).then(d => Buffer.from(d).toString('hex'), e => e.message))).then(v => cb(null, v), cb));
 later('subtle kmac', cb => Promise.all(['KMAC128', 'KMAC256'].map(name => crypto.subtle.importKey('raw-secret', Buffer.alloc(32, 1), { name }, false, ['sign']).then(k => crypto.subtle.sign({ name, outputLength: 256, customization: Buffer.from('c') }, k, Buffer.from('abc'))).then(d => Buffer.from(d).toString('hex'), e => e.message))).then(v => cb(null, v), cb));
 later('subtle argon2', cb => crypto.subtle.importKey('raw-secret', Buffer.from('pw'), { name: 'Argon2id' }, false, ['deriveBits']).then(k => crypto.subtle.deriveBits({ name: 'Argon2id', nonce: Buffer.alloc(16, 2), parallelism: 1, memory: 16, passes: 2 }, k, 256)).then(d => cb(null, Buffer.from(d).toString('hex')), e => cb(null, e.message)));

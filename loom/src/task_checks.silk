@@ -1,63 +1,197 @@
-import silk.build.graph { BuildError }
 import silk.cli.task { Task, TaskError }
-import silk.io.writer { WriterError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.sync { Arc, Mutex }
+import silk.concurrency.thread { Transferable }
+import silk.concurrency.thread_native { NativeThread }
+import silk.core.effect { Effect }
+import silk.core.result { Result }
+import silk.io.writer { Writer, WriterError }
+import silk.io.writer_native { StderrWriter, StdoutWriter }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
-import silk.system.child_process { ChildProcess, ProcessError }
+import silk.num.i32
+import silk.num.usize
+import silk.system.child_process { ChildProcess, Exited, ProcessError, ProcessOutcome, Signaled }
+import silk.system.child_process_native { OsChildProcess }
 import silk.system.filesystem { FileError, FileSystem, Path }
 import silk.system.host_input { HostInput, HostInputError }
+import silk.system.subprocess { Subprocess }
 import silk.text.string { String }
-import silk.num.usize
-import src.task_support { build, pathText, rootPath }
+import src.task_support { environment, hostPath, pathText, require, rootPath }
+
+struct TestQueue {
+  compiler: String,
+  root: String,
+  manifests: List<String>,
+  next: usize,
+  failedStatus: i32,
+  failedMessage: String,
+}
+
+impl Transferable for TestQueue {}
+
+effect fn runOneTest(
+  compilerText: string,
+  rootText: string,
+  manifestText: string,
+) -> ProcessOutcome
+  ! FileError | ProcessError | OutOfMemoryError
+  ? &mut Allocator {
+  let compiler = run hostPath(compilerText)
+  let root = run hostPath(rootText)
+  let mut request = run ChildProcess.requestWithin(&compiler, &root)
+  run Subprocess.inheritEnvironment(&mut request)
+  run ChildProcess.addArgument(&mut request, "test")
+  run ChildProcess.addArgument(&mut request, "--manifest-path")
+  run ChildProcess.addArgument(&mut request, manifestText)
+  run ChildProcess.addArgument(&mut request, "--root")
+  run ChildProcess.addArgument(&mut request, "src/tests.silk")
+  let mut provider = OsChildProcess.make()
+  return run ChildProcess.submit(&request) |> Effect.provideMut<ChildProcess>(&mut provider)
+}
+
+effect fn flushOutcome(
+  manifestText: string,
+  outcome: ProcessOutcome,
+  statusOut: &mut i32,
+  messageOut: &mut String,
+) -> ()
+  ! WriterError | OutOfMemoryError
+  ? &mut Allocator {
+  let ProcessOutcome { value } = move outcome
+  match move value {
+    Exited exited => {
+      let Exited { code, output, errors } = move exited
+      let mut out = StdoutWriter.make()
+      run Writer.writeAll(Bytes.asSlice(&output)) |> Effect.provideMut<Writer>(&mut out)
+      run Writer.flush() |> Effect.provideMut<Writer>(&mut out)
+      let mut err = StderrWriter.make()
+      run Writer.writeAll(Bytes.asSlice(&errors)) |> Effect.provideMut<Writer>(&mut err)
+      run Writer.flush() |> Effect.provideMut<Writer>(&mut err)
+      if code != 0 && statusOut.* == 0 {
+        statusOut.* = code
+        messageOut.* = run String.copy("silk test failed for ")
+        run messageOut.append(manifestText)
+      }
+    }
+    Signaled signaled => {
+      let Signaled { signal, output, errors } = move signaled
+      let mut out = StdoutWriter.make()
+      run Writer.writeAll(Bytes.asSlice(&output)) |> Effect.provideMut<Writer>(&mut out)
+      run Writer.flush() |> Effect.provideMut<Writer>(&mut out)
+      let mut err = StderrWriter.make()
+      run Writer.writeAll(Bytes.asSlice(&errors)) |> Effect.provideMut<Writer>(&mut err)
+      run Writer.flush() |> Effect.provideMut<Writer>(&mut err)
+      if statusOut.* == 0 {
+        statusOut.* = 128 + signal
+        messageOut.* = run String.copy("silk test terminated by signal for ")
+        run messageOut.append(manifestText)
+      }
+    }
+  }
+}
+
+effect fn takeNextJob(
+  shared: &Arc<Mutex<TestQueue>>,
+  compiler: &mut String,
+  root: &mut String,
+  manifest: &mut String,
+) -> bool
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  let mut guard = shared.get().lock()
+  let state = guard.getMut()
+  if state.next >= state.manifests.length() {
+    drop guard
+    return false
+  }
+  compiler.* = run String.copy(String.view(&state.compiler))
+  root.* = run String.copy(String.view(&state.root))
+  manifest.* = run String.copy(String.view(&state.manifests.asSlice()[state.next]))
+  state.next = state.next + 1
+  drop guard
+  return true
+}
+
+effect fn runWorker(shared: &Arc<Mutex<TestQueue>>) -> ()
+  ! OutOfMemoryError
+  ? &mut Allocator {
+  while true {
+    let mut compiler = String.make()
+    let mut root = String.make()
+    let mut manifest = String.make()
+    if !(run takeNextJob(shared, &mut compiler, &mut root, &mut manifest)) {
+      break
+    }
+    let executed = run Effect.result(
+      runOneTest(String.view(&compiler), String.view(&root), String.view(&manifest)),
+    )
+    let mut guard = shared.get().lock()
+    let state = guard.getMut()
+    match move executed {
+      Result<ProcessOutcome, FileError | ProcessError | OutOfMemoryError>.Success { value } => {
+        let flushed = run Effect.result(
+          flushOutcome(
+            String.view(&manifest),
+            move value,
+            &mut state.failedStatus,
+            &mut state.failedMessage,
+          ),
+        )
+        if let Result<(), WriterError | OutOfMemoryError>.Failure { error } = move flushed {
+          drop error
+          if state.failedStatus == 0 {
+            state.failedStatus = 1
+            state.failedMessage = run String.copy("failed writing silk test output")
+          }
+        }
+      }
+      Result<ProcessOutcome, FileError | ProcessError | OutOfMemoryError>.Failure { error } => {
+        drop error
+        if state.failedStatus == 0 {
+          state.failedStatus = 1
+          state.failedMessage = run String.copy("failed starting silk test for ")
+          run state.failedMessage.append(String.view(&manifest))
+        }
+      }
+    }
+    drop guard
+  }
+}
+
+fn workerThreadMain(shared: Arc<Mutex<TestQueue>>) -> () {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let result = run Effect.result(runWorker(&shared)) |> Effect.provideMut<Allocator>(&mut allocator)
+  if let Result<(), OutOfMemoryError>.Failure { error } = move result {
+    drop error
+    let mut guard = shared.get().lock()
+    let state = guard.getMut()
+    if state.failedStatus == 0 {
+      state.failedStatus = 1
+      state.failedMessage = String.make()
+    }
+    drop guard
+  }
+}
 
 pub effect fn packages() -> ()
   ! TaskError | ProcessError | FileError | HostInputError | OutOfMemoryError | WriterError
   ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  // Check standalone packages not already compiled/tested in unitTests() or built in linux-gpu
+  // (loom-demo, ui-devtools, and loom-navigation-demo are built and executed in linux-gpu, which
+  // ci-plan enables for every loom change).
   run Task.silk(
     &[
       "check",
       "--no-server",
       "-p",
-      "loom",
-      "-p",
-      "loom-demo",
-      "-p",
-      "loom-dom",
-      "-p",
       "loom-dom-demo",
-      "-p",
-      "loom-examples",
-      "-p",
-      "loom-inspect",
       "-p",
       "loom-mirror",
       "-p",
       "loom-notes",
       "-p",
-      "loom-tests",
-      "-p",
-      "loom-tree",
-      "-p",
-      "loom-window",
-      "-p",
-      "loom-window-tests",
-      "-p",
-      "loom-navigation",
-      "-p",
-      "loom-navigation-demo",
-      "-p",
-      "loom-components",
-      "-p",
       "loom-components-demo",
-      "-p",
-      "loom-components-gallery",
-      "-p",
-      "loom-components-tests",
-      "-p",
-      "ui-inspect-devtools",
-      "-p",
-      "ui-devtools",
-      "-p",
-      "ui-inspect-devtools-tests",
       "-p",
       "silkui-window-loom",
       "-p",
@@ -66,67 +200,114 @@ pub effect fn packages() -> ()
       "silkui-web-dom",
     ],
   )
-  let portable = [
-    "modules/loom",
-    "modules/loom/examples",
-    "modules/loom-navigation",
-    "modules/loom-components",
-    "modules/loom-components/gallery",
-    "modules/devtools",
-  ]
-  let mut at: usize = 0
-  while at < portable.length {
-    let directory = run rootPath(portable[at])
-    let manifest = run Path.join(&directory, "silk.toml")
-    run Task.silk(
-      &[
-        "check",
-        "--no-server",
-        "--manifest-path",
-        pathText(&manifest),
-        "--target",
-        "wasm32-unknown-unknown",
-      ],
-    )
-    at = at + 1
-  }
+  // Check the portable wasm32 leaf crates; together they transitively cover loom and
+  // loom-components as well.
+  run Task.silk(
+    &[
+      "check",
+      "--no-server",
+      "--target",
+      "wasm32-unknown-unknown",
+      "-p",
+      "loom-examples",
+      "-p",
+      "loom-navigation",
+      "-p",
+      "loom-components-gallery",
+      "-p",
+      "ui-inspect-devtools",
+    ],
+  )
 }
 
 pub effect fn unitTests() -> ()
   ! TaskError | ProcessError | FileError | HostInputError | OutOfMemoryError | WriterError
   ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
+  let compiler = run environment("SILK_COMPILER")
+  run require(
+    String.view(&compiler) != "",
+    "SILK_COMPILER is not set; run the tasks with `silk task`",
+  )
+  let root = run Task.root()
+  // Longest-job-first so the 2-way parallel worker pool finishes balanced.
   let members = [
     "modules/loom/tests",
     "modules/loom/window/tests",
+    "modules/devtools/tests",
     "modules/loom-components/tests",
     "modules/loom-navigation/tests",
-    "modules/devtools/tests",
   ]
+  let mut manifests = List<String>.make()
   let mut at: usize = 0
   while at < members.length {
     let directory = run rootPath(members[at])
     let manifest = run Path.join(&directory, "silk.toml")
-    run Task.silk(&["test", "--manifest-path", pathText(&manifest), "--root", "src/tests.silk"])
+    run manifests.append(run String.copy(pathText(&manifest)))
     at = at + 1
+  }
+  let queue = run Mutex<TestQueue>.make(
+    TestQueue {
+      compiler: move compiler,
+      root: run String.copy(pathText(&root)),
+      manifests: move manifests,
+      next: 0,
+      failedStatus: 0,
+      failedMessage: String.make(),
+    },
+  )
+  let shared = run Arc<Mutex<TestQueue>>.make(move queue)
+  let workerShared = shared.clone()
+  let spawned = run Effect.result(
+    NativeThread.spawn(|| -> () {
+      workerThreadMain(move workerShared)
+    }),
+  )
+  run runWorker(&shared)
+  match move spawned {
+    Result.Success { value: handle } => {
+      handle.join()
+    }
+    Result.Failure { error } => {
+      drop error
+    }
+  }
+  let mut failedStatus: i32 = 0
+  let mut failedMessage = String.make()
+  let guard = shared.get().lock()
+  let state = guard.get()
+  failedStatus = state.failedStatus
+  if failedStatus != 0 {
+    failedMessage = if String.view(&state.failedMessage) != "" {
+      run String.copy(String.view(&state.failedMessage))
+    } else {
+      run String.copy("unit tests failed")
+    }
+  }
+  drop guard
+  if failedStatus != 0 {
+    fail TaskError { message: move failedMessage, status: failedStatus }
   }
 }
 
 pub effect fn goldens() -> ()
-  ! BuildError
-    | TaskError
-    | ProcessError
-    | FileError
-    | HostInputError
-    | OutOfMemoryError
-    | WriterError
+  ! TaskError | ProcessError | FileError | HostInputError | OutOfMemoryError | WriterError
   ? &mut HostInput | &mut Allocator | &mut ChildProcess | &mut FileSystem {
   let members = ["modules/loom/tests", "modules/loom-components/tests", "modules/devtools/tests"]
   let mut at: usize = 0
   while at < members.length {
-    let binary = run build(members[at], false, false)
     let directory = run rootPath(members[at])
-    let golden = run Path.join(&directory, "goldens")
-    run Task.exec(String.view(&binary), &[pathText(&golden)])
+    let manifest = run Path.join(&directory, "silk.toml")
+    run Task.silk(
+      &[
+        "test",
+        "--manifest-path",
+        pathText(&manifest),
+        "--root",
+        "src/tests.silk",
+        "--filter",
+        "golden",
+      ],
+    )
     at = at + 1
   }
 }

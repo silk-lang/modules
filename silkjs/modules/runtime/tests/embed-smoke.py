@@ -77,9 +77,7 @@ def build(name, package, manifest_name):
     version = tomllib.loads((ROOT.parents[2] / 'silk.toml').read_text())['workspace']['silk-version']
     directory = ROOT / 'build' / name
     directory.mkdir(parents=True, exist_ok=True)
-    environment = {**os.environ, 'SILKJS_CLANG_BUILD': str(directory)}
-    subprocess.run(['silk', '+' + version, 'build', '--debug', 'true', '--clang', str(ROOT / 'tools/clang.py')],
-                   cwd=package, env=environment, check=True)
+    subprocess.run(['silk', '+' + version, 'build', '--debug', 'false', '--optimization', 'none'], cwd=package, check=True)
     # The package build names its output in the request it publishes (tools/built.py).
     shutil.copy2(built(manifest_name), directory / name)
 

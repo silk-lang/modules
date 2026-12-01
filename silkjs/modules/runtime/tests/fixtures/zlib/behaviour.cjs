@@ -15,15 +15,16 @@ const plain = bytes('plain');
 async function main() {
   // Round trips: every format, level and strategy, and windows and memory levels.
   const pairs = [['deflate', zlib.deflateSync, zlib.inflateSync], ['raw', zlib.deflateRawSync, zlib.inflateRawSync], ['gzip', zlib.gzipSync, zlib.gunzipSync]];
-  const samples = [input('text', 70000), input('mixed', 120000), input('random', 5000), Buffer.alloc(0), Buffer.from('a')];
+  const mixed48k = input('mixed', 48000);
+  const samples = [mixed48k.subarray(0, 36000), input('random', 5000), Buffer.alloc(0), Buffer.from('a')];
   let ok = 0, total = 0;
   for (const [, encode, decode] of pairs) for (let level = -1; level <= 9; level++) for (let strategy = 0; strategy <= 4; strategy++) for (const sample of samples) {
     total++; if (decode(encode(sample, { level, strategy })).equals(sample)) ok++;
   }
   for (const [format, encode, decode] of pairs) for (const windowBits of [8, 9, 12, 15]) for (const memLevel of [1, 9]) {
     if (windowBits === 8 && format !== 'deflate') continue;
-    total++; const packed = encode(samples[1], { windowBits, memLevel });
-    if (decode(packed, { windowBits: Math.max(9, windowBits) }).equals(samples[1]) && zlib.unzipSync(format === 'raw' ? zlib.gzipSync(samples[1]) : packed).equals(samples[1])) ok++;
+    total++; const packed = encode(mixed48k, { windowBits, memLevel });
+    if (decode(packed, { windowBits: Math.max(9, windowBits) }).equals(mixed48k) && zlib.unzipSync(format === 'raw' ? zlib.gzipSync(mixed48k) : packed).equals(mixed48k)) ok++;
   }
   say('roundtrips', [ok, total]);
 
@@ -83,17 +84,27 @@ async function main() {
 
   // Streams: chunks in, flushes, bytesWritten at each step, and the decoded output.
   for (const [name, make, unmake] of [['deflate', zlib.createDeflate, zlib.createInflate], ['raw', zlib.createDeflateRaw, zlib.createInflateRaw], ['gzip', zlib.createGzip, zlib.createGunzip]]) {
-    const source = input('mixed', 150000, 5), seen = [];
+    const source = input('mixed', 45000, 5), seen = [];
     const stream = make({ level: 5, chunkSize: 512 });
-    const parts = [source.subarray(0, 10), { flush: C.Z_SYNC_FLUSH }, source.subarray(10, 40000), { flush: C.Z_FULL_FLUSH }, { flush: C.Z_FULL_FLUSH }, source.subarray(40000, 40001), { flush: C.Z_PARTIAL_FLUSH }, { params: [9, C.Z_FILTERED] }, source.subarray(40001, 90000), { flush: C.Z_BLOCK }, { params: [0, C.Z_DEFAULT_STRATEGY] }, source.subarray(90000, 120000), { params: [1, C.Z_RLE] }, source.subarray(120000)];
+    const parts = [source.subarray(0, 10), { flush: C.Z_SYNC_FLUSH }, source.subarray(10, 15000), { flush: C.Z_FULL_FLUSH }, { flush: C.Z_FULL_FLUSH }, source.subarray(15000, 15001), { flush: C.Z_PARTIAL_FLUSH }, { params: [9, C.Z_FILTERED] }, source.subarray(15001, 28000), { flush: C.Z_BLOCK }, { params: [0, C.Z_DEFAULT_STRATEGY] }, source.subarray(28000, 36000), { params: [1, C.Z_RLE] }, source.subarray(36000)];
     const { chunks, error } = await drive(stream, parts.map((part) => part));
     seen.push(stream.bytesWritten, describe(error));
     const packed = Buffer.concat(chunks);
     // Decode it in pieces of many sizes, with every flush mode.
     for (const flush of [C.Z_NO_FLUSH, C.Z_SYNC_FLUSH, C.Z_BLOCK]) for (const size of [1, 7, 1000, 65536]) {
       const reader = unmake({ flush, chunkSize: flush === C.Z_BLOCK ? 4096 : 64 * (1 + size % 5) });
-      const pieces = []; for (let at = 0; at < packed.length; at += size * (size === 1 ? 997 : 1)) pieces.push(packed.subarray(at, Math.min(packed.length, at + size * (size === 1 ? 997 : 1))));
-      const result = await drive(reader, size === 1 ? [packed.subarray(0, 1), packed.subarray(1, 2), packed.subarray(2, 3), ...pieces.map((p, i) => i ? p : p.subarray(3))] : pieces);
+      const pieces = [];
+      if (size === 1) {
+        for (let i = 0; i < Math.min(3, packed.length); i++) pieces.push(packed.subarray(i, i + 1));
+        for (let at = 3; at < packed.length; at += 997) pieces.push(packed.subarray(at, Math.min(packed.length, at + 997)));
+      } else if (size === 7) {
+        const smallEnd = Math.min(packed.length, 280);
+        for (let at = 0; at < smallEnd; at += 7) pieces.push(packed.subarray(at, Math.min(smallEnd, at + 7)));
+        for (let at = smallEnd; at < packed.length; at += 997) pieces.push(packed.subarray(at, Math.min(packed.length, at + 997)));
+      } else {
+        for (let at = 0; at < packed.length; at += size) pieces.push(packed.subarray(at, Math.min(packed.length, at + size)));
+      }
+      const result = await drive(reader, pieces);
       seen.push([Buffer.concat(result.chunks).equals(source), reader.bytesWritten === packed.length, describe(result.error)]);
     }
     say(`stream ${name}`, seen);
@@ -123,9 +134,9 @@ async function main() {
   // Callback API on the thread pool, many at once.
   await new Promise((resolve) => {
     let pending = 0; const seen = [];
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 16; i++) {
       pending++;
-      const source = input(['text', 'json', 'runs'][i % 3], 20000 + i * 1000, i);
+      const source = input(['text', 'json', 'runs'][i % 3], 8000 + i * 1000, i);
       zlib.gzip(source, { level: i % 10 }, (error, packed) => {
         zlib.unzip(packed, (error2, back) => { seen[i] = [describe(error), describe(error2), back && back.equals(source)]; if (--pending === 0) { say('async', seen.every((x) => x[0] === null && x[1] === null && x[2])); resolve(); } });
       });

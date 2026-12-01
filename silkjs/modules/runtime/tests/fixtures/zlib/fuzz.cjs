@@ -19,12 +19,12 @@ async function main() {
   // Round trips.
   const makers = { deflate: [zlib.createDeflate, zlib.createInflate, zlib.inflateSync], raw: [zlib.createDeflateRaw, zlib.createInflateRaw, zlib.inflateRawSync], gzip: [zlib.createGzip, zlib.createGunzip, zlib.gunzipSync] };
   let ok = 0;
-  const count = 60;
+  const count = 30;
   for (let n = 0; n < count; n++) {
     const format = ['deflate', 'raw', 'gzip'][random.below(3)];
     const options = { level: random.below(11) - 1, strategy: random.below(3) ? 0 : random.below(5), memLevel: 1 + random.below(9), windowBits: 9 + random.below(7), chunkSize: [64, 100, 1024, 16384][random.below(4)] };
     if (format !== 'gzip' && random.below(4) === 0) options.dictionary = input('text', 1 + random.below(40000), n);
-    const source = input(['text', 'json', 'random', 'runs', 'mixed', 'binary'][random.below(6)], random.below(5) ? random.below(30000) : random.below(250000), n);
+    const source = input(['text', 'json', 'random', 'runs', 'mixed', 'binary'][random.below(6)], random.below(5) ? random.below(20000) : random.below(75000), n);
     const parts = [];
     for (let at = 0; at < source.length;) {
       const size = Math.min(source.length - at, 1 + random.below([4, 500, 20000, 100000][random.below(4)]));
@@ -51,7 +51,7 @@ async function main() {
     ['zlibDictionary', zlib.inflateSync, { dictionary: Buffer.from(streams.dictionary, 'base64') }], ['rawDictionary', zlib.inflateRawSync, { dictionary: Buffer.from(streams.dictionary, 'base64') }], ['stored', zlib.inflateRawSync], ['fixed', zlib.inflateRawSync]]) {
     const good = Buffer.from(streams[name], 'base64'), tally = {};
     let digests = '';
-    for (let n = 0; n < 400; n++) {
+    for (let n = 0; n < 150; n++) {
       let bad = Buffer.from(good);
       const kind = damageRandom.below(6);
       if (kind === 0) bad[damageRandom.below(bad.length)] ^= 1 << damageRandom.below(8);

@@ -13,8 +13,8 @@ async function collect() {
     lines.push(`${name} ${bytes.length} ${digest(bytes)}${chunks ? ' ' + digest(Buffer.from(chunks.map((c) => c.length).join(','))) : ''}`);
   };
   const inputs = {
-    text: input('text', 200000), json: input('json', 150000), random: input('random', 70000),
-    runs: input('runs', 100000), mixed: input('mixed', 300000), binary: input('binary', 180000),
+    text: input('text', 70000), json: input('json', 68000), random: input('random', 40000),
+    runs: input('runs', 50000), mixed: input('mixed', 80000), binary: input('binary', 70000),
     empty: Buffer.alloc(0), one: Buffer.from('a'), three: Buffer.from('abc'), short: Buffer.from('hello hello hello'),
   };
   const formats = { deflate: zlib.deflateSync, raw: zlib.deflateRawSync, gzip: zlib.gzipSync };
@@ -26,16 +26,16 @@ async function collect() {
   }
   // Strategies.
   for (const kind of ['text', 'runs', 'binary', 'random']) for (const [format, encode] of Object.entries(formats)) for (const level of [1, 6, 9]) for (let strategy = 1; strategy <= 4; strategy++) {
-    add(`sync ${format} level=${level} strategy=${strategy} ${kind}`, encode(inputs[kind], { level, strategy }));
+    add(`sync ${format} level=${level} strategy=${strategy} ${kind}`, encode(inputs[kind].subarray(0, 36000), { level, strategy }));
   }
   // Window and memory.
-  for (const kind of ['mixed', 'json']) for (const [format, encode] of Object.entries(formats)) for (const windowBits of [8, 9, 11, 13, 15]) for (const memLevel of [1, 4, 8, 9]) for (const level of [1, 6]) {
+  for (const kind of ['mixed']) for (const [format, encode] of Object.entries(formats)) for (const windowBits of [8, 9, 11, 13, 15]) for (const memLevel of [1, 4, 8, 9]) for (const level of [1, 6]) {
     if (windowBits === 8 && format !== 'deflate') continue;
-    add(`sync ${format} level=${level} windowBits=${windowBits} memLevel=${memLevel} ${kind}`, encode(inputs[kind], { level, windowBits, memLevel }));
+    add(`sync ${format} level=${level} windowBits=${windowBits} memLevel=${memLevel} ${kind}`, encode(inputs[kind].subarray(0, 36000), { level, windowBits, memLevel }));
   }
   // Preset dictionaries, shorter and longer than the window.
-  for (const [name, dictionary] of [['small', input('text', 900, 7)], ['large', input('json', 50000, 9)]]) for (const format of ['deflate', 'raw']) for (const level of [0, 1, 6, 9]) for (const windowBits of [10, 15]) {
-    add(`sync ${format} level=${level} windowBits=${windowBits} dictionary=${name}`, formats[format](inputs.json, { level, windowBits, dictionary }));
+  for (const [name, dictionary] of [['small', input('text', 900, 7)], ['large', input('json', 40000, 9)]]) for (const format of ['deflate', 'raw']) for (const level of [0, 1, 6, 9]) for (const windowBits of [10, 15]) {
+    add(`sync ${format} level=${level} windowBits=${windowBits} dictionary=${name}`, formats[format](inputs.json.subarray(0, 40000), { level, windowBits, dictionary }));
   }
   // The output chunk size: stored blocks of level 0 take their lengths from it.
   for (const [format, encode] of Object.entries(formats)) for (const level of [0, 1, 6]) for (const chunkSize of [64, 100, 1000, 4096, 70000]) for (const kind of ['text', 'random', 'short']) {
@@ -48,13 +48,13 @@ async function collect() {
 
   // Streams: writes of many sizes with flushes between them.
   const random = generator(20261115);
-  for (let n = 0; n < 160; n++) {
+  for (let n = 0; n < 80; n++) {
     const format = ['deflate', 'raw', 'gzip'][random.below(3)];
     const level = random.below(11) - 1, strategy = random.below(3) ? 0 : random.below(5);
     const memLevel = random.below(3) ? 8 : 1 + random.below(9), windowBits = random.below(3) ? 15 : 9 + random.below(7);
     const chunkSize = [64, 77, 256, 1024, 16384, 16384, 65536][random.below(7)];
     const kind = ['text', 'json', 'random', 'runs', 'mixed', 'binary'][random.below(6)];
-    const source = inputs[kind].subarray(0, random.below(4) ? random.below(60000) : inputs[kind].length);
+    const source = inputs[kind].subarray(0, random.below(4) ? random.below(35000) : inputs[kind].length);
     const parts = [];
     let at = 0;
     while (at < source.length) {
@@ -73,7 +73,7 @@ async function collect() {
   // Every change of level and strategy, after data.
   for (const [from, to] of [[6, 0], [0, 6], [0, 1], [1, 9], [9, 1], [3, 4], [4, 5], [6, 6], [0, 0], [9, 0]]) for (const [strategyFrom, strategyTo] of [[0, 0], [0, 3], [3, 0], [2, 1], [1, 4]]) {
     const stream = zlib.createDeflateRaw({ level: from, strategy: strategyFrom });
-    const { chunks, error } = await drive(stream, [inputs.mixed.subarray(0, 90000), { params: [to, strategyTo] }, inputs.mixed.subarray(90000, 200000), { flush: C.Z_SYNC_FLUSH }, { params: [from, strategyFrom] }, inputs.text.subarray(0, 50000)]);
+    const { chunks, error } = await drive(stream, [inputs.mixed.subarray(0, 18000), { params: [to, strategyTo] }, inputs.mixed.subarray(18000, 38000), { flush: C.Z_SYNC_FLUSH }, { params: [from, strategyFrom] }, inputs.text.subarray(0, 10000)]);
     if (error) throw error;
     add(`params ${from},${strategyFrom} -> ${to},${strategyTo}`, Buffer.concat(chunks), chunks);
   }

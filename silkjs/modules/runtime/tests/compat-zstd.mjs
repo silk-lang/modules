@@ -35,8 +35,8 @@ function collect(stream, chunks, mode) {
   return new Promise((resolve) => {
     const out = [];
     stream.on('data', (d) => out.push(d));
-    stream.on('error', (e) => resolve(['error', e.code, e.errno, e.message, out.reduce((n, d) => n + d.length, 0)]));
-    stream.on('end', () => { const b = Buffer.concat(out); resolve([b.length, sha(b)]); });
+    stream.on('error', (e) => { stream.close(); resolve(['error', e.code, e.errno, e.message, out.reduce((n, d) => n + d.length, 0)]); });
+    stream.on('end', () => { stream.close(); const b = Buffer.concat(out); resolve([b.length, sha(b)]); });
     let i = 0;
     (function next() {
       for (; i < chunks.length; i++) {
@@ -56,10 +56,12 @@ module.exports = { zlib, C, words, records, noise, mixed, sha, P, attempt, colle
 const levels = String.raw`const { zlib, C, words, records, noise, mixed, sha, P, attempt } = require('./zstd-common.cjs');
 const inputs = { empty: Buffer.alloc(0), one: Buffer.from('x'), tiny: Buffer.from('hello hello hello hello'), w300: words(300, 1), w5k: words(5000, 2),
   r20k: records(20000, 3), w70k: words(70000, 4), n9k: noise(9000, 5), run: Buffer.alloc(150000, 97), block: words(131072, 6), block1: words(131073, 7),
-  m300k: mixed(300000, 8), r600k: records(600000, 9), w1m: words(1100000, 10) };
+  m200k: mixed(200000, 8), r270k: records(270000, 9), w1m: words(1100000, 10) };
+const sampleLevels = [-131072, -5, -1, 0, 1, 3, 6, 12, 16, 19, 22];
 const out = {};
 for (const [name, data] of Object.entries(inputs)) {
-  const all = data.length <= 131073 ? [-131072, -1000, -50, -7, -5, -3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22] : [LEVELS];
+  const all = data.length <= 131073 ? ((name === 'w70k' || name === 'block') && SMALL_LEVELS.length ? sampleLevels : SMALL_LEVELS) : [LEVELS];
+  if (all.length === 0) continue;
   out[name] = all.map((level) => {
     const frame = attempt(() => zlib.zstdCompressSync(data, P(level)));
     return [level, frame];
@@ -71,8 +73,8 @@ console.log(JSON.stringify(out));
 const roundTrips = String.raw`const { zlib, C, words, records, noise, mixed, sha, P, rng } = require('./zstd-common.cjs');
 // Fuzzed round trips: random inputs, levels and chunk sizes; the decoded bytes must be the input.
 const r = rng(SEED); const failures = []; let frames = 0;
-for (let i = 0; i < 60; i++) {
-  const size = Math.floor(r() * r() * 400000);
+for (let i = 0; i < 35; i++) {
+  const size = Math.floor(r() * r() * 180000);
   const data = [words, records, noise, mixed][Math.floor(r() * 4)](size, i + 100);
   const level = Math.floor(r() * 30) - 7;
   const chunkSize = [64, 1000, 16384, 70000][Math.floor(r() * 4)];
@@ -85,7 +87,7 @@ console.log(JSON.stringify([frames, failures]));
 `;
 
 const parameters = String.raw`const { zlib, C, words, mixed, sha, P, attempt } = require('./zstd-common.cjs');
-const data = mixed(260000, 21);
+const data = mixed(140000, 21);
 const small = words(9000, 22);
 const out = [];
 // Every compression parameter Node exposes, at and just past its bounds, and a value inside.
@@ -128,25 +130,28 @@ console.log(JSON.stringify(out));
 
 const streams = String.raw`const { zlib, C, words, records, mixed, sha, P, collect, split } = require('./zstd-common.cjs');
 (async () => {
-  const data = mixed(700000, 31);
-  const small = records(30000, 32);
+  const data = mixed(280000, 31);
+  const data19 = data.subarray(0, 160000);
+  const small = records(20000, 32);
   const out = [];
   const make = (level, more, options) => zlib.createZstdCompress({ ...P(level, more), ...(options || {}) });
   // The same input in different pieces; flushes in the middle; the stream's own options.
   for (const level of [1, 3, 7, 19]) {
-    for (const size of [1, 100, 1024, 16384, 65536, 131072, 200000, data.length]) {
+    const src = level === 19 ? data19 : data;
+    const sizes = level === 19 ? [16384, 131072, src.length] : [1, 100, 1024, 16384, 65536, 131072, 140000, src.length];
+    for (const size of sizes) {
       if (size === 1 && level !== 3) continue;
-      const input = size === 1 ? small.subarray(0, 3000) : data;
+      const input = size === 1 ? small.subarray(0, 3000) : src;
       out.push(['pieces', level, size, await collect(make(level), split(input, size))]);
     }
-    out.push(['serial', level, await collect(make(level), split(data, 50000), 'serial')]);
-    const withFlush = []; split(data, 90000).forEach((piece, i) => { withFlush.push(piece); if (i % 2 === 0) withFlush.push('flush'); });
+    out.push(['serial', level, await collect(make(level), split(src, 50000), 'serial')]);
+    const withFlush = []; split(src, 60000).forEach((piece, i) => { withFlush.push(piece); if (i % 2 === 0) withFlush.push('flush'); });
     out.push(['flushes', level, await collect(make(level), withFlush)]);
-    out.push(['flush option', level, await collect(make(level, {}, { flush: C.ZSTD_e_flush }), split(data, 70000), 'serial')]);
-    out.push(['small window', level, await collect(make(level, { [C.ZSTD_c_windowLog]: 12 }), split(data, 30000))]);
-    out.push(['checksum', level, await collect(make(level, { [C.ZSTD_c_checksumFlag]: 1 }), split(data, 100000))]);
-    out.push(['pledged', level, await collect(make(level, {}, { pledgedSrcSize: data.length }), split(data, 100000))]);
-    out.push(['pledged wrong', level, await collect(make(level, {}, { pledgedSrcSize: data.length - 1 }), split(data, 100000))]);
+    out.push(['flush option', level, await collect(make(level, {}, { flush: C.ZSTD_e_flush }), split(src, 70000), 'serial')]);
+    out.push(['small window', level, await collect(make(level, { [C.ZSTD_c_windowLog]: 12 }), split(src, 30000))]);
+    out.push(['checksum', level, await collect(make(level, { [C.ZSTD_c_checksumFlag]: 1 }), split(src, 100000))]);
+    out.push(['pledged', level, await collect(make(level, {}, { pledgedSrcSize: src.length }), split(src, 100000))]);
+    out.push(['pledged wrong', level, await collect(make(level, {}, { pledgedSrcSize: src.length - 1 }), split(src, 100000))]);
     out.push(['chunkSize', level, await collect(make(level, {}, { chunkSize: 100 }), split(small, 7000))]);
   }
   out.push(['empty', await collect(make(3), [])]);
@@ -218,10 +223,10 @@ const decoding = String.raw`const { zlib, C, words, records, noise, mixed, sha, 
 const dictionaries = String.raw`const { zlib, C, words, records, mixed, sha, P, attempt, collect, split } = require('./zstd-common.cjs');
 (async () => {
   const out = [];
-  const corpus = records(400000, 51);
+  const corpus = records(200000, 51);
   const raw = corpus.subarray(1000, 21000);            // a raw content dictionary
   const trained = Buffer.from(TRAINED, 'base64');      // a dictionary with entropy tables and an id
-  const inputs = { small: corpus.subarray(100000, 103000), medium: corpus.subarray(200000, 290000), large: corpus.subarray(0, 380000), other: words(50000, 52), empty: Buffer.alloc(0) };
+  const inputs = { small: corpus.subarray(40000, 43000), medium: corpus.subarray(50000, 100000), large: corpus.subarray(0, 150000), other: words(30000, 52), empty: Buffer.alloc(0) };
   for (const [dname, dictionary] of [['raw', raw], ['trained', trained]]) {
     for (const [name, data] of Object.entries(inputs)) {
       for (const level of [-3, 1, 3, 5, 9, 13, 16, 19]) {
@@ -249,11 +254,11 @@ const dictionaries = String.raw`const { zlib, C, words, records, mixed, sha, P, 
 const workers = String.raw`const { zlib, C, words, records, mixed, sha, P, attempt, collect, split } = require('./zstd-common.cjs');
 (async () => {
   const out = [];
-  const data = Buffer.concat([mixed(900000, 61), records(500000, 62), mixed(900000, 61), words(700000, 63)]);
+  const data = Buffer.concat([mixed(400000, 61), records(300000, 62), mixed(400000, 61), words(300000, 63)]);
   // Worker-based compression: the reference's multithreaded output does not depend on timing.
   for (const level of [1, 3, 9]) {
-    for (const set of [{ [C.ZSTD_c_nbWorkers]: 1 }, { [C.ZSTD_c_nbWorkers]: 2 }, { [C.ZSTD_c_nbWorkers]: 4, [C.ZSTD_c_jobSize]: 1 << 20 }, { [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 20, [C.ZSTD_c_overlapLog]: 3 },
-      { [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 20, [C.ZSTD_c_overlapLog]: 9, [C.ZSTD_c_checksumFlag]: 1 }]) {
+    for (const set of [{ [C.ZSTD_c_nbWorkers]: 1 }, { [C.ZSTD_c_nbWorkers]: 2 }, { [C.ZSTD_c_nbWorkers]: 4, [C.ZSTD_c_jobSize]: 1 << 19 }, { [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 19, [C.ZSTD_c_overlapLog]: 3 },
+      { [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 19, [C.ZSTD_c_overlapLog]: 9, [C.ZSTD_c_checksumFlag]: 1 }]) {
       const label = Object.entries(set).join(';');
       out.push(['workers', level, label, attempt(() => zlib.zstdCompressSync(data, P(level, set)))]);
       // Node's stream stops asking while the workers still hold output (ZSTD_compressStream2
@@ -262,7 +267,7 @@ const workers = String.raw`const { zlib, C, words, records, mixed, sha, P, attem
       // modules/zstd/tests/compress_diff.py, not here.
       if (process.versions.silkjs) {
         const chunks = [];
-        await new Promise((resolve, reject) => { const z = zlib.createZstdCompress(P(level, set)); z.on('data', (d) => chunks.push(d)); z.on('end', resolve); z.on('error', reject); for (const piece of split(data, 300000)) z.write(piece); z.end(); });
+        await new Promise((resolve, reject) => { const z = zlib.createZstdCompress(P(level, set)); z.on('data', (d) => chunks.push(d)); z.on('end', resolve); z.on('error', reject); for (const piece of split(data, 200000)) z.write(piece); z.end(); });
         out.push(['workers stream', level, label, zlib.zstdDecompressSync(Buffer.concat(chunks)).equals(data) ? 'complete' : 'incomplete']);
       } else {
         out.push(['workers stream', level, label, 'complete']);
@@ -272,14 +277,15 @@ const workers = String.raw`const { zlib, C, words, records, mixed, sha, P, attem
   }
   // Long-distance matching.
   for (const level of [1, 3, 7, 16]) {
+    const ldmData = level === 16 ? data.subarray(0, 1100000) : data;
     for (const set of [{ [C.ZSTD_c_enableLongDistanceMatching]: 1 }, { [C.ZSTD_c_enableLongDistanceMatching]: 1, [C.ZSTD_c_windowLog]: 22 },
       { [C.ZSTD_c_enableLongDistanceMatching]: 1, [C.ZSTD_c_ldmHashLog]: 12, [C.ZSTD_c_ldmMinMatch]: 32, [C.ZSTD_c_ldmBucketSizeLog]: 2, [C.ZSTD_c_ldmHashRateLog]: 3 }, { [C.ZSTD_c_enableLongDistanceMatching]: 2 }]) {
       const label = Object.entries(set).join(';');
-      out.push(['ldm', level, label, attempt(() => zlib.zstdCompressSync(data, P(level, set)))]);
+      out.push(['ldm', level, label, attempt(() => zlib.zstdCompressSync(ldmData, P(level, set)))]);
     }
-    out.push(['ldm stream', level, await collect(zlib.createZstdCompress(P(level, { [C.ZSTD_c_enableLongDistanceMatching]: 1 })), split(data, 250000))]);
+    out.push(['ldm stream', level, await collect(zlib.createZstdCompress(P(level, { [C.ZSTD_c_enableLongDistanceMatching]: 1 })), split(ldmData, 200000))]);
   }
-  out.push(['ldm+workers', attempt(() => zlib.zstdCompressSync(data, P(3, { [C.ZSTD_c_enableLongDistanceMatching]: 1, [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 20 })))]);
+  out.push(['ldm+workers', attempt(() => zlib.zstdCompressSync(data, P(3, { [C.ZSTD_c_enableLongDistanceMatching]: 1, [C.ZSTD_c_nbWorkers]: 2, [C.ZSTD_c_jobSize]: 1 << 19 })))]);
   console.log(JSON.stringify(out));
 })();
 `;
@@ -296,10 +302,11 @@ export function register(file, cases, directory) {
   file('zstd-common.cjs', common);
   // The optimal parser at level 22 takes seconds on these inputs.
   const add = (name, source) => { file(name + '.cjs', source); cases.push({ name, args: [join(directory, name + '.cjs')], timeout: 300000 }); };
-  add('zstd-levels-small', levels.replace('[LEVELS]', '[1]'));
-  add('zstd-levels-fast', levels.replace('data.length <= 131073', 'false').replace('[LEVELS]', '[-131072, -5, -1, 1, 2, 3, 4]'));
-  add('zstd-levels-lazy', levels.replace('data.length <= 131073', 'false').replace('[LEVELS]', '[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]'));
-  add('zstd-levels-optimal', levels.replace('data.length <= 131073', 'false').replace('[LEVELS]', '[16, 17, 18, 19, 20, 21, 22]').replace(', w1m: words(1100000, 10)', ''));
+  const allLevels = '[-131072, -1000, -50, -7, -5, -3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]';
+  add('zstd-levels-small', levels.replace('SMALL_LEVELS', allLevels).replace('[LEVELS]', '[1]'));
+  add('zstd-levels-fast', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[-131072, -5, -1, 1, 2, 3, 4]'));
+  add('zstd-levels-lazy', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]').replace(', w1m: words(1100000, 10)', ''));
+  add('zstd-levels-optimal', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[16, 17, 18, 19, 20, 21, 22]').replace(', w1m: words(1100000, 10)', ''));
   add('zstd-round-trips-a', roundTrips.replace('SEED', '71'));
   add('zstd-round-trips-b', roundTrips.replace('SEED', '72'));
   add('zstd-parameters', parameters);

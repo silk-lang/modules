@@ -461,8 +461,7 @@ For people and agents looking at a running UI (`inspect.silk`):
 
 ```sh
 silk test --manifest-path modules/tree/tests/silk.toml --root src/tests.silk
-silk build --manifest-path modules/tree/tests/silk.toml
-build/x86_64-unknown-linux-gnu/dev/ui-tree-tests modules/tree/tests/goldens [--update]
+SILK_UPDATE_GOLDENS=1 silk test --manifest-path modules/tree/tests/silk.toml --root src/tests.silk --filter golden
 silk task browser check-tree
 silk test --manifest-path modules/tree/window/tests/silk.toml --root src/tests.silk
 silk task native demo modules/tree/demo -- check

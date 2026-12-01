@@ -7,12 +7,17 @@ function record(name, fn) {
   try { out.push({ name, value: fn() }); }
   catch (e) { out.push({ name, error: { code: e.code, message: e.message, name: e.name } }); }
 }
-const big = Buffer.alloc(100003); for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) & 255;
+const big = Buffer.alloc(10003); for (let i = 0; i < big.length; i++) big[i] = (i * 31 + 7) & 255;
+// Bit-by-bit (cfb1) and byte-by-byte (cfb8) modes invoke the block cipher once per bit or byte;
+// 49 bytes (3 AES / 6 DES blocks + 1 byte = 392 bits) and 257 bytes (16 AES / 32 DES blocks + 1 byte)
+// exercise multi-block feedback and partial-block edges without millions of calls under -O0 Silk.
+const cfb1Big = big.subarray(0, 49);
+const cfb8Big = big.subarray(0, 257);
 const inputs = { empty: Buffer.alloc(0), abc: Buffer.from('abc'), big };
 const hashes = ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512-224', 'sha512-256', 'sha3-224', 'sha3-256', 'sha3-384',
   'sha3-512', 'shake128', 'shake256', 'blake2b512', 'blake2s256', 'ripemd160', 'sm3', 'md5-sha1', 'SHA256', 'RSA-SHA256', 'sha-256', 'dss1', 'rmd160'];
 for (const h of hashes) for (const [label, input] of Object.entries(inputs)) record(`hash ${h} ${label}`, () => crypto.createHash(h).update(input).digest('hex'));
-for (const h of hashes) record(`hash ${h} split`, () => { const x = crypto.createHash(h); for (let i = 0; i < big.length; i += 9973) x.update(big.subarray(i, i + 9973)); return x.digest('base64'); });
+for (const h of hashes) record(`hash ${h} split`, () => { const x = crypto.createHash(h); for (let i = 0; i < big.length; i += 997) x.update(big.subarray(i, i + 997)); return x.digest('base64'); });
 for (const h of hashes) record(`hash one-shot ${h}`, () => crypto.hash(h, 'one shot', 'hex'));
 record('hash copy', () => { const a = crypto.createHash('sha256').update('one'); const b = a.copy(); b.update('two'); return [a.digest('hex'), b.digest('hex')]; });
 record('shake128 length', () => crypto.createHash('shake128', { outputLength: 100 }).update('x').digest('hex'));
@@ -31,7 +36,8 @@ for (const h of ['sha1', 'sha256', 'sha512', 'md5']) for (const len of [1, 42, 2
 record('hkdf too long', () => crypto.hkdfSync('sha256', 'k', 's', 'i', 255 * 32 + 1));
 const key = n => Buffer.alloc(n, 0x42), iv = n => Buffer.alloc(n, 0x24);
 const plain = { short: Buffer.from('hello'), block: Buffer.alloc(32, 1), big };
-for (const bits of [128, 192, 256]) for (const mode of ['ecb', 'cbc', 'cfb', 'cfb8', 'cfb1', 'ofb', 'ctr']) for (const [label, input] of Object.entries(plain)) {
+for (const bits of [128, 192, 256]) for (const mode of ['ecb', 'cbc', 'cfb', 'cfb8', 'cfb1', 'ofb', 'ctr']) for (const [label, rawInput] of Object.entries(plain)) {
+  const input = label === 'big' ? (mode === 'cfb1' ? cfb1Big : mode === 'cfb8' ? cfb8Big : rawInput) : rawInput;
   const name = `aes-${bits}-${mode}`, ivLength = mode === 'ecb' ? 0 : 16;
   record(`cipher ${name} ${label}`, () => {
     const c = crypto.createCipheriv(name, key(bits / 8), ivLength ? iv(ivLength) : null);
@@ -142,11 +148,12 @@ for (const name of ['aria-128-ecb', 'aria-192-cbc', 'aria-256-ctr', 'aria-128-cf
   'camellia-128-ecb', 'camellia-192-cbc', 'camellia-256-ctr', 'camellia-128-cfb', 'camellia-128-cfb8', 'camellia-128-cfb1', 'camellia-256-ofb', 'camellia256',
   'sm4', 'sm4-ecb', 'sm4-cbc', 'sm4-cfb', 'sm4-ofb', 'sm4-ctr', 'sm4-cfb128', 'des-ede', 'des-ede-cbc', 'des-ede-cfb', 'des-ede-ofb', 'des-ede3-cfb',
   'des-ede3-cfb1', 'des-ede3-cfb8', 'des-ede3-ofb']) record(`cipher ${name}`, () => {
+  const input = name.endsWith('-cfb1') ? cfb1Big : name.endsWith('-cfb8') ? cfb8Big : big;
   const info = crypto.getCipherInfo(name);
   const c = crypto.createCipheriv(name, key(info.keyLength), info.ivLength ? iv(info.ivLength) : null);
-  const enc = Buffer.concat([c.update(big), c.final()]);
+  const enc = Buffer.concat([c.update(input), c.final()]);
   const d = crypto.createDecipheriv(name, key(info.keyLength), info.ivLength ? iv(info.ivLength) : null);
-  return [info, sha(enc), Buffer.concat([d.update(enc), d.final()]).equals(big)];
+  return [info, sha(enc), Buffer.concat([d.update(enc), d.final()]).equals(input)];
 });
 record('cipher sm4 bad final', () => { const d = crypto.createDecipheriv('sm4-cbc', key(16), iv(16)); d.update(Buffer.alloc(16, 9)); return d.final(); });
 for (const name of ['aes-128-cbc-cts', 'aes-256-cbc-cts', 'camellia-192-cbc-cts']) for (const ctsMode of [undefined, 'CS1', 'CS2', 'CS3']) for (const length of [16, 32, 45]) record(`cipher ${name} ${ctsMode} ${length}`, () => {

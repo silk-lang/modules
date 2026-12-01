@@ -65,7 +65,8 @@ same share of samples in every function. The cause is the host, not the code; ro
 medians, and a change is kept on its instruction count, not on one round of the clock.
 
 Code: `modules/jit/src/x64_backend.silk` (frame mode: `lowerOnFrame`, `callOnFrame`,
-`stepOnFrame`, `siteSlot`, `stored`), `x64_frame_exit.silk` (the exit helper), `x64_exits.silk`
+`stepOnFrame`, `siteSlot`, `stored`), `x64_frame.silk` (`FramePlan`, the prologue and
+construct entry, `frameTails`, `ownFrame` and `frameInto`), `x64_frame_exit.silk` (the exit helper), `x64_exits.silk`
 (exit records and stubs), `ssa_shapes.silk` (shape facts and remembered properties),
 `ssa_ownership.silk` (`borrowFields`), `jit_runtime.silk` (`jitTierUp`, `compileOptimized`,
 `noteLeft`, `siteShapesOf`, `candidates`), `baseline.silk` (the stubs and tails optimized code uses); in the

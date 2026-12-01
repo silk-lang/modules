@@ -53,6 +53,7 @@ int main(void) {
 SILK_SOURCE = r'''
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.core.effect { Effect }
+import silk.core.result { Result }
 import silk.collections.list { List }
 import silk.io.writer_native { StdoutWriter }
 import silk.io.writer { Writer, WriterError }
@@ -65,8 +66,8 @@ import js_strings { Strings }
 import js_string_types { StringOwner, StringLengthError }
 import js_regexp_compile { compileString }
 import regexp_types { RegExpSyntaxError, RegExpStackOverflow }
-struct Input { data: &[u8], at: usize }
-impl Input {
+struct Input<'a> { data: &'a [u8], at: usize }
+impl<'a> Input<'a> {
  fn word(self:&mut Self)->u32 { let n=readU32(self.data,self.at) self.at=self.at+4 return n }
  effect fn text(self:&mut Self)->ValueBits ! OutOfMemoryError | StringLengthError ? &mut Allocator {
   let n=u32.toUsize(self.word()) let mut units=List<u16>.make() let mut i:usize=0
@@ -100,10 +101,17 @@ effect fn probe()->() ! OutOfMemoryError | StringLengthError | RegExpStackOverfl
   run Writer.writeAll(out.asSlice()) i=i+1
  }
 }
-pub effect fn main()->i32 ! OutOfMemoryError | StringLengthError | RegExpStackOverflow | WriterError {
+effect fn start()->i32 ! OutOfMemoryError | StringLengthError | RegExpStackOverflow | WriterError {
  let mut allocator=Allocator.systemAllocatorProvider() let mut writer=StdoutWriter.make()
  run probe() |> Effect.provideMut<Allocator>(&mut allocator) |> Effect.provideMut<Writer>(&mut writer)
  return 0
+}
+pub effect fn main()->i32 {
+ let outcome=run Effect.result(start())
+ return match move outcome {
+  Result<i32, OutOfMemoryError | StringLengthError | RegExpStackOverflow | WriterError>.Success { value } => value
+  Result<i32, OutOfMemoryError | StringLengthError | RegExpStackOverflow | WriterError>.Failure { .. } => 70
+ }
 }
 '''
 
@@ -162,7 +170,7 @@ def main():
         shutil.copytree(ROOT/'src', temp/'src')
         literal = 'b"' + ''.join(f'\\x{byte:02x}' for byte in data) + '"'
         (temp/'src/main.silk').write_text(SILK_SOURCE.replace('FIXTURE_DATA', literal))
-        version = tomllib.loads((ROOT/'silk.toml').read_text())['package']['silk-version']
+        version = toolchain.release_version()
         (temp/'silk.toml').write_text(f'[package]\nname="regexp-values-oracle"\nversion="0.0.0"\nsilk-version="{version}"\n')
         command = [executable_path(args.silk), 'run', '--quiet', '--release']
         if args.stdlib:

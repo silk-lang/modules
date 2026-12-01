@@ -1,0 +1,610 @@
+//! Pure-Silk KTX2 container parser and OpenEXR HDR scanline decoder with GPU upload helpers.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.staging { f16ToF32, f32ToF16, writeTexture2d }
+import gfx_render.resources { ResourceStore, TextureHandle }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.i32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import webgpu_sys.generated_webgpu as sys
+
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37
+pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43
+pub const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97
+
+/// Errors returned by KTX2 and OpenEXR texture decoders.
+pub union TextureDecodeError {
+  InvalidMagic,
+  UnsupportedFormat,
+  UnsupportedCompression,
+  TruncatedData,
+  InvalidDimensions,
+}
+
+/// Decoded KTX2 2D mipmapped texture in tightly packed RGBA8 or RGBA16F format.
+pub struct Ktx2Image {
+  pub width: u32,
+  pub height: u32,
+  pub vkFormat: u32,
+  pub mipDims: List<[u32; 2]>,
+  pub mipBytes: List<List<u8> >,
+}
+
+/// Decoded OpenEXR scanline HDR image stored as linear `[r, g, b, a]` `f32` pixels (and half-float bytes).
+pub struct ExrImage {
+  pub width: u32,
+  pub height: u32,
+  pub rgbaF32: List<f32>,
+}
+
+struct ExrChannel {
+  kind: i32,  // 0=UINT, 1=HALF, 2=FLOAT
+  chRole: u8, // 0=R, 1=G, 2=B, 3=A, 4=other
+}
+
+impl Copy for ExrChannel {}
+
+fn readU16Le(data: &[u8], off: usize) -> u16 {
+  let b0 = u8.toU16(data[off])
+  let b1 = u8.toU16(data[off + 1])
+  return b0 | u16.shiftLeft(b1, 8)
+}
+
+fn readU32Le(data: &[u8], off: usize) -> u32 {
+  let b0 = u8.toU32(data[off])
+  let b1 = u8.toU32(data[off + 1])
+  let b2 = u8.toU32(data[off + 2])
+  let b3 = u8.toU32(data[off + 3])
+  return b0 | u32.shiftLeft(b1, 8) | u32.shiftLeft(b2, 16) | u32.shiftLeft(b3, 24)
+}
+
+fn readI32Le(data: &[u8], off: usize) -> i32 {
+  return u32.toI32(readU32Le(data, off))
+}
+
+fn readU64Le(data: &[u8], off: usize) -> u64 {
+  let lo = u32.toU64(readU32Le(data, off))
+  let hi = u32.toU64(readU32Le(data, off + 4))
+  return lo | u64.shiftLeft(hi, 32)
+}
+
+effect fn appendU16Le(out: &mut List<u8>, v: u16) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(u16.toU8(v & 0xFF))
+  run out.append(u16.toU8(u16.shiftRight(v, 8) & 0xFF))
+}
+
+effect fn appendU32Le(out: &mut List<u8>, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.append(u32.toU8(v & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 8) & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 16) & 0xFF))
+  run out.append(u32.toU8(u32.shiftRight(v, 24) & 0xFF))
+}
+
+effect fn appendU64Le(out: &mut List<u8>, v: u64) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendU32Le(&mut out, u64.toU32(v & 0xFFFFFFFF))
+  run appendU32Le(&mut out, u64.toU32(u64.shiftRight(v, 32) & 0xFFFFFFFF))
+}
+
+fn writeU32LeAt(buf: &mut [u8], off: usize, v: u32) -> () {
+  buf[off] = u32.toU8(v & 0xFF)
+  buf[off + 1] = u32.toU8(u32.shiftRight(v, 8) & 0xFF)
+  buf[off + 2] = u32.toU8(u32.shiftRight(v, 16) & 0xFF)
+  buf[off + 3] = u32.toU8(u32.shiftRight(v, 24) & 0xFF)
+}
+
+fn writeU64LeAt(buf: &mut [u8], off: usize, v: u64) -> () {
+  writeU32LeAt(&mut buf, off, u64.toU32(v & 0xFFFFFFFF))
+  writeU32LeAt(&mut buf, off + 4, u64.toU32(u64.shiftRight(v, 32) & 0xFFFFFFFF))
+}
+
+fn ktx2BytesPerPixel(vkFormat: u32) -> u32 {
+  if vkFormat == VK_FORMAT_R8G8B8A8_UNORM || vkFormat == VK_FORMAT_R8G8B8A8_SRGB {
+    return 4
+  }
+  if vkFormat == VK_FORMAT_R16G16B16A16_SFLOAT {
+    return 8
+  }
+  return 0
+}
+
+fn maxMipDim(base: u32, level: u32) -> u32 {
+  let d = u32.shiftRight(base, level)
+  return if d > 0 { d } else { 1 }
+}
+
+/// Decodes a KTX2 v2.0 2D uncompressed texture with mip chain.
+pub effect fn decodeKtx2(
+  bytes: &[u8],
+) -> Ktx2Image ! TextureDecodeError | OutOfMemoryError ? &mut Allocator {
+  let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+  if bytes.length < 80 {
+    fail TextureDecodeError.InvalidMagic
+  }
+  let mut mi: usize = 0
+  while mi < 12 {
+    if bytes[mi] != magic[mi] {
+      fail TextureDecodeError.InvalidMagic
+    }
+    mi = mi + 1
+  }
+
+  let vkFormat = readU32Le(bytes, 12)
+  let bpp = ktx2BytesPerPixel(vkFormat)
+  if bpp == 0 {
+    fail TextureDecodeError.UnsupportedFormat
+  }
+  let width = readU32Le(bytes, 20)
+  let height = readU32Le(bytes, 24)
+  let depth = readU32Le(bytes, 28)
+  let faceCount = readU32Le(bytes, 36)
+  let levelCountRaw = readU32Le(bytes, 40)
+  let supercompression = readU32Le(bytes, 44)
+  if width == 0 || height == 0 || depth > 1 || faceCount != 1 {
+    fail TextureDecodeError.InvalidDimensions
+  }
+  if supercompression != 0 {
+    fail TextureDecodeError.UnsupportedCompression
+  }
+  let levelCount: u32 = if levelCountRaw == 0 { 1 } else { levelCountRaw }
+  let indexEnd: usize = 80 + u32.toUsize(levelCount) * 24
+  if bytes.length < indexEnd {
+    fail TextureDecodeError.TruncatedData
+  }
+
+  let mut mipDims = List<[u32; 2]>.make()
+  let mut mipBytes = List<List<u8> >.make()
+  let mut lvl: u32 = 0
+  while lvl < levelCount {
+    let entryOff = 80 + u32.toUsize(lvl) * 24
+    let byteOffset = readU64Le(bytes, entryOff)
+    let byteLength = readU64Le(bytes, entryOff + 8)
+    let mw = maxMipDim(width, lvl)
+    let mh = maxMipDim(height, lvl)
+    let expectedBytes = mw * mh * bpp
+    if byteLength < u32.toU64(expectedBytes) {
+      fail TextureDecodeError.TruncatedData
+    }
+    let start = u64.toUsize(byteOffset)
+    let len = u64.toUsize(byteLength)
+    if start + len > bytes.length {
+      fail TextureDecodeError.TruncatedData
+    }
+    let mut levelBuf = List<u8>.make()
+    let expectedUsize = u32.toUsize(expectedBytes)
+    run levelBuf.reserve(expectedUsize)
+    let mut bi: usize = 0
+    while bi < expectedUsize {
+      run levelBuf.append(bytes[start + bi])
+      bi = bi + 1
+    }
+    run mipDims.append([mw, mh])
+    run mipBytes.append(move levelBuf)
+    lvl = lvl + 1
+  }
+
+  return Ktx2Image {
+    width: width,
+    height: height,
+    vkFormat: vkFormat,
+    mipDims: move mipDims,
+    mipBytes: move mipBytes,
+  }
+}
+
+/// Encodes an uncompressed KTX2 v2.0 container (for tests and asset packaging).
+pub effect fn encodeKtx2Uncompressed(
+  width: u32,
+  height: u32,
+  vkFormat: u32,
+  mips: &[&[u8]],
+) -> List<u8> ! TextureDecodeError | OutOfMemoryError ? &mut Allocator {
+  let bpp = ktx2BytesPerPixel(vkFormat)
+  if bpp == 0 {
+    fail TextureDecodeError.UnsupportedFormat
+  }
+  if width == 0 || height == 0 || mips.length == 0 {
+    fail TextureDecodeError.InvalidDimensions
+  }
+  let levelCount = usize.toU32(mips.length)
+  let mut out = List<u8>.make()
+  let magic: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+  run out.appendSlice(&magic)
+  run appendU32Le(&mut out, vkFormat)
+  run appendU32Le(&mut out, if bpp == 8 { 2 } else { 1 })
+  run appendU32Le(&mut out, width)
+  run appendU32Le(&mut out, height)
+  run appendU32Le(&mut out, 0)
+  run appendU32Le(&mut out, 0)
+  run appendU32Le(&mut out, 1)
+  run appendU32Le(&mut out, levelCount)
+  run appendU32Le(&mut out, 0) // supercompression = None
+  // dfd/kvd/sgd offsets/lengths (all 0)
+  run appendU32Le(&mut out, 0)
+  run appendU32Le(&mut out, 0)
+  run appendU32Le(&mut out, 0)
+  run appendU32Le(&mut out, 0)
+  run appendU64Le(&mut out, 0)
+  run appendU64Le(&mut out, 0)
+
+  let indexStart = out.length()
+  run out.appendRepeated(0, mips.length * 24)
+  let mut i: usize = 0
+  while i < mips.length {
+    let dataOff = usize.toU64(out.length())
+    let dataLen = usize.toU64(mips[i].length)
+    run out.appendSlice(mips[i])
+    let slot = indexStart + i * 24
+    let mut mutSlice = out.asMutSlice()
+    writeU64LeAt(&mut mutSlice, slot, dataOff)
+    writeU64LeAt(&mut mutSlice, slot + 8, dataLen)
+    writeU64LeAt(&mut mutSlice, slot + 16, dataLen)
+    i = i + 1
+  }
+  return move out
+}
+
+/// Decodes and uploads a KTX2 image into [`ResourceStore`] with full mip levels.
+pub effect fn uploadKtx2Texture(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  label: &[u8],
+  ktx2Bytes: &[u8],
+) -> TextureHandle ! TextureDecodeError | GfxError | OutOfMemoryError ? &mut Allocator {
+  let img = move run decodeKtx2(ktx2Bytes)
+  let dims = img.mipDims.asSlice()
+  let mips = img.mipBytes.asSlice()
+  let mut mipSlices = List<&[u8]>.make()
+  let mut i: usize = 0
+  while i < mips.length {
+    run mipSlices.append(mips[i].asSlice())
+    i = i + 1
+  }
+  let fmt = if img.vkFormat == VK_FORMAT_R16G16B16A16_SFLOAT {
+    sys.WGPUTextureFormat_RGBA16Float
+  } else if img.vkFormat == VK_FORMAT_R8G8B8A8_SRGB {
+    sys.WGPUTextureFormat_RGBA8UnormSrgb
+  } else {
+    sys.WGPUTextureFormat_RGBA8Unorm
+  }
+  let bpp: u32 = if img.vkFormat == VK_FORMAT_R16G16B16A16_SFLOAT { 8 } else { 4 }
+  return run resources.createMipTextureWithFormat(
+    gfx,
+    label,
+    img.width,
+    img.height,
+    fmt,
+    bpp,
+    dims,
+    mipSlices.asSlice(),
+  )
+}
+
+fn cstrEq(bytes: &[u8], start: usize, end: usize, lit: &[u8]) -> bool {
+  let len = end - start
+  if len != lit.length {
+    return false
+  }
+  let mut i: usize = 0
+  while i < len {
+    if bytes[start + i] != lit[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn readNullTermEnd(bytes: &[u8], pos: usize) -> usize {
+  let mut p = pos
+  while p < bytes.length && bytes[p] != 0 {
+    p = p + 1
+  }
+  return p
+}
+
+/// Decodes an uncompressed OpenEXR (`.exr`) scanline HDR image (HALF or FLOAT channels).
+pub effect fn decodeExr(
+  bytes: &[u8],
+) -> ExrImage ! TextureDecodeError | OutOfMemoryError ? &mut Allocator {
+  if bytes.length < 16 {
+    fail TextureDecodeError.InvalidMagic
+  }
+  // OpenEXR magic: 0x01312f76 LE => [0x76, 0x2f, 0x31, 0x01]
+  if bytes[0] != 0x76 || bytes[1] != 0x2F || bytes[2] != 0x31 || bytes[3] != 0x01 {
+    fail TextureDecodeError.InvalidMagic
+  }
+  let versionField = readU32Le(bytes, 4)
+  // Bit 9 = tiled, Bit 11 = long name, Bit 12 = multi-part/non-image: only scanline single-part supported.
+  if (versionField & 0x200) != 0 {
+    fail TextureDecodeError.UnsupportedFormat
+  }
+
+  let mut cursor: usize = 8
+  let mut channels = List<ExrChannel>.make()
+  let mut hasWindow = false
+  let mut xMin: i32 = 0
+  let mut yMin: i32 = 0
+  let mut xMax: i32 = -1
+  let mut yMax: i32 = -1
+  let mut compression: u8 = 0
+
+  while cursor < bytes.length {
+    if bytes[cursor] == 0 {
+      cursor = cursor + 1
+      break
+    }
+    let nameEnd = readNullTermEnd(bytes, cursor)
+    if nameEnd >= bytes.length {
+      fail TextureDecodeError.TruncatedData
+    }
+    let tyStart = nameEnd + 1
+    let tyEnd = readNullTermEnd(bytes, tyStart)
+    if tyEnd + 5 > bytes.length {
+      fail TextureDecodeError.TruncatedData
+    }
+    let size = u32.toUsize(readU32Le(bytes, tyEnd + 1))
+    let payloadStart = tyEnd + 5
+    let payloadEnd = payloadStart + size
+    if payloadEnd > bytes.length {
+      fail TextureDecodeError.TruncatedData
+    }
+
+    if cstrEq(bytes, cursor, nameEnd, b"channels") {
+      let mut cp = payloadStart
+      while cp < payloadEnd {
+        if bytes[cp] == 0 {
+          break
+        }
+        let chEnd = readNullTermEnd(bytes, cp)
+        if chEnd + 17 > payloadEnd {
+          fail TextureDecodeError.TruncatedData
+        }
+        let pixTy = readI32Le(bytes, chEnd + 1)
+        let chRole: u8 = if cstrEq(bytes, cp, chEnd, b"R") {
+          0
+        } else if cstrEq(bytes, cp, chEnd, b"G") {
+          1
+        } else if cstrEq(bytes, cp, chEnd, b"B") {
+          2
+        } else if cstrEq(bytes, cp, chEnd, b"A") {
+          3
+        } else {
+          4
+        }
+        run channels.append(ExrChannel { kind: pixTy, chRole: chRole })
+        cp = chEnd + 17
+      }
+    } else if cstrEq(bytes, cursor, nameEnd, b"compression") && size >= 1 {
+      compression = bytes[payloadStart]
+    } else if cstrEq(bytes, cursor, nameEnd, b"dataWindow") && size >= 16 {
+      xMin = readI32Le(bytes, payloadStart)
+      yMin = readI32Le(bytes, payloadStart + 4)
+      xMax = readI32Le(bytes, payloadStart + 8)
+      yMax = readI32Le(bytes, payloadStart + 12)
+      hasWindow = true
+    }
+
+    cursor = payloadEnd
+  }
+
+  if compression != 0 {
+    fail TextureDecodeError.UnsupportedCompression
+  }
+  if !hasWindow || xMax < xMin || yMax < yMin || channels.length() == 0 {
+    fail TextureDecodeError.InvalidDimensions
+  }
+
+  let width = i32.toU32(xMax - xMin + 1)
+  let height = i32.toU32(yMax - yMin + 1)
+  let wUsize = u32.toUsize(width)
+  let hUsize = u32.toUsize(height)
+  let tableBytes = hUsize * 8
+  if cursor + tableBytes > bytes.length {
+    fail TextureDecodeError.TruncatedData
+  }
+
+  let chSlice = channels.asSlice()
+  let mut rowBytesPerScanline: usize = 0
+  let mut ci: usize = 0
+  while ci < chSlice.length {
+    let ch = chSlice[ci]
+    if ch.kind == 1 {
+      rowBytesPerScanline = rowBytesPerScanline + wUsize * 2
+    } else if ch.kind == 2 || ch.kind == 0 {
+      rowBytesPerScanline = rowBytesPerScanline + wUsize * 4
+    } else {
+      fail TextureDecodeError.UnsupportedFormat
+    }
+    ci = ci + 1
+  }
+
+  let mut rgbaF32 = List<f32>.make()
+  run rgbaF32.appendRepeated(0.0, wUsize * hUsize * 4)
+  let outSlice = rgbaF32.asMutSlice()
+  // Initialize alpha channel to 1.0 in case image has only RGB.
+  let mut pIdx: usize = 0
+  while pIdx < wUsize * hUsize {
+    outSlice[pIdx * 4 + 3] = 1.0
+    pIdx = pIdx + 1
+  }
+
+  let mut row: usize = 0
+  while row < hUsize {
+    let chunkOff = u64.toUsize(readU64Le(bytes, cursor + row * 8))
+    if chunkOff + 8 > bytes.length {
+      fail TextureDecodeError.TruncatedData
+    }
+    let yCoord = readI32Le(bytes, chunkOff)
+    let dataSize = u32.toUsize(readU32Le(bytes, chunkOff + 4))
+    let dataStart = chunkOff + 8
+    if dataStart + dataSize > bytes.length || dataSize < rowBytesPerScanline {
+      fail TextureDecodeError.TruncatedData
+    }
+    let rowIndex = if yCoord >= yMin && yCoord <= yMax { i32.toUsize(yCoord - yMin) } else { row }
+    let mut chOff = dataStart
+    ci = 0
+    while ci < chSlice.length {
+      let ch = chSlice[ci]
+      let elemSize: usize = if ch.kind == 1 { 2 } else { 4 }
+      if ch.chRole < 4 {
+        let mut x: usize = 0
+        while x < wUsize {
+          let val: f32 = if ch.kind == 1 {
+            f16ToF32(readU16Le(bytes, chOff + x * 2))
+          } else if ch.kind == 2 {
+            f32.fromBits(readU32Le(bytes, chOff + x * 4))
+          } else {
+            0.0
+          }
+          outSlice[(rowIndex * wUsize + x) * 4 + u8.toUsize(ch.chRole)] = val
+          x = x + 1
+        }
+      }
+      chOff = chOff + wUsize * elemSize
+      ci = ci + 1
+    }
+    row = row + 1
+  }
+
+  return ExrImage {
+    width: width,
+    height: height,
+    rgbaF32: move rgbaF32,
+  }
+}
+
+effect fn appendExrAttr(
+  out: &mut List<u8>,
+  name: &[u8],
+  tyName: &[u8],
+  payload: &[u8],
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  run out.appendSlice(name)
+  run out.append(0)
+  run out.appendSlice(tyName)
+  run out.append(0)
+  run appendU32Le(&mut out, usize.toU32(payload.length))
+  run out.appendSlice(payload)
+}
+
+effect fn appendExrChannelDef(
+  buf: &mut List<u8>,
+  name: &[u8],
+  pixelType: u32,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  run buf.appendSlice(name)
+  run buf.append(0)
+  run appendU32Le(&mut buf, pixelType)
+  run buf.appendRepeated(0, 4) // pLinear + reserved[3]
+  run appendU32Le(&mut buf, 1) // xSampling
+  run appendU32Le(&mut buf, 1) // ySampling
+}
+
+/// Encodes an uncompressed single-part HALF RGBA OpenEXR (`.exr`) image for tests and export.
+pub effect fn encodeExrHalfRgba(
+  width: u32,
+  height: u32,
+  rgbaF32: &[f32],
+) -> List<u8> ! TextureDecodeError | OutOfMemoryError ? &mut Allocator {
+  if width == 0 || height == 0 || rgbaF32.length < u32.toUsize(width * height * 4) {
+    fail TextureDecodeError.InvalidDimensions
+  }
+  let mut out = List<u8>.make()
+  // Magic + version 2 (scanline, single-part).
+  let exrMagic: [u8; 4] = [0x76, 0x2F, 0x31, 0x01]
+  run out.appendSlice(&exrMagic)
+  run appendU32Le(&mut out, 2)
+
+  // chlist sorted alphabetically: A, B, G, R (HALF = 1).
+  let mut chList = List<u8>.make()
+  run appendExrChannelDef(&mut chList, b"A", 1)
+  run appendExrChannelDef(&mut chList, b"B", 1)
+  run appendExrChannelDef(&mut chList, b"G", 1)
+  run appendExrChannelDef(&mut chList, b"R", 1)
+  run chList.append(0)
+  run appendExrAttr(&mut out, b"channels", b"chlist", chList.asSlice())
+
+  let compPayload: [u8; 1] = [0]
+  run appendExrAttr(&mut out, b"compression", b"compression", &compPayload)
+
+  let mut win = List<u8>.make()
+  run appendU32Le(&mut win, 0)
+  run appendU32Le(&mut win, 0)
+  run appendU32Le(&mut win, width - 1)
+  run appendU32Le(&mut win, height - 1)
+  run appendExrAttr(&mut out, b"dataWindow", b"box2i", win.asSlice())
+  run appendExrAttr(&mut out, b"displayWindow", b"box2i", win.asSlice())
+
+  let loPayload: [u8; 1] = [0]
+  run appendExrAttr(&mut out, b"lineOrder", b"lineOrder", &loPayload)
+
+  let mut fOne = List<u8>.make()
+  run appendU32Le(&mut fOne, f32.toBits(1.0))
+  run appendExrAttr(&mut out, b"pixelAspectRatio", b"float", fOne.asSlice())
+  run appendExrAttr(&mut out, b"screenWindowWidth", b"float", fOne.asSlice())
+
+  let mut vZero = List<u8>.make()
+  run appendU32Le(&mut vZero, 0)
+  run appendU32Le(&mut vZero, 0)
+  run appendExrAttr(&mut out, b"screenWindowCenter", b"v2f", vZero.asSlice())
+
+  // End header attributes.
+  run out.append(0)
+
+  let wUsize = u32.toUsize(width)
+  let hUsize = u32.toUsize(height)
+  let tableOff = out.length()
+  run out.appendRepeated(0, hUsize * 8)
+
+  let rowDataBytes = usize.toU32(wUsize * 4 * 2)
+  let chOrder: [usize; 4] = [3, 2, 1, 0] // A, B, G, R order matching chlist!
+  let mut y: usize = 0
+  while y < hUsize {
+    let chunkPos = usize.toU64(out.length())
+    let mut tableMut = out.asMutSlice()
+    writeU64LeAt(&mut tableMut, tableOff + y * 8, chunkPos)
+    run appendU32Le(&mut out, usize.toU32(y))
+    run appendU32Le(&mut out, rowDataBytes)
+    let mut ri: usize = 0
+    while ri < 4 {
+      let chIdx = chOrder[ri]
+      let mut x: usize = 0
+      while x < wUsize {
+        let half = f32ToF16(rgbaF32[(y * wUsize + x) * 4 + chIdx])
+        run appendU16Le(&mut out, half)
+        x = x + 1
+      }
+      ri = ri + 1
+    }
+    y = y + 1
+  }
+  return move out
+}
+
+/// Decodes an OpenEXR image and uploads its linear HDR values as an `RGBA16Float` GPU texture.
+pub effect fn uploadExrHdrTexture(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  label: &[u8],
+  exrBytes: &[u8],
+) -> TextureHandle ! TextureDecodeError | GfxError | OutOfMemoryError ? &mut Allocator {
+  let img = move run decodeExr(exrBytes)
+  let f32s = img.rgbaF32.asSlice()
+  let mut halfBytes = List<u8>.make()
+  run halfBytes.reserve(f32s.length * 2)
+  let mut i: usize = 0
+  while i < f32s.length {
+    run appendU16Le(&mut halfBytes, f32ToF16(f32s[i]))
+    i = i + 1
+  }
+  let handle = run resources.createRenderTarget(gfx, label, img.width, img.height, sys.WGPUTextureFormat_RGBA16Float)
+  let texRec = run resources.getTexture(gfx, handle)
+  writeTexture2d(gfx, &texRec.texture, img.width, img.height, 8, halfBytes.asSlice())
+  return handle
+}

@@ -1,0 +1,505 @@
+//! Data-only caller-reused render graph with cycle detection and pass contract checks.
+import gfx_gpu.device { BackendKind, GfxError }
+import resources { TextureHandle }
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import view { RenderView, TargetId }
+import webgpu_sys.generated_webgpu as sys
+
+/// Graph target descriptor: either transient (pooled per frame), imported persistent external
+/// texture, or imported active swapchain surface.
+pub struct TargetDesc {
+  pub width: u32,
+  pub height: u32,
+  pub format: u32,
+  pub external: bool,
+  pub isSurface: bool,
+  pub externalHandle: TextureHandle,
+}
+
+impl Copy for TargetDesc {}
+
+/// Data-only pass kind processed by `GfxRenderer.executeGraph`.
+pub union PassKind {
+  Opaque3D { pub colorOut: TargetId, pub viewIndex: u32 },
+  ShadowDepth { pub shadowOut: TargetId, pub lightViewProj: [f32; 16], pub viewIndex: u32 },
+  Pbr3D { pub colorOut: TargetId, pub shadowMap: TargetId, pub envMap: TextureHandle, pub lightViewProj: [f32; 16], pub viewIndex: u32, pub clear: bool },
+  Bloom { pub hdrIn: TargetId, pub hdrOut: TargetId, pub threshold: f32, pub intensity: f32 },
+  ToneMapToPremulSrgb { pub hdrIn: TargetId, pub srgbOut: TargetId, pub strength: f32, pub exposure: f32 },
+  ToneMapAgxToPremulSrgb { pub hdrIn: TargetId, pub srgbOut: TargetId, pub exposure: f32 },
+  Fxaa { pub srgbIn: TargetId, pub srgbOut: TargetId },
+  Sprites2D { pub target: TargetId, pub viewIndex: u32, pub clear: bool },
+  LinearizePremulSrgbUi { pub uiSrgbIn: TargetId, pub linearOut: TargetId },
+  UiEncode { pub rendererTag: u32, pub uiTarget: TargetId, pub clearColor: [f32; 4], pub uiIndex: u32 },
+  GpuSceneEncode { pub rendererTag: u32, pub target: TargetId, pub clearColor: [f32; 4], pub sceneIndex: u32 },
+}
+
+impl Copy for PassKind {}
+
+/// Explicit ordering edge between two passes (`before` runs before `after`).
+pub struct GraphEdge {
+  pub before: u32,
+  pub after: u32,
+}
+
+impl Copy for GraphEdge {}
+
+/// Reusable DAG describing target dependencies and pass order for one GPU submission.
+pub struct RenderGraph {
+  pub targets: List<TargetDesc>,
+  pub passes: List<PassKind>,
+  pub edges: List<GraphEdge>,
+}
+
+const NO_PRODUCER: u32 = 0xFFFFFFFF
+
+fn isSrgbUiTargetFormat(format: u32) -> bool {
+  return format == sys.WGPUTextureFormat_RGBA8Unorm || format == sys.WGPUTextureFormat_BGRA8Unorm
+}
+
+impl RenderGraph {
+  pub fn make() -> RenderGraph {
+    return RenderGraph {
+      targets: List<TargetDesc>.make(),
+      passes: List<PassKind>.make(),
+      edges: List<GraphEdge>.make(),
+    }
+  }
+
+  pub fn clear(self: &mut Self) -> () {
+    self.targets.clear()
+    self.passes.clear()
+    self.edges.clear()
+  }
+
+  pub effect fn declareTransient(
+    self: &mut Self,
+    width: u32,
+    height: u32,
+    format: u32,
+  ) -> TargetId ! OutOfMemoryError ? &mut Allocator {
+    let idx = usize.toU32(self.targets.length())
+    run self.targets.append(TargetDesc {
+      width: width,
+      height: height,
+      format: format,
+      external: false,
+      isSurface: false,
+      externalHandle: TextureHandle.invalid(),
+    })
+    return TargetId { index: idx }
+  }
+
+  pub effect fn importExternal(
+    self: &mut Self,
+    handle: TextureHandle,
+    width: u32,
+    height: u32,
+    format: u32,
+  ) -> TargetId ! OutOfMemoryError ? &mut Allocator {
+    let idx = usize.toU32(self.targets.length())
+    run self.targets.append(TargetDesc {
+      width: width,
+      height: height,
+      format: format,
+      external: true,
+      isSurface: false,
+      externalHandle: handle,
+    })
+    return TargetId { index: idx }
+  }
+
+  pub effect fn importSurface(
+    self: &mut Self,
+    width: u32,
+    height: u32,
+    format: u32,
+  ) -> TargetId ! OutOfMemoryError ? &mut Allocator {
+    let idx = usize.toU32(self.targets.length())
+    run self.targets.append(TargetDesc {
+      width: width,
+      height: height,
+      format: format,
+      external: true,
+      isSurface: true,
+      externalHandle: TextureHandle.invalid(),
+    })
+    return TargetId { index: idx }
+  }
+
+  pub effect fn addPass(self: &mut Self, pass: PassKind) -> u32 ! OutOfMemoryError ? &mut Allocator {
+    let idx = usize.toU32(self.passes.length())
+    run self.passes.append(pass)
+    return idx
+  }
+
+  pub effect fn addEdge(self: &mut Self, before: u32, after: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.edges.append(GraphEdge { before: before, after: after })
+  }
+
+  /// Validates formats, single-`UiEncode` per renderer invariant, and DAG acyclicity, writing
+  /// the validated topological pass indices into `orderOut`.
+  pub effect fn validate(
+    self: &Self,
+    views: &[RenderView],
+    orderOut: &mut List<usize>,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    orderOut.clear()
+    let tSlice = self.targets.asSlice()
+    let pSlice = self.passes.asSlice()
+    let tCount = tSlice.length
+    let pCount = pSlice.length
+
+    let mut uiTags = List<u32>.make()
+    let mut gpuSceneTags = List<u32>.make()
+    let mut lastProducer = List<u32>.make()
+    run lastProducer.appendRepeated(NO_PRODUCER, tCount)
+
+    // Adjacency list flattened as `edgeFrom`/`edgeTo` pairs derived from both target writes/reads and explicit edges.
+    let mut depsFrom = List<usize>.make()
+    let mut depsTo = List<usize>.make()
+
+    let eSlice = self.edges.asSlice()
+    let mut ei: usize = 0
+    while ei < eSlice.length {
+      let b = u32.toUsize(eSlice[ei].before)
+      let a = u32.toUsize(eSlice[ei].after)
+      if b < pCount && a < pCount {
+        run depsFrom.append(b)
+        run depsTo.append(a)
+      }
+      ei = ei + 1
+    }
+
+    let mut pi: usize = 0
+    while pi < pCount {
+      match pSlice[pi] {
+        PassKind.UiEncode { rendererTag, uiTarget, .. } => {
+          let mut ti: usize = 0
+          while ti < uiTags.length() {
+            if uiTags.get(ti) == rendererTag {
+              fail GfxError.DuplicateUiEncode
+            }
+            ti = ti + 1
+          }
+          run uiTags.append(rendererTag)
+          let idx = u32.toUsize(uiTarget.index)
+          if idx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if !isSrgbUiTargetFormat(tSlice[idx].format) {
+            fail GfxError.UnsupportedFormat { format: tSlice[idx].format }
+          }
+          let prev = lastProducer.get(idx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(idx, usize.toU32(pi))
+        }
+        PassKind.GpuSceneEncode { rendererTag, target, .. } => {
+          let mut ti: usize = 0
+          while ti < gpuSceneTags.length() {
+            if gpuSceneTags.get(ti) == rendererTag {
+              fail GfxError.DuplicateGpuSceneEncode
+            }
+            ti = ti + 1
+          }
+          run gpuSceneTags.append(rendererTag)
+          let idx = u32.toUsize(target.index)
+          if idx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if tSlice[idx].format != sys.WGPUTextureFormat_RGBA8Unorm {
+            fail GfxError.UnsupportedFormat { format: tSlice[idx].format }
+          }
+          let prev = lastProducer.get(idx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(idx, usize.toU32(pi))
+        }
+        PassKind.LinearizePremulSrgbUi { uiSrgbIn, linearOut } => {
+          let inIdx = u32.toUsize(uiSrgbIn.index)
+          let outIdx = u32.toUsize(linearOut.index)
+          if inIdx >= tCount || outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if !isSrgbUiTargetFormat(tSlice[inIdx].format) {
+            fail GfxError.UnsupportedFormat { format: tSlice[inIdx].format }
+          }
+          if tSlice[outIdx].format != sys.WGPUTextureFormat_RGBA16Float {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          let inProd = lastProducer.get(inIdx)
+          if inProd != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(inProd))
+            run depsTo.append(pi)
+          }
+          let prevOut = lastProducer.get(outIdx)
+          if prevOut != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prevOut))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.Opaque3D { colorOut, viewIndex } => {
+          let outIdx = u32.toUsize(colorOut.index)
+          if outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          let vi = u32.toUsize(viewIndex)
+          if vi < views.length {
+            let draws = views[vi].meshes.asSlice()
+            let mut di: usize = 0
+            while di < draws.length {
+              if draws[di].graphTexture.isValid() {
+                let depIdx = u32.toUsize(draws[di].graphTexture.index)
+                if depIdx >= tCount {
+                  fail GfxError.InvalidHandle
+                }
+                let depProd = lastProducer.get(depIdx)
+                if depProd != NO_PRODUCER {
+                  run depsFrom.append(u32.toUsize(depProd))
+                  run depsTo.append(pi)
+                }
+              }
+              di = di + 1
+            }
+          }
+          let prev = lastProducer.get(outIdx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.ShadowDepth { shadowOut, .. } => {
+          let outIdx = u32.toUsize(shadowOut.index)
+          if outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if tSlice[outIdx].format != sys.WGPUTextureFormat_Depth32Float {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          let prev = lastProducer.get(outIdx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.Pbr3D { colorOut, shadowMap, .. } => {
+          let outIdx = u32.toUsize(colorOut.index)
+          if outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if tSlice[outIdx].format != sys.WGPUTextureFormat_RGBA16Float {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          if shadowMap.isValid() {
+            let shIdx = u32.toUsize(shadowMap.index)
+            if shIdx >= tCount {
+              fail GfxError.InvalidHandle
+            }
+            if tSlice[shIdx].format != sys.WGPUTextureFormat_Depth32Float {
+              fail GfxError.UnsupportedFormat { format: tSlice[shIdx].format }
+            }
+            let shProd = lastProducer.get(shIdx)
+            if shProd != NO_PRODUCER {
+              run depsFrom.append(u32.toUsize(shProd))
+              run depsTo.append(pi)
+            }
+          }
+          let prev = lastProducer.get(outIdx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.Bloom { hdrIn, hdrOut, .. } => {
+          let inIdx = u32.toUsize(hdrIn.index)
+          let outIdx = u32.toUsize(hdrOut.index)
+          if inIdx >= tCount || outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if tSlice[inIdx].format != sys.WGPUTextureFormat_RGBA16Float {
+            fail GfxError.UnsupportedFormat { format: tSlice[inIdx].format }
+          }
+          if tSlice[outIdx].format != sys.WGPUTextureFormat_RGBA16Float {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          let inProd = lastProducer.get(inIdx)
+          if inProd != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(inProd))
+            run depsTo.append(pi)
+          }
+          let prevOut = lastProducer.get(outIdx)
+          if prevOut != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prevOut))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.ToneMapToPremulSrgb { hdrIn, srgbOut, .. } => {
+          let inIdx = u32.toUsize(hdrIn.index)
+          let outIdx = u32.toUsize(srgbOut.index)
+          if inIdx >= tCount || outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          let inProd = lastProducer.get(inIdx)
+          if inProd != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(inProd))
+            run depsTo.append(pi)
+          }
+          let prevOut = lastProducer.get(outIdx)
+          if prevOut != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prevOut))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.ToneMapAgxToPremulSrgb { hdrIn, srgbOut, .. } => {
+          let inIdx = u32.toUsize(hdrIn.index)
+          let outIdx = u32.toUsize(srgbOut.index)
+          if inIdx >= tCount || outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if !isSrgbUiTargetFormat(tSlice[outIdx].format) {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          let inProd = lastProducer.get(inIdx)
+          if inProd != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(inProd))
+            run depsTo.append(pi)
+          }
+          let prevOut = lastProducer.get(outIdx)
+          if prevOut != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prevOut))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.Fxaa { srgbIn, srgbOut } => {
+          let inIdx = u32.toUsize(srgbIn.index)
+          let outIdx = u32.toUsize(srgbOut.index)
+          if inIdx >= tCount || outIdx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          if !isSrgbUiTargetFormat(tSlice[inIdx].format) {
+            fail GfxError.UnsupportedFormat { format: tSlice[inIdx].format }
+          }
+          if !isSrgbUiTargetFormat(tSlice[outIdx].format) {
+            fail GfxError.UnsupportedFormat { format: tSlice[outIdx].format }
+          }
+          let inProd = lastProducer.get(inIdx)
+          if inProd != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(inProd))
+            run depsTo.append(pi)
+          }
+          let prevOut = lastProducer.get(outIdx)
+          if prevOut != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prevOut))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(outIdx, usize.toU32(pi))
+        }
+        PassKind.Sprites2D { target, .. } => {
+          let idx = u32.toUsize(target.index)
+          if idx >= tCount {
+            fail GfxError.InvalidHandle
+          }
+          let prev = lastProducer.get(idx)
+          if prev != NO_PRODUCER {
+            run depsFrom.append(u32.toUsize(prev))
+            run depsTo.append(pi)
+          }
+          lastProducer.set(idx, usize.toU32(pi))
+        }
+      }
+      pi = pi + 1
+    }
+
+    // Kahn's topological sort; preserves declaration order among ready passes.
+    let mut indegree = List<usize>.make()
+    run indegree.appendRepeated(0, pCount)
+    let edgeCount = depsFrom.length()
+    ei = 0
+    while ei < edgeCount {
+      let to = depsTo.get(ei)
+      let from = depsFrom.get(ei)
+      if from == to {
+        fail GfxError.GraphCycle
+      }
+      let nextDeg = indegree.get(to) + 1
+      indegree.set(to, nextDeg)
+      ei = ei + 1
+    }
+
+    let mut visited = List<bool>.make()
+    run visited.appendRepeated(false, pCount)
+    while orderOut.length() < pCount {
+      let mut picked = usize.MAX
+      pi = 0
+      while pi < pCount {
+        if !visited.get(pi) && indegree.get(pi) == 0 {
+          picked = pi
+          break
+        }
+        pi = pi + 1
+      }
+      if picked == usize.MAX {
+        fail GfxError.GraphCycle
+      }
+      visited.set(picked, true)
+      run orderOut.append(picked)
+      ei = 0
+      while ei < edgeCount {
+        if depsFrom.get(ei) == picked {
+          let to = depsTo.get(ei)
+          let nextDeg = indegree.get(to) - 1
+          indegree.set(to, nextDeg)
+        }
+        ei = ei + 1
+      }
+    }
+  }
+
+  /// Validates the graph against `backend` capabilities, rejecting HDR/compute/UI/gpu_scene
+  /// passes on [`BackendKind.WebGl2Sdr`] with [`GfxError.UnsupportedOnBackend`].
+  pub effect fn validateForBackend(
+    self: &Self,
+    backend: BackendKind,
+    views: &[RenderView],
+    orderOut: &mut List<usize>,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.validate(views, &mut orderOut)
+    if backend == BackendKind.WebGl2Sdr {
+      let tSlice = self.targets.asSlice()
+      let mut ti: usize = 0
+      while ti < tSlice.length {
+        if !isSrgbUiTargetFormat(tSlice[ti].format) {
+          fail GfxError.UnsupportedOnBackend
+        }
+        ti = ti + 1
+      }
+      let pSlice = self.passes.asSlice()
+      let mut pi: usize = 0
+      while pi < pSlice.length {
+        match pSlice[pi] {
+          PassKind.Opaque3D { .. } => {}
+          PassKind.Sprites2D { .. } => {}
+          _ => {
+            fail GfxError.UnsupportedOnBackend
+          }
+        }
+        pi = pi + 1
+      }
+    }
+  }
+}

@@ -1,0 +1,495 @@
+//! Seek-deterministic glTF 2.0 `AnimationMixer` supporting TRS keyframes, linear/step/cubicspline
+//! interpolation, morph targets, and CPU 4-joint linear-blend skeletal skinning.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_math.bounds { Aabb }
+import gfx_math.projection { mat4Identity, mat4Inverse, mat4Mul }
+import gfx_math.quat { Quat }
+import gfx_math.transform { Transform }
+import gfx_math.vec4 { Vec3 }
+import gfx_render.resources { MeshHandle, ResourceStore }
+import raycaster { CpuMeshData }
+import scene3d { NodeHandle, Scene3D }
+import silk.collections.list { List }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+
+pub const INTERP_LINEAR: u32 = 0
+pub const INTERP_STEP: u32 = 1
+pub const INTERP_CUBICSPLINE: u32 = 2
+
+pub const PATH_TRANSLATION: u32 = 0
+pub const PATH_ROTATION: u32 = 1
+pub const PATH_SCALE: u32 = 2
+pub const PATH_WEIGHTS: u32 = 3
+
+/// Keyframe sampler in an [`AnimationClip`].
+pub struct AnimSampler {
+  pub interpolation: u32,
+  pub times: List<f32>,
+  pub values: List<f32>,
+  pub stride: usize,
+}
+
+/// Animation track targeting one node TRS component or one deformable mesh's morph weights.
+pub struct AnimChannel {
+  pub samplerIndex: usize,
+  pub targetNode: NodeHandle,
+  pub targetDeformable: usize,
+  pub path: u32,
+}
+
+impl Copy for AnimChannel {}
+
+/// Named keyframe animation clip.
+pub struct AnimationClip {
+  pub duration: f32,
+  pub samplers: List<AnimSampler>,
+  pub channels: List<AnimChannel>,
+}
+
+/// Per-vertex morph target displacement deltas (`3 * vertexCount` floats each).
+pub struct MorphTargetDelta {
+  pub posDeltas: List<f32>,
+  pub normalDeltas: List<f32>,
+}
+
+/// Skinned and/or morph-targeted PBR mesh driven CPU-side per seek frame.
+pub struct DeformableMesh {
+  pub mesh: MeshHandle,
+  pub instanceIndex: usize,
+  pub geometryIndex: usize,
+  pub ownerNode: NodeHandle,
+  pub joints: List<NodeHandle>,
+  pub inverseBindMatrices: List<f32>,
+  pub jointIndices: List<u16>,
+  pub jointWeights: List<f32>,
+  pub baseVertices: List<f32>,
+  pub morphTargets: List<MorphTargetDelta>,
+  pub weights: List<f32>,
+  pub baseWeights: List<f32>,
+}
+
+/// Collection of animation clips and deformable meshes evaluated purely from timestamp `timeSec`.
+pub struct AnimationMixer {
+  pub clips: List<AnimationClip>,
+  pub deformables: List<DeformableMesh>,
+}
+
+fn mat4At(m: &[f32], offset: usize) -> [f32; 16] {
+  return [
+    m[offset + 0],  m[offset + 1],  m[offset + 2],  m[offset + 3],
+    m[offset + 4],  m[offset + 5],  m[offset + 6],  m[offset + 7],
+    m[offset + 8],  m[offset + 9],  m[offset + 10], m[offset + 11],
+    m[offset + 12], m[offset + 13], m[offset + 14], m[offset + 15],
+  ]
+}
+
+fn transformPos(m: &[f32; 16], x: f32, y: f32, z: f32) -> [f32; 3] {
+  return [
+    m[0] * x + m[4] * y + m[8] * z + m[12],
+    m[1] * x + m[5] * y + m[9] * z + m[13],
+    m[2] * x + m[6] * y + m[10] * z + m[14],
+  ]
+}
+
+fn transformVec(m: &[f32; 16], x: f32, y: f32, z: f32) -> [f32; 3] {
+  return [
+    m[0] * x + m[4] * y + m[8] * z,
+    m[1] * x + m[5] * y + m[9] * z,
+    m[2] * x + m[6] * y + m[10] * z,
+  ]
+}
+
+effect fn evaluateSampler(
+  s: &AnimSampler,
+  timeSec: f32,
+  isRotation: bool,
+  out: &mut List<f32>,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  out.clear()
+  let times = s.times.asSlice()
+  let values = s.values.asSlice()
+  let keyCount = times.length
+  let st = s.stride
+  if keyCount == 0 || st == 0 {
+    return ()
+  }
+  let cubic = s.interpolation == INTERP_CUBICSPLINE
+  let mult: usize = if cubic { 3 } else { 1 }
+  let valOffset: usize = if cubic { st } else { 0 }
+
+  if keyCount == 1 || timeSec <= times[0] {
+    let base = valOffset
+    let mut c: usize = 0
+    while c < st && base + c < values.length {
+      run out.append(values[base + c])
+      c = c + 1
+    }
+    return ()
+  }
+
+  let last = keyCount - 1
+  if timeSec >= times[last] {
+    let base = last * st * mult + valOffset
+    let mut c: usize = 0
+    while c < st && base + c < values.length {
+      run out.append(values[base + c])
+      c = c + 1
+    }
+    return ()
+  }
+
+  // Binary search keyframe interval [lo, lo + 1].
+  let mut lo: usize = 0
+  let mut hi: usize = last
+  while lo + 1 < hi {
+    let mid = lo + (hi - lo) / 2
+    if times[mid] <= timeSec {
+      lo = mid
+    } else {
+      hi = mid
+    }
+  }
+
+  let t0 = times[lo]
+  let t1 = times[lo + 1]
+  let dt = t1 - t0
+  let u: f32 = if dt > 0.000001 { f32.max(0.0, f32.min(1.0, (timeSec - t0) / dt)) } else { 0.0 }
+
+  if s.interpolation == INTERP_STEP {
+    let base = lo * st * mult + valOffset
+    let mut c: usize = 0
+    while c < st && base + c < values.length {
+      run out.append(values[base + c])
+      c = c + 1
+    }
+    return ()
+  }
+
+  if cubic {
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    let k0Base = lo * st * 3
+    let k1Base = (lo + 1) * st * 3
+    let mut c: usize = 0
+    while c < st {
+      let vk: f32 = if k0Base + st + c < values.length { values[k0Base + st + c] } else { 0.0 }
+      let bk: f32 = if k0Base + st * 2 + c < values.length { values[k0Base + st * 2 + c] } else { 0.0 }
+      let ak1: f32 = if k1Base + c < values.length { values[k1Base + c] } else { 0.0 }
+      let vk1: f32 = if k1Base + st + c < values.length { values[k1Base + st + c] } else { 0.0 }
+      run out.append(h00 * vk + h10 * dt * bk + h01 * vk1 + h11 * dt * ak1)
+      c = c + 1
+    }
+    if isRotation && out.length() >= 4 {
+      let os = out.asMutSlice()
+      let q = Quat.new(os[0], os[1], os[2], os[3]).normalized()
+      os[0] = q.x
+      os[1] = q.y
+      os[2] = q.z
+      os[3] = q.w
+    }
+    return ()
+  }
+
+  // LINEAR interpolation (slerp for quaternions).
+  let b0 = lo * st
+  let b1 = (lo + 1) * st
+  if isRotation && st == 4 && b0 + 3 < values.length && b1 + 3 < values.length {
+    let q0 = Quat.new(values[b0], values[b0 + 1], values[b0 + 2], values[b0 + 3])
+    let q1 = Quat.new(values[b1], values[b1 + 1], values[b1 + 2], values[b1 + 3])
+    let q = Quat.slerp(q0, q1, u)
+    run out.append(q.x)
+    run out.append(q.y)
+    run out.append(q.z)
+    run out.append(q.w)
+    return ()
+  }
+
+  let mut c: usize = 0
+  while c < st && b0 + c < values.length && b1 + c < values.length {
+    run out.append(values[b0 + c] + (values[b1 + c] - values[b0 + c]) * u)
+    c = c + 1
+  }
+}
+
+effect fn applyDeformation(
+  d: &DeformableMesh,
+  scene: &mut Scene3D,
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  geometries: &mut [CpuMeshData],
+  scratchVerts: &mut List<f32>,
+  skinMats: &mut List<[f32; 16]>,
+) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let base = d.baseVertices.asSlice()
+  let vCount = base.length / 12
+  if vCount == 0 {
+    return ()
+  }
+
+  let hasSkin = d.joints.length() > 0
+    && d.jointIndices.length() >= vCount * 4
+    && d.jointWeights.length() >= vCount * 4
+  let ownerWorld = if d.ownerNode.isValid() { scene.worldMatrix(d.ownerNode) } else { mat4Identity() }
+  let invOwnerWorld = match mat4Inverse(ownerWorld) {
+    Option<[f32; 16]>.Some { value } => value
+    Option<[f32; 16]>.None => mat4Identity()
+  }
+
+  skinMats.clear()
+  if hasSkin {
+    let jNodes = d.joints.asSlice()
+    let ibmSlice = d.inverseBindMatrices.asSlice()
+    let mut ji: usize = 0
+    while ji < jNodes.length {
+      let jWorld = scene.worldMatrix(jNodes[ji])
+      let ibm = if ji * 16 + 15 < ibmSlice.length {
+        mat4At(ibmSlice, ji * 16)
+      } else {
+        mat4Identity()
+      }
+      run skinMats.append(mat4Mul(invOwnerWorld, mat4Mul(jWorld, ibm)))
+      ji = ji + 1
+    }
+  }
+  let skinSlice = skinMats.asSlice()
+  let jIdxSlice = d.jointIndices.asSlice()
+  let jWgtSlice = d.jointWeights.asSlice()
+  let mTargets = d.morphTargets.asSlice()
+  let wSlice = d.weights.asSlice()
+
+  scratchVerts.clear()
+  run scratchVerts.reserve(vCount * 12)
+
+  let mut box = Aabb.empty()
+  let updateGeom = d.geometryIndex < geometries.length
+  if updateGeom {
+    geometries[d.geometryIndex].positions.clear()
+  }
+
+  let mut vi: usize = 0
+  while vi < vCount {
+    let bo = vi * 12
+    let mut px = base[bo + 0]
+    let mut py = base[bo + 1]
+    let mut pz = base[bo + 2]
+    let mut nx = base[bo + 3]
+    let mut ny = base[bo + 4]
+    let mut nz = base[bo + 5]
+    let uTex = base[bo + 6]
+    let vTex = base[bo + 7]
+    let mut tx = base[bo + 8]
+    let mut ty = base[bo + 9]
+    let mut tz = base[bo + 10]
+    let tw = base[bo + 11]
+
+    // Additive morph target deltas.
+    let mut mt: usize = 0
+    while mt < mTargets.length && mt < wSlice.length {
+      let w = wSlice[mt]
+      if f32.abs(w) > 0.00001 {
+        let pd = mTargets[mt].posDeltas.asSlice()
+        if vi * 3 + 2 < pd.length {
+          px = px + w * pd[vi * 3 + 0]
+          py = py + w * pd[vi * 3 + 1]
+          pz = pz + w * pd[vi * 3 + 2]
+        }
+        let nd = mTargets[mt].normalDeltas.asSlice()
+        if vi * 3 + 2 < nd.length {
+          nx = nx + w * nd[vi * 3 + 0]
+          ny = ny + w * nd[vi * 3 + 1]
+          nz = nz + w * nd[vi * 3 + 2]
+        }
+      }
+      mt = mt + 1
+    }
+
+    // Linear-blend skeletal skinning (4 influences).
+    if hasSkin && skinSlice.length > 0 {
+      let jo = vi * 4
+      let mut sx: f32 = 0.0
+      let mut sy: f32 = 0.0
+      let mut sz: f32 = 0.0
+      let mut snx: f32 = 0.0
+      let mut sny: f32 = 0.0
+      let mut snz: f32 = 0.0
+      let mut stx: f32 = 0.0
+      let mut sty: f32 = 0.0
+      let mut stz: f32 = 0.0
+      let mut wSum: f32 = 0.0
+
+      let mut k: usize = 0
+      while k < 4 {
+        let w = jWgtSlice[jo + k]
+        let j = u16.toUsize(jIdxSlice[jo + k])
+        if w > 0.000001 && j < skinSlice.length {
+          let m = &skinSlice[j]
+          let tp = transformPos(m, px, py, pz)
+          sx = sx + tp[0] * w
+          sy = sy + tp[1] * w
+          sz = sz + tp[2] * w
+          let tn = transformVec(m, nx, ny, nz)
+          snx = snx + tn[0] * w
+          sny = sny + tn[1] * w
+          snz = snz + tn[2] * w
+          let tt = transformVec(m, tx, ty, tz)
+          stx = stx + tt[0] * w
+          sty = sty + tt[1] * w
+          stz = stz + tt[2] * w
+          wSum = wSum + w
+        }
+        k = k + 1
+      }
+      if wSum > 0.00001 {
+        let invW = 1.0 / wSum
+        px = sx * invW
+        py = sy * invW
+        pz = sz * invW
+        nx = snx * invW
+        ny = sny * invW
+        nz = snz * invW
+        tx = stx * invW
+        ty = sty * invW
+        tz = stz * invW
+      }
+    }
+
+    let nVec = Vec3.new(nx, ny, nz).normalized()
+    let tRaw = Vec3.new(tx, ty, tz)
+    let tLen = tRaw.length()
+    let tVec = if tLen > 0.0001 { tRaw.scale(1.0 / tLen) } else { Vec3.new(1.0, 0.0, 0.0) }
+
+    run scratchVerts.append(px)
+    run scratchVerts.append(py)
+    run scratchVerts.append(pz)
+    run scratchVerts.append(nVec.x)
+    run scratchVerts.append(nVec.y)
+    run scratchVerts.append(nVec.z)
+    run scratchVerts.append(uTex)
+    run scratchVerts.append(vTex)
+    run scratchVerts.append(tVec.x)
+    run scratchVerts.append(tVec.y)
+    run scratchVerts.append(tVec.z)
+    run scratchVerts.append(tw)
+
+    let p3 = Vec3.new(px, py, pz)
+    box = box.expandPoint(p3)
+    if updateGeom {
+      run geometries[d.geometryIndex].positions.append(p3)
+    }
+    vi = vi + 1
+  }
+
+  run resources.updatePbrMeshVertices(gfx, d.mesh, scratchVerts.asSlice())
+
+  let insts = scene.instances.asMutSlice()
+  if d.instanceIndex < insts.length {
+    insts[d.instanceIndex].localBounds = box
+    insts[d.instanceIndex].worldBounds = box.transformByMat4(ownerWorld)
+  }
+}
+
+impl AnimationMixer {
+  pub fn make() -> AnimationMixer {
+    return AnimationMixer {
+      clips: List<AnimationClip>.make(),
+      deformables: List<DeformableMesh>.make(),
+    }
+  }
+
+  /// Evaluates `clipIndex` purely at timestamp `timeSec`, updates `scene` transforms and
+  /// uploads CPU-deformed skin/morph PBR vertices to `resources` + `geometries`.
+  pub effect fn seek(
+    self: &mut Self,
+    clipIndex: usize,
+    timeSec: f32,
+    loopPlayback: bool,
+    scene: &mut Scene3D,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    geometries: &mut [CpuMeshData],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let clipsSlice = self.clips.asSlice()
+    if clipIndex >= clipsSlice.length {
+      return ()
+    }
+    let clip = &clipsSlice[clipIndex]
+
+    let evalT: f32 = if clip.duration <= 0.000001 {
+      0.0
+    } else if loopPlayback {
+      let cycles = f32.floor(timeSec / clip.duration)
+      let rem = timeSec - cycles * clip.duration
+      if rem < 0.0 { rem + clip.duration } else { rem }
+    } else {
+      f32.max(0.0, f32.min(clip.duration, timeSec))
+    }
+
+    // Reset deformable morph weights to rest weights before applying channels at `evalT`.
+    let defMut = self.deformables.asMutSlice()
+    let mut di: usize = 0
+    while di < defMut.length {
+      let bw = defMut[di].baseWeights.asSlice()
+      let ws = defMut[di].weights.asMutSlice()
+      let mut wi: usize = 0
+      while wi < ws.length && wi < bw.length {
+        ws[wi] = bw[wi]
+        wi = wi + 1
+      }
+      di = di + 1
+    }
+
+    let mut sampleOut = List<f32>.make()
+    let samplers = clip.samplers.asSlice()
+    let channels = clip.channels.asSlice()
+    let mut ci: usize = 0
+    while ci < channels.length {
+      let ch = channels[ci]
+      if ch.samplerIndex < samplers.length {
+        run evaluateSampler(&samplers[ch.samplerIndex], evalT, ch.path == PATH_ROTATION, &mut sampleOut)
+        let sv = sampleOut.asSlice()
+        if ch.path == PATH_WEIGHTS {
+          if ch.targetDeformable < defMut.length {
+            let ws = defMut[ch.targetDeformable].weights.asMutSlice()
+            let mut wi: usize = 0
+            while wi < ws.length && wi < sv.length {
+              ws[wi] = sv[wi]
+              wi = wi + 1
+            }
+          }
+        } else if let Option<Transform>.Some { value: cur } = scene.getLocalTransform(ch.targetNode) {
+          let mut next = cur
+          if ch.path == PATH_TRANSLATION && sv.length >= 3 {
+            next.translation = Vec3.new(sv[0], sv[1], sv[2])
+          } else if ch.path == PATH_ROTATION && sv.length >= 4 {
+            next.rotation = Quat.new(sv[0], sv[1], sv[2], sv[3]).normalized()
+          } else if ch.path == PATH_SCALE && sv.length >= 3 {
+            next.scale = Vec3.new(sv[0], sv[1], sv[2])
+          }
+          drop scene.setLocalTransform(ch.targetNode, next)
+        }
+      }
+      ci = ci + 1
+    }
+
+    scene.updateWorldTransforms()
+
+    let mut scratchVerts = List<f32>.make()
+    let mut skinMats = List<[f32; 16]>.make()
+    let defSlice = self.deformables.asSlice()
+    di = 0
+    while di < defSlice.length {
+      run applyDeformation(&defSlice[di], &mut scene, gfx, &mut resources, &mut geometries, &mut scratchVerts, &mut skinMats)
+      di = di + 1
+    }
+  }
+}

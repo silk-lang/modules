@@ -1,0 +1,528 @@
+//! Advanced M4 post-processing passes: GTAO, Depth of Field (DoF), and 2-pass SMAA.
+import generated_shaders as advShaders
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createRenderPipeline }
+import gfx_gpu.staging { createBufferWithBytes }
+import gfx_math.projection { mat4Identity, mat4Inverse }
+import gfx_render.resources { ResourceStore, TextureHandle }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BufferBindingLayout,
+  Color,
+  ColorTargetState,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+/// Ground-Truth Ambient Occlusion parameters.
+pub struct GtaoConfig {
+  pub radiusPx: f32,
+  pub strength: f32,
+  pub bias: f32,
+  pub worldRadius: f32,
+}
+
+impl Copy for GtaoConfig {}
+
+impl GtaoConfig {
+  pub fn default() -> GtaoConfig {
+    return GtaoConfig {
+      radiusPx: 14.0,
+      strength: 1.35,
+      bias: 0.06,
+      worldRadius: 1.6,
+    }
+  }
+}
+
+/// Depth of Field parameters (Vogel-disk CoC bokeh gather).
+pub struct DofConfig {
+  pub near: f32,
+  pub far: f32,
+  pub focusDistance: f32,
+  pub focusWidth: f32,
+  pub focalRange: f32,
+  pub maxBlurPx: f32,
+}
+
+impl Copy for DofConfig {}
+
+impl DofConfig {
+  pub fn default() -> DofConfig {
+    return DofConfig {
+      near: 0.1,
+      far: 50.0,
+      focusDistance: 3.0,
+      focusWidth: 0.35,
+      focalRange: 2.5,
+      maxBlurPx: 6.0,
+    }
+  }
+}
+
+/// Morphological SMAA parameters.
+pub struct SmaaConfig {
+  pub threshold: f32,
+  pub maxSearchSteps: f32,
+}
+
+impl Copy for SmaaConfig {}
+
+impl SmaaConfig {
+  pub fn default() -> SmaaConfig {
+    return SmaaConfig {
+      threshold: 0.08,
+      maxSearchSteps: 8.0,
+    }
+  }
+}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn writeF32s(gfx: &GfxDevice, buf: &Buffer, vals: &[f32]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut bytes = List<u8>.make()
+  run bytes.reserve(vals.length * 4)
+  let mut i: usize = 0
+  while i < vals.length {
+    let bits = f32.toBits(vals[i])
+    run bytes.append(u32.toU8(bits & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 8) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 16) & 0xFF))
+    run bytes.append(u32.toU8(u32.shiftRight(bits, 24) & 0xFF))
+    i = i + 1
+  }
+  gfx.queue.writeBuffer(buf, 0, bytes.asSlice())
+}
+
+fn bufEntry(binding: u32, vis: sys.WGPUShaderStage, minBytes: u64) -> BindGroupLayoutEntry<'static> {
+  let mut bl = BufferBindingLayout.default()
+  bl.setType(sys.WGPUBufferBindingType_Uniform)
+  bl.setMinBindingSize(minBytes)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setBuffer(bl)
+  return e
+}
+
+fn texEntry(binding: u32, vis: sys.WGPUShaderStage, sampleTy: sys.WGPUTextureSampleType) -> BindGroupLayoutEntry<'static> {
+  let mut tl = TextureBindingLayout.default()
+  tl.setSampleType(sampleTy)
+  tl.setViewDimension(sys.WGPUTextureViewDimension_2D)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setTexture(tl)
+  return e
+}
+
+fn sampEntry(binding: u32, vis: sys.WGPUShaderStage) -> BindGroupLayoutEntry<'static> {
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(sys.WGPUSamplerBindingType_Filtering)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setSampler(sl)
+  return e
+}
+
+effect fn makeFullscreenPipeline(
+  gfx: &GfxDevice,
+  label: &[u8],
+  wgsl: &[u8],
+  vsEntry: &[u8],
+  fsEntry: &[u8],
+  layout: &BindGroupLayout,
+  outFormat: u32,
+) -> RenderPipeline ! GfxError {
+  let mod = run compileShaderModule(gfx, label, wgsl)
+  let pLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(
+      gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[layout.reference()])),
+    ),
+  )
+  let vs = VertexState.default().withModule(&mod).withEntryPoint(vsEntry)
+  let mut ct = ColorTargetState.default()
+  ct.setFormat(outFormat)
+  ct.setWriteMask(sys.WGPUColorWriteMask_All)
+  let targets = [ct]
+  let fs = FragmentState.default().withModule(&mod).withEntryPoint(fsEntry).withTargets(&targets)
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  prim.setFrontFace(sys.WGPUFrontFace_CCW)
+  prim.setCullMode(sys.WGPUCullMode_None)
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(label)
+    .withLayout(&pLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+  desc.setPrimitive(prim)
+  desc.setMultisample(ms)
+  return move run createRenderPipeline(gfx, &desc)
+}
+
+effect fn createDepthPostLayout(gfx: &GfxDevice, label: &[u8], uniformBytes: u64) -> BindGroupLayout ! GfxError {
+  let entries = [
+    texEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+    texEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Depth),
+    sampEntry(2, sys.WGPUShaderStage_Fragment),
+    bufEntry(3, sys.WGPUShaderStage_Fragment, uniformBytes),
+  ]
+  return move run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(
+      gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(label).withEntries(&entries)),
+    ),
+  )
+}
+
+/// GPU executor for GTAO, Depth of Field (DoF), and 2-pass SMAA anti-aliasing.
+pub struct AdvancedPostFx {
+  linSampler: Sampler,
+  gtaoLayout: BindGroupLayout,
+  gtaoPipeline: RenderPipeline,
+  gtaoUniformBuf: Buffer,
+  dofLayout: BindGroupLayout,
+  dofPipeline: RenderPipeline,
+  dofUniformBuf: Buffer,
+  smaaLayout: BindGroupLayout,
+  smaaEdgePipeline: RenderPipeline,
+  smaaBlendPipeline: RenderPipeline,
+  smaaUniformBuf: Buffer,
+}
+
+impl AdvancedPostFx {
+  pub effect fn create(gfx: &GfxDevice) -> AdvancedPostFx ! GfxError {
+    let mut linDesc = SamplerDescriptor.default().withLabel(b"postfx-lin-samp")
+    linDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    linDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    linDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    linDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    let linSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &linDesc)))
+
+    let gtaoLayout = run createDepthPostLayout(gfx, b"postfx-gtao-bgl", 96)
+    let dofLayout = run createDepthPostLayout(gfx, b"postfx-dof-bgl", 48)
+
+    let gtaoPipeline = run makeFullscreenPipeline(
+      gfx,
+      b"gtao",
+      advShaders.gtao(),
+      b"vs",
+      b"fs",
+      &gtaoLayout,
+      sys.WGPUTextureFormat_RGBA16Float,
+    )
+    let dofPipeline = run makeFullscreenPipeline(
+      gfx,
+      b"dof",
+      advShaders.dof(),
+      b"vs",
+      b"fs",
+      &dofLayout,
+      sys.WGPUTextureFormat_RGBA16Float,
+    )
+
+    let smEntries = [
+      texEntry(0, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+      texEntry(1, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float),
+      sampEntry(2, sys.WGPUShaderStage_Fragment),
+      bufEntry(3, sys.WGPUShaderStage_Fragment, 16),
+    ]
+    let smaaLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"postfx-smaa-bgl").withEntries(&smEntries)),
+      ),
+    )
+    let smaaEdgePipeline = run makeFullscreenPipeline(
+      gfx,
+      b"smaa_edge",
+      advShaders.smaa(),
+      b"vs_full",
+      b"fs_edge",
+      &smaaLayout,
+      sys.WGPUTextureFormat_RGBA8Unorm,
+    )
+    let smaaBlendPipeline = run makeFullscreenPipeline(
+      gfx,
+      b"smaa_blend",
+      advShaders.smaa(),
+      b"vs_full",
+      b"fs_blend",
+      &smaaLayout,
+      sys.WGPUTextureFormat_RGBA8Unorm,
+    )
+
+    let z96: [u8; 96] = [0; 96]
+    let gtaoUniformBuf = run createBufferWithBytes(gfx, b"gtao-u", sys.WGPUBufferUsage_Uniform, &z96)
+    let z48: [u8; 48] = [0; 48]
+    let dofUniformBuf = run createBufferWithBytes(gfx, b"dof-u", sys.WGPUBufferUsage_Uniform, &z48)
+    let z16: [u8; 16] = [0; 16]
+    let smaaUniformBuf = run createBufferWithBytes(gfx, b"smaa-u", sys.WGPUBufferUsage_Uniform, &z16)
+
+    return AdvancedPostFx {
+      linSampler: move linSampler,
+      gtaoLayout: move gtaoLayout,
+      gtaoPipeline: move gtaoPipeline,
+      gtaoUniformBuf: move gtaoUniformBuf,
+      dofLayout: move dofLayout,
+      dofPipeline: move dofPipeline,
+      dofUniformBuf: move dofUniformBuf,
+      smaaLayout: move smaaLayout,
+      smaaEdgePipeline: move smaaEdgePipeline,
+      smaaBlendPipeline: move smaaBlendPipeline,
+      smaaUniformBuf: move smaaUniformBuf,
+    }
+  }
+
+  /// Runs GTAO reading `hdrIn` (`RGBA16Float`) + `depthTex` (`Depth32Float`) into `hdrOut` (`RGBA16Float`).
+  pub effect fn runGtao(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    hdrIn: TextureHandle,
+    depthTex: TextureHandle,
+    hdrOut: TextureHandle,
+    proj: [f32; 16],
+    cfg: GtaoConfig,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let inRec = run resources.getTexture(gfx, hdrIn)
+    let depthRec = run resources.getTexture(gfx, depthTex)
+    let outRec = run resources.getTexture(gfx, hdrOut)
+    let invProj = match mat4Inverse(proj) {
+      Option<[f32; 16]>.Some { value } => value
+      Option<[f32; 16]>.None => mat4Identity()
+    }
+    let mut vals = List<f32>.make()
+    run vals.reserve(24)
+    run vals.appendSlice(&invProj)
+    run vals.append(u32.toF32(outRec.width))
+    run vals.append(u32.toF32(outRec.height))
+    run vals.append(cfg.radiusPx)
+    run vals.append(cfg.strength)
+    run vals.append(cfg.bias)
+    run vals.append(cfg.worldRadius)
+    run vals.append(0.0)
+    run vals.append(0.0)
+    run writeF32s(gfx, &self.gtaoUniformBuf, vals.asSlice())
+
+    let mut e0 = BindGroupEntry.default().withTextureView(&inRec.view)
+    e0.setBinding(0)
+    let mut e1 = BindGroupEntry.default().withTextureView(&depthRec.view)
+    e1.setBinding(1)
+    let mut e2 = BindGroupEntry.default().withSampler(&self.linSampler)
+    e2.setBinding(2)
+    let mut e3 = BindGroupEntry.default().withBuffer(&self.gtaoUniformBuf)
+    e3.setBinding(3)
+    e3.setSize(96)
+    let entries = [e0, e1, e2, e3]
+    let bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.gtaoLayout).withEntries(&entries)),
+      ),
+    )
+
+    let mut encoder = run unwrapGpu<gpu.CommandEncoder>(move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"gtao-cmd")))
+    let mut ca = RenderPassColorAttachment.default().withView(&outRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(Color.default())
+    let colors = [ca]
+    let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+    )
+    pass.setPipeline(&self.gtaoPipeline)
+    pass.setBindGroup(0, &bg, &[])
+    pass.draw(3, 1, 0, 0)
+    pass.end()
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(encoder.finish(b"gtao-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run gfx.checkErrors()
+  }
+
+  /// Runs Depth of Field bokeh gather reading `hdrIn` + `depthTex` into `hdrOut`.
+  pub effect fn runDof(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    hdrIn: TextureHandle,
+    depthTex: TextureHandle,
+    hdrOut: TextureHandle,
+    cfg: DofConfig,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let inRec = run resources.getTexture(gfx, hdrIn)
+    let depthRec = run resources.getTexture(gfx, depthTex)
+    let outRec = run resources.getTexture(gfx, hdrOut)
+    let wF = u32.toF32(if outRec.width > 0 { outRec.width } else { 1 })
+    let hF = u32.toF32(if outRec.height > 0 { outRec.height } else { 1 })
+    let vals: [f32; 12] = [
+      cfg.near, cfg.far, 1.0 / wF, 1.0 / hF,
+      cfg.focusDistance, cfg.focusWidth, cfg.focalRange, cfg.maxBlurPx,
+      wF, hF, 0.0, 0.0,
+    ]
+    run writeF32s(gfx, &self.dofUniformBuf, &vals)
+
+    let mut e0 = BindGroupEntry.default().withTextureView(&inRec.view)
+    e0.setBinding(0)
+    let mut e1 = BindGroupEntry.default().withTextureView(&depthRec.view)
+    e1.setBinding(1)
+    let mut e2 = BindGroupEntry.default().withSampler(&self.linSampler)
+    e2.setBinding(2)
+    let mut e3 = BindGroupEntry.default().withBuffer(&self.dofUniformBuf)
+    e3.setBinding(3)
+    e3.setSize(48)
+    let entries = [e0, e1, e2, e3]
+    let bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.dofLayout).withEntries(&entries)),
+      ),
+    )
+
+    let mut encoder = run unwrapGpu<gpu.CommandEncoder>(move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"dof-cmd")))
+    let mut ca = RenderPassColorAttachment.default().withView(&outRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(Color.default())
+    let colors = [ca]
+    let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+    )
+    pass.setPipeline(&self.dofPipeline)
+    pass.setBindGroup(0, &bg, &[])
+    pass.draw(3, 1, 0, 0)
+    pass.end()
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(encoder.finish(b"dof-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run gfx.checkErrors()
+  }
+
+  /// Executes 2-pass SMAA (`fs_edge -> edgeTmp -> fs_blend -> srgbOut`) over `RGBA8Unorm` targets.
+  pub effect fn runSmaa(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    srgbIn: TextureHandle,
+    edgeTmp: TextureHandle,
+    srgbOut: TextureHandle,
+    cfg: SmaaConfig,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let inRec = run resources.getTexture(gfx, srgbIn)
+    let edgeRec = run resources.getTexture(gfx, edgeTmp)
+    let outRec = run resources.getTexture(gfx, srgbOut)
+    let wF = u32.toF32(if outRec.width > 0 { outRec.width } else { 1 })
+    let hF = u32.toF32(if outRec.height > 0 { outRec.height } else { 1 })
+    let vals: [f32; 4] = [1.0 / wF, 1.0 / hF, cfg.threshold, cfg.maxSearchSteps]
+    run writeF32s(gfx, &self.smaaUniformBuf, &vals)
+
+    // Pass 1: Edge detection (bind inRec at both 0 and 1 since edgeTex isn't sampled in fs_edge).
+    let mut p1e0 = BindGroupEntry.default().withTextureView(&inRec.view)
+    p1e0.setBinding(0)
+    let mut p1e1 = BindGroupEntry.default().withTextureView(&inRec.view)
+    p1e1.setBinding(1)
+    let mut p1e2 = BindGroupEntry.default().withSampler(&self.linSampler)
+    p1e2.setBinding(2)
+    let mut p1e3 = BindGroupEntry.default().withBuffer(&self.smaaUniformBuf)
+    p1e3.setBinding(3)
+    e16Size(&mut p1e3)
+    let p1Entries = [p1e0, p1e1, p1e2, p1e3]
+    let p1Bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.smaaLayout).withEntries(&p1Entries)),
+      ),
+    )
+
+    // Pass 2: Morphological blend using edgeTmp at binding 1.
+    let mut p2e0 = BindGroupEntry.default().withTextureView(&inRec.view)
+    p2e0.setBinding(0)
+    let mut p2e1 = BindGroupEntry.default().withTextureView(&edgeRec.view)
+    p2e1.setBinding(1)
+    let mut p2e2 = BindGroupEntry.default().withSampler(&self.linSampler)
+    p2e2.setBinding(2)
+    let mut p2e3 = BindGroupEntry.default().withBuffer(&self.smaaUniformBuf)
+    p2e3.setBinding(3)
+    e16Size(&mut p2e3)
+    let p2Entries = [p2e0, p2e1, p2e2, p2e3]
+    let p2Bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&self.smaaLayout).withEntries(&p2Entries)),
+      ),
+    )
+
+    let mut encoder = run unwrapGpu<gpu.CommandEncoder>(move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"smaa-cmd")))
+
+    let mut caEdge = RenderPassColorAttachment.default().withView(&edgeRec.view)
+    caEdge.setLoadOp(sys.WGPULoadOp_Clear)
+    caEdge.setStoreOp(sys.WGPUStoreOp_Store)
+    caEdge.setClearValue(Color.default())
+    let edgeColors = [caEdge]
+    let mut passEdge = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&edgeColors))),
+    )
+    passEdge.setPipeline(&self.smaaEdgePipeline)
+    passEdge.setBindGroup(0, &p1Bg, &[])
+    passEdge.draw(3, 1, 0, 0)
+    passEdge.end()
+
+    let mut caOut = RenderPassColorAttachment.default().withView(&outRec.view)
+    caOut.setLoadOp(sys.WGPULoadOp_Clear)
+    caOut.setStoreOp(sys.WGPUStoreOp_Store)
+    caOut.setClearValue(Color.default())
+    let outColors = [caOut]
+    let mut passBlend = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&outColors))),
+    )
+    passBlend.setPipeline(&self.smaaBlendPipeline)
+    passBlend.setBindGroup(0, &p2Bg, &[])
+    passBlend.draw(3, 1, 0, 0)
+    passBlend.end()
+
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(encoder.finish(b"smaa-cmd")))
+    gfx.queue.submit(&[cmd.reference()])
+    run gfx.checkErrors()
+  }
+}
+
+fn e16Size(entry: &mut BindGroupEntry<'_>) -> () {
+  entry.setSize(16)
+}

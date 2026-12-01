@@ -1,0 +1,1809 @@
+//! Pure-Silk (`wasm32`-safe) glTF 2.0 / binary GLB loader with PNG/JPEG texture decoding,
+//! PBR materials, scene hierarchy, skinning, morph targets, and procedural sample GLB builder.
+import animation {
+  AnimChannel,
+  AnimSampler,
+  AnimationClip,
+  AnimationMixer,
+  DeformableMesh,
+  INTERP_CUBICSPLINE,
+  INTERP_LINEAR,
+  INTERP_STEP,
+  MorphTargetDelta,
+  PATH_ROTATION,
+  PATH_SCALE,
+  PATH_TRANSLATION,
+  PATH_WEIGHTS,
+}
+import codec.decode { decodeSrgb }
+import codec.image { Image, ImageError }
+import codec.jpeg { JpegError }
+import codec.png
+import codec.png { PngError }
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_math.bounds { Aabb }
+import gfx_math.quat { Quat }
+import gfx_math.transform { Transform }
+import gfx_math.vec4 { Vec3 }
+import gfx_render.resources { MeshHandle, ResourceStore, TextureHandle }
+import gfx_render.view { ALPHA_BLEND, ALPHA_MASK, ALPHA_OPAQUE }
+import raycaster { CpuMeshData }
+import scene3d { MaterialHandle, NodeHandle, PbrMaterial, Scene3D }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.encoding.base64 { Base64, Base64Error }
+import silk.encoding.endian {
+  readU16LittleEndian,
+  readU32LittleEndian,
+  writeU16LittleEndian,
+  writeU32LittleEndian,
+}
+import silk.json.scanner { JsonError }
+import silk.json.value { Json, Value }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.text.string { String }
+
+/// Errors surfaced when loading a `.gltf` or binary `.glb` asset.
+pub union GltfError {
+  InvalidHeader,
+  InvalidJson,
+  UnsupportedFormat,
+  OutOfBounds,
+  ImageDecodeFailed,
+  Gpu { pub inner: GfxError },
+  OutOfMemory,
+}
+
+/// Loaded glTF scene graph, seek-deterministic animation mixer, and raycastable CPU geometry list.
+pub struct GltfAsset {
+  pub scene: Scene3D,
+  pub mixer: AnimationMixer,
+  pub geometries: List<CpuMeshData>,
+  pub rootNodes: List<NodeHandle>,
+}
+
+struct ParsedBufferView {
+  pub buffer: usize,
+  pub byteOffset: usize,
+  pub byteLength: usize,
+  pub byteStride: usize,
+}
+
+impl Copy for ParsedBufferView {}
+
+struct ParsedAccessor {
+  pub viewIndex: usize,
+  pub byteOffset: usize,
+  pub componentType: u32,
+  pub count: usize,
+  pub components: usize,
+  pub normalized: bool,
+  pub hasView: bool,
+}
+
+impl Copy for ParsedAccessor {}
+
+struct ParsedPrim {
+  pub mesh: MeshHandle,
+  pub mat: MaterialHandle,
+  pub bounds: Aabb,
+  pub geomIdx: usize,
+  pub hasDeform: bool,
+  pub baseVerts: List<f32>,
+  pub jointIndices: List<u16>,
+  pub jointWeights: List<f32>,
+  pub morphTargets: List<MorphTargetDelta>,
+  pub baseWeights: List<f32>,
+}
+
+struct ParsedMesh {
+  pub prims: List<ParsedPrim>,
+}
+
+fn componentByteSize(compType: u32) -> usize {
+  if compType == 5120 || compType == 5121 { return 1 }
+  if compType == 5122 || compType == 5123 { return 2 }
+  if compType == 5125 || compType == 5126 { return 4 }
+  return 0
+}
+
+fn accessorComponents(typeStr: string) -> usize {
+  if typeStr == "SCALAR" { return 1 }
+  if typeStr == "VEC2" { return 2 }
+  if typeStr == "VEC3" { return 3 }
+  if typeStr == "VEC4" { return 4 }
+  if typeStr == "MAT4" { return 16 }
+  return 0
+}
+
+fn jsonArraySlice<'a>(val: Option<&'a Value>) -> &'a [Value] {
+  return match move val {
+    Option<&'a Value>.Some { value: inner } => match &inner.* {
+      Value.Array { values } => values.asSlice()
+      _ => &[]
+    }
+    Option<&'a Value>.None => &[]
+  }
+}
+
+fn jsonBool(val: Option<&Value>, fallback: bool) -> bool {
+  return match move val {
+    Option<&Value>.Some { value: inner } => match &inner.* {
+      Value.Bool { value } => value
+      _ => fallback
+    }
+    Option<&Value>.None => fallback
+  }
+}
+
+fn jsonUsize(val: Option<&Value>, fallback: usize) -> usize {
+  return match Json.asU64(val) {
+    Option<u64>.Some { value } => u64.toUsize(value)
+    Option<u64>.None => fallback
+  }
+}
+
+fn jsonF32(val: Option<&Value>, fallback: f32) -> f32 {
+  return match Json.asF32(val) {
+    Option<f32>.Some { value } => value
+    Option<f32>.None => fallback
+  }
+}
+
+fn signedByteF32(b: u8) -> f32 {
+  if b >= 128 {
+    return 0.0 - u32.toF32(256 - u8.toU32(b))
+  }
+  return u32.toF32(u8.toU32(b))
+}
+
+fn signedShortF32(u: u16) -> f32 {
+  if u >= 32768 {
+    return 0.0 - u32.toF32(65536 - u16.toU32(u))
+  }
+  return u32.toF32(u16.toU32(u))
+}
+
+fn readComponentF32(bytes: &[u8], off: usize, compType: u32, normalized: bool) -> f32 {
+  let cSize = componentByteSize(compType)
+  if cSize == 0 || off + cSize > bytes.length {
+    return 0.0
+  }
+  if compType == 5126 {
+    return f32.fromBits(readU32LittleEndian(bytes, off))
+  }
+  if compType == 5121 {
+    let v = u32.toF32(u8.toU32(bytes[off]))
+    return if normalized { v / 255.0 } else { v }
+  }
+  if compType == 5120 {
+    let s = signedByteF32(bytes[off])
+    return if normalized { f32.max(-1.0, s / 127.0) } else { s }
+  }
+  if compType == 5123 {
+    let v = u32.toF32(u16.toU32(readU16LittleEndian(bytes, off)))
+    return if normalized { v / 65535.0 } else { v }
+  }
+  if compType == 5122 {
+    let s = signedShortF32(readU16LittleEndian(bytes, off))
+    return if normalized { f32.max(-1.0, s / 32767.0) } else { s }
+  }
+  if compType == 5125 {
+    return u32.toF32(readU32LittleEndian(bytes, off))
+  }
+  return 0.0
+}
+
+fn readComponentU32(bytes: &[u8], off: usize, compType: u32) -> u32 {
+  let cSize = componentByteSize(compType)
+  if cSize == 0 || off + cSize > bytes.length {
+    return 0
+  }
+  if compType == 5121 { return u8.toU32(bytes[off]) }
+  if compType == 5123 { return u16.toU32(readU16LittleEndian(bytes, off)) }
+  if compType == 5125 { return readU32LittleEndian(bytes, off) }
+  return 0
+}
+
+effect fn readAccessorFloats(
+  accIdx: usize,
+  accessors: &[ParsedAccessor],
+  views: &[ParsedBufferView],
+  buffers: &[List<u8>],
+) -> List<f32> ! GltfError ? &mut Allocator {
+  let mut out = List<f32>.make()
+  if accIdx >= accessors.length {
+    fail GltfError.OutOfBounds
+  }
+  let acc = accessors[accIdx]
+  let cSize = componentByteSize(acc.componentType)
+  if cSize == 0 || acc.components == 0 {
+    fail GltfError.UnsupportedFormat
+  }
+  let elemBytes = cSize * acc.components
+  if !acc.hasView {
+    match move run Effect.result(out.appendRepeated(0.0, acc.count * acc.components)) {
+      Result<(), OutOfMemoryError>.Success { .. } => { return move out }
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+  }
+  if acc.viewIndex >= views.length {
+    fail GltfError.OutOfBounds
+  }
+  let bv = views[acc.viewIndex]
+  if bv.buffer >= buffers.length {
+    fail GltfError.OutOfBounds
+  }
+  let raw = buffers[bv.buffer].asSlice()
+  let stride = if bv.byteStride > elemBytes { bv.byteStride } else { elemBytes }
+  match move run Effect.result(out.reserve(acc.count * acc.components)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+  let mut i: usize = 0
+  while i < acc.count {
+    let base = bv.byteOffset + acc.byteOffset + i * stride
+    let mut c: usize = 0
+    while c < acc.components {
+      let off = base + c * cSize
+      if off + cSize > raw.length {
+        fail GltfError.OutOfBounds
+      }
+      let v = readComponentF32(raw, off, acc.componentType, acc.normalized)
+      match move run Effect.result(out.append(v)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+      c = c + 1
+    }
+    i = i + 1
+  }
+  return move out
+}
+
+effect fn readAccessorIndices(
+  accIdx: usize,
+  accessors: &[ParsedAccessor],
+  views: &[ParsedBufferView],
+  buffers: &[List<u8>],
+) -> List<u32> ! GltfError ? &mut Allocator {
+  let mut out = List<u32>.make()
+  if accIdx >= accessors.length {
+    fail GltfError.OutOfBounds
+  }
+  let acc = accessors[accIdx]
+  if !acc.hasView || acc.viewIndex >= views.length || acc.components != 1 {
+    fail GltfError.OutOfBounds
+  }
+  let bv = views[acc.viewIndex]
+  if bv.buffer >= buffers.length {
+    fail GltfError.OutOfBounds
+  }
+  let cSize = componentByteSize(acc.componentType)
+  if cSize == 0 {
+    fail GltfError.UnsupportedFormat
+  }
+  let raw = buffers[bv.buffer].asSlice()
+  let stride = if bv.byteStride > cSize { bv.byteStride } else { cSize }
+  match move run Effect.result(out.reserve(acc.count)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+  let mut i: usize = 0
+  while i < acc.count {
+    let off = bv.byteOffset + acc.byteOffset + i * stride
+    if off + cSize > raw.length {
+      fail GltfError.OutOfBounds
+    }
+    match move run Effect.result(out.append(readComponentU32(raw, off, acc.componentType))) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    i = i + 1
+  }
+  return move out
+}
+
+effect fn decodeDataUriBytes(uri: string) -> List<u8> ! GltfError ? &mut Allocator {
+  let sep = match String.find(uri, ";base64,") {
+    Option<usize>.Some { value } => value
+    Option<usize>.None => { fail GltfError.UnsupportedFormat }
+  }
+  let fullBytes = String.utf8Bytes(uri)
+  let b64Start = sep + 8
+  if b64Start > fullBytes.length {
+    fail GltfError.InvalidHeader
+  }
+  let b64Slice = Slice.view<u8>(fullBytes, b64Start, fullBytes.length - b64Start)
+  let decLen = match Base64.decodedLength(b64Slice) {
+    Result<usize, Base64Error>.Success { value } => value
+    Result<usize, Base64Error>.Failure { .. } => { fail GltfError.InvalidHeader }
+  }
+  let mut out = List<u8>.make()
+  match move run Effect.result(out.appendRepeated(0, decLen)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+  let written = match Base64.decodeInto(out.asMutSlice(), b64Slice) {
+    Result<usize, Base64Error>.Success { value } => value
+    Result<usize, Base64Error>.Failure { .. } => { fail GltfError.InvalidHeader }
+  }
+  if written < out.length() {
+    let mut trimmed = List<u8>.make()
+    match move run Effect.result(trimmed.appendSlice(Slice.view<u8>(out.asSlice(), 0, written))) {
+      Result<(), OutOfMemoryError>.Success { .. } => { return move trimmed }
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+  }
+  return move out
+}
+
+fn mat3ToQuat(
+  m00: f32, m01: f32, m02: f32,
+  m10: f32, m11: f32, m12: f32,
+  m20: f32, m21: f32, m22: f32,
+) -> Quat {
+  let trace = m00 + m11 + m22
+  if trace > 0.0 {
+    let s = f32.sqrt(trace + 1.0) * 2.0
+    return Quat.new((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s).normalized()
+  }
+  if m00 > m11 && m00 > m22 {
+    let s = f32.sqrt(1.0 + m00 - m11 - m22) * 2.0
+    return Quat.new(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalized()
+  }
+  if m11 > m22 {
+    let s = f32.sqrt(1.0 + m11 - m00 - m22) * 2.0
+    return Quat.new((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s).normalized()
+  }
+  let s = f32.sqrt(1.0 + m22 - m00 - m11) * 2.0
+  return Quat.new((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s).normalized()
+}
+
+fn decomposeMat4(m: &[Value]) -> Transform {
+  if m.length < 16 {
+    return Transform.identity()
+  }
+  let mut f: [f32; 16] = [0.0; 16]
+  let mut k: usize = 0
+  while k < 16 {
+    f[k] = jsonF32(Option<&Value>.some(&m[k]), 0.0)
+    k = k + 1
+  }
+  let tx = f[12]
+  let ty = f[13]
+  let tz = f[14]
+  let c0 = Vec3.new(f[0], f[1], f[2])
+  let c1 = Vec3.new(f[4], f[5], f[6])
+  let c2 = Vec3.new(f[8], f[9], f[10])
+  let mut sx = c0.length()
+  let sy = c1.length()
+  let sz = c2.length()
+  if c0.dot(c1.cross(c2)) < 0.0 {
+    sx = 0.0 - sx
+  }
+  let r0 = if f32.abs(sx) > 0.00001 { c0.scale(1.0 / sx) } else { Vec3.new(1.0, 0.0, 0.0) }
+  let r1 = if f32.abs(sy) > 0.00001 { c1.scale(1.0 / sy) } else { Vec3.new(0.0, 1.0, 0.0) }
+  let r2 = if f32.abs(sz) > 0.00001 { c2.scale(1.0 / sz) } else { Vec3.new(0.0, 0.0, 1.0) }
+  let rot = mat3ToQuat(
+    r0.x, r1.x, r2.x,
+    r0.y, r1.y, r2.y,
+    r0.z, r1.z, r2.z,
+  )
+  return Transform {
+    translation: Vec3.new(tx, ty, tz),
+    rotation: rot,
+    scale: Vec3.new(sx, sy, sz),
+  }
+}
+
+effect fn uploadDecodedTexture(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  imgBytes: &[u8],
+  keepPremul: bool,
+) -> TextureHandle ! GltfError ? &mut Allocator {
+  let decoded = match move run Effect.result(decodeSrgb(imgBytes)) {
+    Result<Image, PngError | JpegError | ImageError | OutOfMemoryError>.Success { value } => move value
+    Result<Image, PngError | JpegError | ImageError | OutOfMemoryError>.Failure { .. } => {
+      fail GltfError.ImageDecodeFailed
+    }
+  }
+  let w = Image.width(&decoded)
+  let h = Image.height(&decoded)
+  let src = Image.data(&decoded)
+
+  if keepPremul {
+    return match move run Effect.result(resources.createRgba8Texture(gfx, b"gltf-tex", w, h, src)) {
+      Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+      Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail GltfError.Gpu { inner: move ge } }
+          OutOfMemoryError _ => { fail GltfError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  // Straight-alpha un-premultiply for linear data maps (`metallicRoughness`, `normal`, `occlusion`, `emissive`).
+  let mut straight = List<u8>.make()
+  match move run Effect.result(straight.appendSlice(src)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+  let dst = straight.asMutSlice()
+  let mut i: usize = 0
+  while i + 3 < dst.length {
+    let a = dst[i + 3]
+    if a > 0 && a < 255 {
+      let aU = u8.toU32(a)
+      let half = aU / 2
+      let mut r = (u8.toU32(dst[i]) * 255 + half) / aU
+      let mut g = (u8.toU32(dst[i + 1]) * 255 + half) / aU
+      let mut b = (u8.toU32(dst[i + 2]) * 255 + half) / aU
+      if r > 255 { r = 255 }
+      if g > 255 { g = 255 }
+      if b > 255 { b = 255 }
+      dst[i] = u32.toU8(r)
+      dst[i + 1] = u32.toU8(g)
+      dst[i + 2] = u32.toU8(b)
+    }
+    i = i + 4
+  }
+  return match move run Effect.result(resources.createRgba8Texture(gfx, b"gltf-data-tex", w, h, straight.asSlice())) {
+    Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+    Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GfxError ge => { fail GltfError.Gpu { inner: move ge } }
+        OutOfMemoryError _ => { fail GltfError.OutOfMemory }
+      }
+    }
+  }
+}
+
+fn texIndexOf(matVal: &Value, key: string, texSources: &[TextureHandle]) -> TextureHandle {
+  let obj = Json.field(matVal, key)
+  if let Option<&Value>.Some { value } = obj {
+    let texIdx = jsonUsize(Json.field(value, "index"), usize.MAX)
+    if texIdx < texSources.length {
+      return texSources[texIdx]
+    }
+  }
+  return TextureHandle.invalid()
+}
+
+/// Parses a glTF 2.0 JSON document plus optional external buffer slices into a live [`GltfAsset`].
+pub effect fn loadGltfJson(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  jsonBytes: &[u8],
+  externalBins: &[&[u8]],
+) -> GltfAsset ! GltfError ? &mut Allocator {
+  let doc = match move run Effect.result(Json.parse(jsonBytes)) {
+    Result<Value, JsonError | OutOfMemoryError>.Success { value } => move value
+    Result<Value, JsonError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        JsonError _ => { fail GltfError.InvalidJson }
+        OutOfMemoryError _ => { fail GltfError.OutOfMemory }
+      }
+    }
+  }
+
+  // 1. Resolve buffers (embedded BIN/external slices or `data:...;base64,...`).
+  let mut buffers = List<List<u8>>.make()
+  let bufArr = jsonArraySlice(Json.field(&doc, "buffers"))
+  let mut bi: usize = 0
+  while bi < bufArr.length {
+    let bVal = &bufArr[bi]
+    match Json.asString(Json.field(bVal, "uri")) {
+      Option<string>.Some { value: uri } => {
+        if String.startsWith(uri, "data:") {
+          let decoded = move run decodeDataUriBytes(uri)
+          match move run Effect.result(buffers.append(move decoded)) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+        } else {
+          let mut extIdx: usize = bi
+          if bi > 0 && bi - 1 < externalBins.length && externalBins.length == 1 {
+            extIdx = 0
+          }
+          if extIdx >= externalBins.length {
+            fail GltfError.UnsupportedFormat
+          }
+          let mut copyBuf = List<u8>.make()
+          match move run Effect.result(copyBuf.appendSlice(externalBins[extIdx])) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(buffers.append(move copyBuf)) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+        }
+      }
+      Option<string>.None => {
+        if bi >= externalBins.length {
+          fail GltfError.OutOfBounds
+        }
+        let mut copyBuf = List<u8>.make()
+        match move run Effect.result(copyBuf.appendSlice(externalBins[bi])) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        match move run Effect.result(buffers.append(move copyBuf)) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+      }
+    }
+    bi = bi + 1
+  }
+
+  // 2. Parse bufferViews & accessors.
+  let mut views = List<ParsedBufferView>.make()
+  let bvArr = jsonArraySlice(Json.field(&doc, "bufferViews"))
+  let mut bvi: usize = 0
+  while bvi < bvArr.length {
+    let v = &bvArr[bvi]
+    let p = ParsedBufferView {
+      buffer: jsonUsize(Json.field(v, "buffer"), 0),
+      byteOffset: jsonUsize(Json.field(v, "byteOffset"), 0),
+      byteLength: jsonUsize(Json.field(v, "byteLength"), 0),
+      byteStride: jsonUsize(Json.field(v, "byteStride"), 0),
+    }
+    match move run Effect.result(views.append(p)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    bvi = bvi + 1
+  }
+
+  let mut accessors = List<ParsedAccessor>.make()
+  let accArr = jsonArraySlice(Json.field(&doc, "accessors"))
+  let mut ai: usize = 0
+  while ai < accArr.length {
+    let a = &accArr[ai]
+    let bvOpt = Json.field(a, "bufferView")
+    let hasView = bvOpt.isSome()
+    let viewIdx = jsonUsize(bvOpt, 0)
+    let typeStr = match Json.asString(Json.field(a, "type")) {
+      Option<string>.Some { value } => value
+      Option<string>.None => ""
+    }
+    let pa = ParsedAccessor {
+      viewIndex: viewIdx,
+      byteOffset: jsonUsize(Json.field(a, "byteOffset"), 0),
+      componentType: usize.toU32(jsonUsize(Json.field(a, "componentType"), 0)),
+      count: jsonUsize(Json.field(a, "count"), 0),
+      components: accessorComponents(typeStr),
+      normalized: jsonBool(Json.field(a, "normalized"), false),
+      hasView: hasView,
+    }
+    match move run Effect.result(accessors.append(pa)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    ai = ai + 1
+  }
+
+  // 3. Classify which images are sRGB color (`baseColor`) vs linear data (`metallicRoughness`/`normal`/`occlusion`/`emissive`).
+  let imagesArr = jsonArraySlice(Json.field(&doc, "images"))
+  let texturesArr = jsonArraySlice(Json.field(&doc, "textures"))
+  let materialsArr = jsonArraySlice(Json.field(&doc, "materials"))
+  let mut imgIsPremulColor = List<bool>.make()
+  match move run Effect.result(imgIsPremulColor.appendRepeated(false, imagesArr.length)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+  let mut imgPremulSlice = imgIsPremulColor.asMutSlice()
+  let mut mi: usize = 0
+  while mi < materialsArr.length {
+    let mv = &materialsArr[mi]
+    if let Option<&Value>.Some { value: pbr } = Json.field(mv, "pbrMetallicRoughness") {
+      if let Option<&Value>.Some { value: bc } = Json.field(pbr, "baseColorTexture") {
+        let tIdx = jsonUsize(Json.field(bc, "index"), usize.MAX)
+        if tIdx < texturesArr.length {
+          let srcIdx = jsonUsize(Json.field(&texturesArr[tIdx], "source"), usize.MAX)
+          if srcIdx < imgPremulSlice.length {
+            imgPremulSlice[srcIdx] = true
+          }
+        }
+      }
+    }
+    mi = mi + 1
+  }
+
+  let mut imageHandles = List<TextureHandle>.make()
+  let viewSlice = views.asSlice()
+  let bufSlice = buffers.asSlice()
+  let mut imi: usize = 0
+  while imi < imagesArr.length {
+    let iv = &imagesArr[imi]
+    let keepPremul = imgIsPremulColor.get(imi)
+    let mut handle = TextureHandle.invalid()
+    if let Option<&Value>.Some { value: bvField } = Json.field(iv, "bufferView") {
+      let bvIdx = jsonUsize(Option<&Value>.some(bvField), usize.MAX)
+      if bvIdx >= viewSlice.length {
+        fail GltfError.OutOfBounds
+      }
+      let bv = viewSlice[bvIdx]
+      if bv.buffer >= bufSlice.length || bv.byteOffset + bv.byteLength > bufSlice[bv.buffer].length() {
+        fail GltfError.OutOfBounds
+      }
+      let imgSlice = Slice.view<u8>(bufSlice[bv.buffer].asSlice(), bv.byteOffset, bv.byteLength)
+      handle = run uploadDecodedTexture(gfx, &mut resources, imgSlice, keepPremul)
+    } else if let Option<string>.Some { value: uri } = Json.asString(Json.field(iv, "uri")) {
+      if String.startsWith(uri, "data:") {
+        let decodedBytes = move run decodeDataUriBytes(uri)
+        handle = run uploadDecodedTexture(gfx, &mut resources, decodedBytes.asSlice(), keepPremul)
+      }
+    }
+    match move run Effect.result(imageHandles.append(handle)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    imi = imi + 1
+  }
+
+  let mut texHandles = List<TextureHandle>.make()
+  let mut txi: usize = 0
+  while txi < texturesArr.length {
+    let srcIdx = jsonUsize(Json.field(&texturesArr[txi], "source"), usize.MAX)
+    let h = if srcIdx < imageHandles.length() { imageHandles.get(srcIdx) } else { TextureHandle.invalid() }
+    match move run Effect.result(texHandles.append(h)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    txi = txi + 1
+  }
+
+  // 4. Build `Scene3D` materials.
+  let mut scene = Scene3D.make()
+  let mut matHandles = List<MaterialHandle>.make()
+  let texSlice = texHandles.asSlice()
+  mi = 0
+  while mi < materialsArr.length {
+    let mv = &materialsArr[mi]
+    let mut mat = PbrMaterial.default()
+    if let Option<&Value>.Some { value: pbr } = Json.field(mv, "pbrMetallicRoughness") {
+      let bcf = jsonArraySlice(Json.field(pbr, "baseColorFactor"))
+      if bcf.length >= 4 {
+        mat.baseColorFactor = [
+          jsonF32(Option<&Value>.some(&bcf[0]), 1.0),
+          jsonF32(Option<&Value>.some(&bcf[1]), 1.0),
+          jsonF32(Option<&Value>.some(&bcf[2]), 1.0),
+          jsonF32(Option<&Value>.some(&bcf[3]), 1.0),
+        ]
+      }
+      mat.metallicFactor = jsonF32(Json.field(pbr, "metallicFactor"), 1.0)
+      mat.roughnessFactor = jsonF32(Json.field(pbr, "roughnessFactor"), 1.0)
+      mat.baseColorTex = texIndexOf(pbr, "baseColorTexture", texSlice)
+      mat.premulBaseColor = true
+      mat.metallicRoughnessTex = texIndexOf(pbr, "metallicRoughnessTexture", texSlice)
+    }
+    let ef = jsonArraySlice(Json.field(mv, "emissiveFactor"))
+    if ef.length >= 3 {
+      mat.emissiveFactor = [
+        jsonF32(Option<&Value>.some(&ef[0]), 0.0),
+        jsonF32(Option<&Value>.some(&ef[1]), 0.0),
+        jsonF32(Option<&Value>.some(&ef[2]), 0.0),
+      ]
+    }
+    mat.normalTex = texIndexOf(mv, "normalTexture", texSlice)
+    mat.occlusionTex = texIndexOf(mv, "occlusionTexture", texSlice)
+    mat.emissiveTex = texIndexOf(mv, "emissiveTexture", texSlice)
+    if let Option<&Value>.Some { value: nObj } = Json.field(mv, "normalTexture") {
+      mat.normalScale = jsonF32(Json.field(nObj, "scale"), 1.0)
+    }
+    if let Option<&Value>.Some { value: oObj } = Json.field(mv, "occlusionTexture") {
+      mat.occlusionStrength = jsonF32(Json.field(oObj, "strength"), 1.0)
+    }
+    if let Option<string>.Some { value: am } = Json.asString(Json.field(mv, "alphaMode")) {
+      if am == "MASK" { mat.alphaMode = ALPHA_MASK }
+      else if am == "BLEND" { mat.alphaMode = ALPHA_BLEND }
+      else { mat.alphaMode = ALPHA_OPAQUE }
+    }
+    mat.alphaCutoff = jsonF32(Json.field(mv, "alphaCutoff"), 0.5)
+    if let Option<&Value>.Some { value: ext } = Json.field(mv, "extensions") {
+      if Json.field(ext, "KHR_materials_unlit").isSome() {
+        mat.unlit = true
+      }
+    }
+    let mh = match move run Effect.result(scene.addMaterial(mat)) {
+      Result<MaterialHandle, OutOfMemoryError>.Success { value } => value
+      Result<MaterialHandle, OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    match move run Effect.result(matHandles.append(mh)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    mi = mi + 1
+  }
+  let defaultMat = match move run Effect.result(scene.addMaterial(PbrMaterial.default())) {
+    Result<MaterialHandle, OutOfMemoryError>.Success { value } => value
+    Result<MaterialHandle, OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+
+  // 5. Parse meshes & primitives (preserving rest vertices, morph targets, and skinning attributes).
+  let accSlice = accessors.asSlice()
+  let mut parsedMeshes = List<ParsedMesh>.make()
+  let mut geometries = List<CpuMeshData>.make()
+  let meshesArr = jsonArraySlice(Json.field(&doc, "meshes"))
+  let mut msi: usize = 0
+  while msi < meshesArr.length {
+    let mVal = &meshesArr[msi]
+    let meshWeightsArr = jsonArraySlice(Json.field(mVal, "weights"))
+    let primArr = jsonArraySlice(Json.field(mVal, "primitives"))
+    let mut prims = List<ParsedPrim>.make()
+    let mut pi: usize = 0
+    while pi < primArr.length {
+      let pv = &primArr[pi]
+      let attrs = match Json.field(pv, "attributes") {
+        Option<&Value>.Some { value } => value
+        Option<&Value>.None => { fail GltfError.InvalidJson }
+      }
+      let posAcc = jsonUsize(Json.field(attrs, "POSITION"), usize.MAX)
+      if posAcc >= accSlice.length {
+        fail GltfError.OutOfBounds
+      }
+      let positions = move run readAccessorFloats(posAcc, accSlice, viewSlice, bufSlice)
+      let posF = positions.asSlice()
+      let vCount = posF.length / 3
+      if vCount == 0 {
+        fail GltfError.OutOfBounds
+      }
+
+      let mut indices = List<u32>.make()
+      if let Option<&Value>.Some { value: idxField } = Json.field(pv, "indices") {
+        indices = move run readAccessorIndices(jsonUsize(Option<&Value>.some(idxField), 0), accSlice, viewSlice, bufSlice)
+      } else {
+        let mut ii: usize = 0
+        while ii < vCount {
+          match move run Effect.result(indices.append(usize.toU32(ii))) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          ii = ii + 1
+        }
+      }
+      let idxSlice = indices.asSlice()
+
+      let mut normals = List<f32>.make()
+      let normAcc = jsonUsize(Json.field(attrs, "NORMAL"), usize.MAX)
+      if normAcc < accSlice.length {
+        normals = move run readAccessorFloats(normAcc, accSlice, viewSlice, bufSlice)
+      } else {
+        // Compute flat-accumulated smooth normals from indexed triangles.
+        match move run Effect.result(normals.appendRepeated(0.0, vCount * 3)) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        let ns = normals.asMutSlice()
+        let mut ti: usize = 0
+        while ti + 2 < idxSlice.length {
+          let i0 = u32.toUsize(idxSlice[ti])
+          let i1 = u32.toUsize(idxSlice[ti + 1])
+          let i2 = u32.toUsize(idxSlice[ti + 2])
+          if i0 < vCount && i1 < vCount && i2 < vCount {
+            let p0 = Vec3.new(posF[i0 * 3], posF[i0 * 3 + 1], posF[i0 * 3 + 2])
+            let p1 = Vec3.new(posF[i1 * 3], posF[i1 * 3 + 1], posF[i1 * 3 + 2])
+            let p2 = Vec3.new(posF[i2 * 3], posF[i2 * 3 + 1], posF[i2 * 3 + 2])
+            let fnVec = p1.sub(p0).cross(p2.sub(p0))
+            ns[i0 * 3 + 0] = ns[i0 * 3 + 0] + fnVec.x
+            ns[i0 * 3 + 1] = ns[i0 * 3 + 1] + fnVec.y
+            ns[i0 * 3 + 2] = ns[i0 * 3 + 2] + fnVec.z
+            ns[i1 * 3 + 0] = ns[i1 * 3 + 0] + fnVec.x
+            ns[i1 * 3 + 1] = ns[i1 * 3 + 1] + fnVec.y
+            ns[i1 * 3 + 2] = ns[i1 * 3 + 2] + fnVec.z
+            ns[i2 * 3 + 0] = ns[i2 * 3 + 0] + fnVec.x
+            ns[i2 * 3 + 1] = ns[i2 * 3 + 1] + fnVec.y
+            ns[i2 * 3 + 2] = ns[i2 * 3 + 2] + fnVec.z
+          }
+          ti = ti + 3
+        }
+        let mut ni: usize = 0
+        while ni < vCount {
+          let v = Vec3.new(ns[ni * 3], ns[ni * 3 + 1], ns[ni * 3 + 2])
+          let n = if v.length() > 0.00001 { v.normalized() } else { Vec3.new(0.0, 1.0, 0.0) }
+          ns[ni * 3 + 0] = n.x
+          ns[ni * 3 + 1] = n.y
+          ns[ni * 3 + 2] = n.z
+          ni = ni + 1
+        }
+      }
+
+      let mut uvs = List<f32>.make()
+      let uvAcc = jsonUsize(Json.field(attrs, "TEXCOORD_0"), usize.MAX)
+      if uvAcc < accSlice.length {
+        uvs = move run readAccessorFloats(uvAcc, accSlice, viewSlice, bufSlice)
+      }
+
+      let mut tangents = List<f32>.make()
+      let tanAcc = jsonUsize(Json.field(attrs, "TANGENT"), usize.MAX)
+      if tanAcc < accSlice.length {
+        tangents = move run readAccessorFloats(tanAcc, accSlice, viewSlice, bufSlice)
+      }
+
+      let mut jointIndices = List<u16>.make()
+      let jAcc = jsonUsize(Json.field(attrs, "JOINTS_0"), usize.MAX)
+      if jAcc < accSlice.length {
+        let jFloats = move run readAccessorFloats(jAcc, accSlice, viewSlice, bufSlice)
+        let jf = jFloats.asSlice()
+        let mut ji: usize = 0
+        while ji < jf.length {
+          let val = if jf[ji] < 0.0 { 0 } else { f32.toU32(jf[ji]) }
+          match move run Effect.result(jointIndices.append(u32.toU16(val))) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          ji = ji + 1
+        }
+      }
+
+      let mut jointWeights = List<f32>.make()
+      let wAcc = jsonUsize(Json.field(attrs, "WEIGHTS_0"), usize.MAX)
+      if wAcc < accSlice.length {
+        jointWeights = move run readAccessorFloats(wAcc, accSlice, viewSlice, bufSlice)
+      }
+
+      let mut morphTargets = List<MorphTargetDelta>.make()
+      let mut baseWeights = List<f32>.make()
+      let targetsArr = jsonArraySlice(Json.field(pv, "targets"))
+      let mut tgi: usize = 0
+      while tgi < targetsArr.length {
+        let tv = &targetsArr[tgi]
+        let mpAcc = jsonUsize(Json.field(tv, "POSITION"), usize.MAX)
+        let posDeltas = if mpAcc < accSlice.length {
+          move run readAccessorFloats(mpAcc, accSlice, viewSlice, bufSlice)
+        } else {
+          List<f32>.make()
+        }
+        let mnAcc = jsonUsize(Json.field(tv, "NORMAL"), usize.MAX)
+        let normalDeltas = if mnAcc < accSlice.length {
+          move run readAccessorFloats(mnAcc, accSlice, viewSlice, bufSlice)
+        } else {
+          List<f32>.make()
+        }
+        match move run Effect.result(morphTargets.append(MorphTargetDelta {
+          posDeltas: move posDeltas,
+          normalDeltas: move normalDeltas,
+        })) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        let bw: f32 = if tgi < meshWeightsArr.length {
+          jsonF32(Option<&Value>.some(&meshWeightsArr[tgi]), 0.0)
+        } else {
+          0.0
+        }
+        match move run Effect.result(baseWeights.append(bw)) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        tgi = tgi + 1
+      }
+
+      let normSlice = normals.asSlice()
+      let uvSlice = uvs.asSlice()
+      let tanSlice = tangents.asSlice()
+      let mut interleaved = List<f32>.make()
+      let mut cpuPos = List<Vec3>.make()
+      let mut cpuIdx = List<u32>.make()
+      let mut box = Aabb.empty()
+      let mut vi: usize = 0
+      while vi < vCount {
+        let px = posF[vi * 3 + 0]
+        let py = posF[vi * 3 + 1]
+        let pz = posF[vi * 3 + 2]
+        let nx: f32 = if vi * 3 + 2 < normSlice.length { normSlice[vi * 3 + 0] } else { 0.0 }
+        let ny: f32 = if vi * 3 + 2 < normSlice.length { normSlice[vi * 3 + 1] } else { 1.0 }
+        let nz: f32 = if vi * 3 + 2 < normSlice.length { normSlice[vi * 3 + 2] } else { 0.0 }
+        let tu: f32 = if vi * 2 + 1 < uvSlice.length { uvSlice[vi * 2 + 0] } else { 0.0 }
+        let tv: f32 = if vi * 2 + 1 < uvSlice.length { uvSlice[vi * 2 + 1] } else { 0.0 }
+        let mut tx: f32 = 1.0
+        let mut ty: f32 = 0.0
+        let mut tz: f32 = 0.0
+        let mut tw: f32 = 1.0
+        if vi * 4 + 3 < tanSlice.length {
+          tx = tanSlice[vi * 4 + 0]
+          ty = tanSlice[vi * 4 + 1]
+          tz = tanSlice[vi * 4 + 2]
+          tw = tanSlice[vi * 4 + 3]
+        } else {
+          let nVec = Vec3.new(nx, ny, nz)
+          let up = if f32.abs(nVec.y) < 0.99 { Vec3.new(0.0, 1.0, 0.0) } else { Vec3.new(0.0, 0.0, 1.0) }
+          let tVec = up.cross(nVec).normalized()
+          tx = tVec.x
+          ty = tVec.y
+          tz = tVec.z
+        }
+        let verts12: [f32; 12] = [px, py, pz, nx, ny, nz, tu, tv, tx, ty, tz, tw]
+        match move run Effect.result(interleaved.appendSlice(&verts12)) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        let p3 = Vec3.new(px, py, pz)
+        box = box.expandPoint(p3)
+        match move run Effect.result(cpuPos.append(p3)) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        vi = vi + 1
+      }
+      match move run Effect.result(cpuIdx.appendSlice(idxSlice)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+
+      let gpuMesh = match move run Effect.result(resources.createPbrMesh(gfx, b"gltf-mesh", interleaved.asSlice(), idxSlice)) {
+        Result<MeshHandle, GfxError | OutOfMemoryError>.Success { value } => value
+        Result<MeshHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail GltfError.Gpu { inner: move ge } }
+            OutOfMemoryError _ => { fail GltfError.OutOfMemory }
+          }
+        }
+      }
+
+      let geomIdx = geometries.length()
+      match move run Effect.result(geometries.append(CpuMeshData { positions: move cpuPos, indices: move cpuIdx })) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+
+      let matIdx = jsonUsize(Json.field(pv, "material"), usize.MAX)
+      let matH = if matIdx < matHandles.length() { matHandles.get(matIdx) } else { defaultMat }
+      let hasDeform = jointIndices.length() >= vCount * 4 || morphTargets.length() > 0
+
+      match move run Effect.result(prims.append(ParsedPrim {
+        mesh: gpuMesh,
+        mat: matH,
+        bounds: box,
+        geomIdx: geomIdx,
+        hasDeform: hasDeform,
+        baseVerts: move interleaved,
+        jointIndices: move jointIndices,
+        jointWeights: move jointWeights,
+        morphTargets: move morphTargets,
+        baseWeights: move baseWeights,
+      })) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+      pi = pi + 1
+    }
+    match move run Effect.result(parsedMeshes.append(ParsedMesh { prims: move prims })) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    msi = msi + 1
+  }
+
+  // 6. Create `Scene3D` nodes & parent-child links.
+  let nodesArr = jsonArraySlice(Json.field(&doc, "nodes"))
+  let mut nodeHandles = List<NodeHandle>.make()
+  let mut ni: usize = 0
+  while ni < nodesArr.length {
+    let nv = &nodesArr[ni]
+    let mut xf = Transform.identity()
+    let matArr = jsonArraySlice(Json.field(nv, "matrix"))
+    if matArr.length >= 16 {
+      xf = decomposeMat4(matArr)
+    } else {
+      let tArr = jsonArraySlice(Json.field(nv, "translation"))
+      if tArr.length >= 3 {
+        xf.translation = Vec3.new(
+          jsonF32(Option<&Value>.some(&tArr[0]), 0.0),
+          jsonF32(Option<&Value>.some(&tArr[1]), 0.0),
+          jsonF32(Option<&Value>.some(&tArr[2]), 0.0),
+        )
+      }
+      let rArr = jsonArraySlice(Json.field(nv, "rotation"))
+      if rArr.length >= 4 {
+        xf.rotation = Quat.new(
+          jsonF32(Option<&Value>.some(&rArr[0]), 0.0),
+          jsonF32(Option<&Value>.some(&rArr[1]), 0.0),
+          jsonF32(Option<&Value>.some(&rArr[2]), 0.0),
+          jsonF32(Option<&Value>.some(&rArr[3]), 1.0),
+        ).normalized()
+      }
+      let sArr = jsonArraySlice(Json.field(nv, "scale"))
+      if sArr.length >= 3 {
+        xf.scale = Vec3.new(
+          jsonF32(Option<&Value>.some(&sArr[0]), 1.0),
+          jsonF32(Option<&Value>.some(&sArr[1]), 1.0),
+          jsonF32(Option<&Value>.some(&sArr[2]), 1.0),
+        )
+      }
+    }
+    let nh = match move run Effect.result(scene.createNode(xf)) {
+      Result<NodeHandle, OutOfMemoryError>.Success { value } => value
+      Result<NodeHandle, OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    match move run Effect.result(nodeHandles.append(nh)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    ni = ni + 1
+  }
+
+  let nSlice = nodeHandles.asSlice()
+  ni = 0
+  while ni < nodesArr.length {
+    let chArr = jsonArraySlice(Json.field(&nodesArr[ni], "children"))
+    let mut ci: usize = 0
+    while ci < chArr.length {
+      let childIdx = jsonUsize(Option<&Value>.some(&chArr[ci]), usize.MAX)
+      if childIdx < nSlice.length {
+        drop scene.setParent(nSlice[childIdx], nSlice[ni])
+      }
+      ci = ci + 1
+    }
+    ni = ni + 1
+  }
+
+  // 7. Parse skins & attach mesh instances / deformables.
+  let skinsArr = jsonArraySlice(Json.field(&doc, "skins"))
+  let mut mixer = AnimationMixer.make()
+  let mut nodeToDeformable = List<usize>.make()
+  match move run Effect.result(nodeToDeformable.appendRepeated(usize.MAX, nodesArr.length)) {
+    Result<(), OutOfMemoryError>.Success { .. } => {}
+    Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+  }
+
+  let pmSlice = parsedMeshes.asSlice()
+  ni = 0
+  while ni < nodesArr.length {
+    let nv = &nodesArr[ni]
+    let mIdx = jsonUsize(Json.field(nv, "mesh"), usize.MAX)
+    if mIdx < pmSlice.length {
+      let sIdx = jsonUsize(Json.field(nv, "skin"), usize.MAX)
+      let mut skinJoints = List<NodeHandle>.make()
+      let mut ibmFloats = List<f32>.make()
+      if sIdx < skinsArr.length {
+        let sv = &skinsArr[sIdx]
+        let jArr = jsonArraySlice(Json.field(sv, "joints"))
+        let mut ji: usize = 0
+        while ji < jArr.length {
+          let jn = jsonUsize(Option<&Value>.some(&jArr[ji]), usize.MAX)
+          let jh = if jn < nSlice.length { nSlice[jn] } else { NodeHandle.invalid() }
+          match move run Effect.result(skinJoints.append(jh)) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          ji = ji + 1
+        }
+        let ibmAcc = jsonUsize(Json.field(sv, "inverseBindMatrices"), usize.MAX)
+        if ibmAcc < accSlice.length {
+          ibmFloats = move run readAccessorFloats(ibmAcc, accSlice, viewSlice, bufSlice)
+        }
+      }
+
+      let primSlice = pmSlice[mIdx].prims.asSlice()
+      let mut pi: usize = 0
+      while pi < primSlice.length {
+        let pr = &primSlice[pi]
+        let instIdx = match move run Effect.result(
+          scene.addMeshInstance(nSlice[ni], pr.mesh, pr.mat, pr.bounds, true, usize.toU32(pr.geomIdx)),
+        ) {
+          Result<usize, OutOfMemoryError>.Success { value } => value
+          Result<usize, OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+        if pr.hasDeform || skinJoints.length() > 0 {
+          let defIdx = mixer.deformables.length()
+          let mut jCopy = List<NodeHandle>.make()
+          let mut ibmCopy = List<f32>.make()
+          let mut jiCopy = List<u16>.make()
+          let mut jwCopy = List<f32>.make()
+          let mut bvCopy = List<f32>.make()
+          let mut mtCopy = List<MorphTargetDelta>.make()
+          let mut wCopy = List<f32>.make()
+          let mut bwCopy = List<f32>.make()
+          match move run Effect.result(jCopy.appendSlice(skinJoints.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(ibmCopy.appendSlice(ibmFloats.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(jiCopy.appendSlice(pr.jointIndices.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(jwCopy.appendSlice(pr.jointWeights.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(bvCopy.appendSlice(pr.baseVerts.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(bwCopy.appendSlice(pr.baseWeights.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          match move run Effect.result(wCopy.appendSlice(pr.baseWeights.asSlice())) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          let mtSrc = pr.morphTargets.asSlice()
+          let mut mti: usize = 0
+          while mti < mtSrc.length {
+            let mut pd = List<f32>.make()
+            let mut nd = List<f32>.make()
+            match move run Effect.result(pd.appendSlice(mtSrc[mti].posDeltas.asSlice())) {
+              Result<(), OutOfMemoryError>.Success { .. } => {}
+              Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+            }
+            match move run Effect.result(nd.appendSlice(mtSrc[mti].normalDeltas.asSlice())) {
+              Result<(), OutOfMemoryError>.Success { .. } => {}
+              Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+            }
+            match move run Effect.result(mtCopy.append(MorphTargetDelta { posDeltas: move pd, normalDeltas: move nd })) {
+              Result<(), OutOfMemoryError>.Success { .. } => {}
+              Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+            }
+            mti = mti + 1
+          }
+          match move run Effect.result(mixer.deformables.append(DeformableMesh {
+            mesh: pr.mesh,
+            instanceIndex: instIdx,
+            geometryIndex: pr.geomIdx,
+            ownerNode: nSlice[ni],
+            joints: move jCopy,
+            inverseBindMatrices: move ibmCopy,
+            jointIndices: move jiCopy,
+            jointWeights: move jwCopy,
+            baseVertices: move bvCopy,
+            morphTargets: move mtCopy,
+            weights: move wCopy,
+            baseWeights: move bwCopy,
+          })) {
+            Result<(), OutOfMemoryError>.Success { .. } => {}
+            Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+          }
+          if nodeToDeformable.get(ni) == usize.MAX {
+            nodeToDeformable.set(ni, defIdx)
+          }
+        }
+        pi = pi + 1
+      }
+    }
+    ni = ni + 1
+  }
+  scene.updateWorldTransforms()
+
+  // 8. Parse animations.
+  let animsArr = jsonArraySlice(Json.field(&doc, "animations"))
+  let mut ani: usize = 0
+  while ani < animsArr.length {
+    let av = &animsArr[ani]
+    let sampArr = jsonArraySlice(Json.field(av, "samplers"))
+    let chanArr = jsonArraySlice(Json.field(av, "channels"))
+    let mut samplers = List<AnimSampler>.make()
+    let mut duration: f32 = 0.0
+    let mut si: usize = 0
+    while si < sampArr.length {
+      let sv = &sampArr[si]
+      let inAcc = jsonUsize(Json.field(sv, "input"), usize.MAX)
+      let outAcc = jsonUsize(Json.field(sv, "output"), usize.MAX)
+      let times = move run readAccessorFloats(inAcc, accSlice, viewSlice, bufSlice)
+      let values = move run readAccessorFloats(outAcc, accSlice, viewSlice, bufSlice)
+      let interp = match Json.asString(Json.field(sv, "interpolation")) {
+        Option<string>.Some { value: istr } => {
+          if istr == "STEP" { INTERP_STEP }
+          else if istr == "CUBICSPLINE" { INTERP_CUBICSPLINE }
+          else { INTERP_LINEAR }
+        }
+        Option<string>.None => INTERP_LINEAR
+      }
+      let tLen = times.length()
+      if tLen > 0 {
+        let lastT = times.get(tLen - 1)
+        if lastT > duration { duration = lastT }
+      }
+      let compPerSample = if outAcc < accSlice.length { accSlice[outAcc].components } else { 1 }
+      let stride: usize = if tLen > 0 {
+        if interp == INTERP_CUBICSPLINE {
+          values.length() / (tLen * 3)
+        } else {
+          let totalPerKey = values.length() / tLen
+          if totalPerKey > compPerSample { totalPerKey } else { compPerSample }
+        }
+      } else {
+        compPerSample
+      }
+      match move run Effect.result(samplers.append(AnimSampler {
+        interpolation: interp,
+        times: move times,
+        values: move values,
+        stride: stride,
+      })) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+      si = si + 1
+    }
+
+    let mut channels = List<AnimChannel>.make()
+    let mut chi: usize = 0
+    while chi < chanArr.length {
+      let cv = &chanArr[chi]
+      let sIdx = jsonUsize(Json.field(cv, "sampler"), usize.MAX)
+      if let Option<&Value>.Some { value: tgt } = Json.field(cv, "target") {
+        let tnIdx = jsonUsize(Json.field(tgt, "node"), usize.MAX)
+        let pathStr = match Json.asString(Json.field(tgt, "path")) {
+          Option<string>.Some { value } => value
+          Option<string>.None => ""
+        }
+        let pathId: u32 = if pathStr == "rotation" { PATH_ROTATION }
+          else if pathStr == "scale" { PATH_SCALE }
+          else if pathStr == "weights" { PATH_WEIGHTS }
+          else { PATH_TRANSLATION }
+        let targetNode = if tnIdx < nSlice.length { nSlice[tnIdx] } else { NodeHandle.invalid() }
+        let targetDef = if tnIdx < nodeToDeformable.length() { nodeToDeformable.get(tnIdx) } else { usize.MAX }
+        match move run Effect.result(channels.append(AnimChannel {
+          samplerIndex: sIdx,
+          targetNode: targetNode,
+          targetDeformable: targetDef,
+          path: pathId,
+        })) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+      }
+      chi = chi + 1
+    }
+
+    match move run Effect.result(mixer.clips.append(AnimationClip {
+      duration: duration,
+      samplers: move samplers,
+      channels: move channels,
+    })) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+    }
+    ani = ani + 1
+  }
+
+  // 9. Collect scene root nodes (defaults to scene 0 nodes).
+  let mut rootNodes = List<NodeHandle>.make()
+  let scenesArr = jsonArraySlice(Json.field(&doc, "scenes"))
+  let sceneIdx = jsonUsize(Json.field(&doc, "scene"), 0)
+  if sceneIdx < scenesArr.length {
+    let scNodes = jsonArraySlice(Json.field(&scenesArr[sceneIdx], "nodes"))
+    let mut ri: usize = 0
+    while ri < scNodes.length {
+      let rIdx = jsonUsize(Option<&Value>.some(&scNodes[ri]), usize.MAX)
+      if rIdx < nSlice.length {
+        match move run Effect.result(rootNodes.append(nSlice[rIdx])) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+        }
+      }
+      ri = ri + 1
+    }
+  } else {
+    let mut ri: usize = 0
+    while ri < nSlice.length {
+      match move run Effect.result(rootNodes.append(nSlice[ri])) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GltfError.OutOfMemory }
+      }
+      ri = ri + 1
+    }
+  }
+
+  return GltfAsset {
+    scene: move scene,
+    mixer: move mixer,
+    geometries: move geometries,
+    rootNodes: move rootNodes,
+  }
+}
+
+/// Parses a binary `.glb` v2 container into a live [`GltfAsset`].
+pub effect fn loadGlb(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+  glbBytes: &[u8],
+) -> GltfAsset ! GltfError ? &mut Allocator {
+  if glbBytes.length < 12 {
+    fail GltfError.InvalidHeader
+  }
+  let magic = readU32LittleEndian(glbBytes, 0)
+  let version = readU32LittleEndian(glbBytes, 4)
+  let totalLen = u32.toUsize(readU32LittleEndian(glbBytes, 8))
+  // Magic = "glTF" (0x46546C67), version = 2.
+  if magic != 0x46546C67 || version != 2 || totalLen < 12 || totalLen > glbBytes.length {
+    fail GltfError.InvalidHeader
+  }
+
+  let emptyBytes: [u8; 0] = []
+  let mut cursor: usize = 12
+  let mut jsonSlice: &[u8] = &emptyBytes
+  let mut binSlice: &[u8] = &emptyBytes
+  let mut hasJson = false
+  let mut hasBin = false
+
+  while cursor + 8 <= totalLen {
+    let chunkLen = u32.toUsize(readU32LittleEndian(glbBytes, cursor))
+    let chunkType = readU32LittleEndian(glbBytes, cursor + 4)
+    cursor = cursor + 8
+    if cursor + chunkLen > totalLen {
+      fail GltfError.InvalidHeader
+    }
+    if chunkType == 0x4E4F534A {
+      jsonSlice = Slice.view<u8>(glbBytes, cursor, chunkLen)
+      hasJson = true
+    } else if chunkType == 0x004E4942 && !hasBin {
+      binSlice = Slice.view<u8>(glbBytes, cursor, chunkLen)
+      hasBin = true
+    }
+    cursor = cursor + chunkLen
+  }
+
+  if !hasJson {
+    fail GltfError.InvalidJson
+  }
+  let bins: [&[u8]; 1] = [binSlice]
+  let emptyBins: [&[u8]; 0] = []
+  if hasBin {
+    return move run loadGltfJson(gfx, &mut resources, jsonSlice, &bins)
+  }
+  return move run loadGltfJson(gfx, &mut resources, jsonSlice, &emptyBins)
+}
+
+effect fn appendBytesU32Le(out: &mut List<u8>, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut buf: [u8; 4] = [0; 4]
+  writeU32LittleEndian(&mut buf, 0, v)
+  run out.appendSlice(&buf)
+}
+
+effect fn appendBytesU16Le(out: &mut List<u8>, v: u16) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut buf: [u8; 2] = [0; 2]
+  writeU16LittleEndian(&mut buf, 0, v)
+  run out.appendSlice(&buf)
+}
+
+effect fn appendBytesF32Le(out: &mut List<u8>, v: f32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendBytesU32Le(&mut out, f32.toBits(v))
+}
+
+effect fn padBinTo4(out: &mut List<u8>, byteVal: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  while out.length() % 4 != 0 {
+    run out.append(byteVal)
+  }
+}
+
+effect fn pushIntDecimal(out: &mut List<u8>, value: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value == 0 {
+    run out.append(48)
+    return ()
+  }
+  let mut rev = List<u8>.make()
+  let mut v = value
+  while v > 0 {
+    let digit = usize.toU8(v % 10)
+    run rev.append(48 + digit)
+    v = v / 10
+  }
+  let rs = rev.asSlice()
+  let mut i = rs.length
+  while i > 0 {
+    i = i - 1
+    run out.append(rs[i])
+  }
+}
+
+effect fn pushBufferViewJson(
+  j: &mut List<u8>,
+  offset: usize,
+  length: usize,
+  comma: bool,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  if comma { run j.appendSlice(b",") }
+  run j.appendSlice(b"{\"buffer\":0,\"byteOffset\":")
+  run pushIntDecimal(&mut j, offset)
+  run j.appendSlice(b",\"byteLength\":")
+  run pushIntDecimal(&mut j, length)
+  run j.appendSlice(b"}")
+}
+
+effect fn pushAccessorJson(
+  j: &mut List<u8>,
+  bv: usize,
+  compType: usize,
+  count: usize,
+  accType: &[u8],
+  comma: bool,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  if comma { run j.appendSlice(b",") }
+  run j.appendSlice(b"{\"bufferView\":")
+  run pushIntDecimal(&mut j, bv)
+  run j.appendSlice(b",\"componentType\":")
+  run pushIntDecimal(&mut j, compType)
+  run j.appendSlice(b",\"count\":")
+  run pushIntDecimal(&mut j, count)
+  run j.appendSlice(b",\"type\":\"")
+  run j.appendSlice(accType)
+  run j.appendSlice(b"\"}")
+}
+
+/// Builds a spec-compliant in-memory `.glb` asset featuring an embedded 4x4 checker PNG,
+/// 2-bone skinned + 1-morph-target segmented column, orbiting child cube, and 1.0s animation clip.
+pub effect fn buildSampleSkinnedTowerGlb() -> List<u8> ! OutOfMemoryError ? &mut Allocator {
+  // 4x4 premultiplied sRGB checker PNG (warm white / azure tiles).
+  let mut pngSrc = List<u8>.make()
+  let mut py: u32 = 0
+  while py < 4 {
+    let mut px: u32 = 0
+    while px < 4 {
+      let dark = ((px + py) & 1) == 1
+      let r: u8 = if dark { 72 } else { 245 }
+      let g: u8 = if dark { 160 } else { 235 }
+      let b: u8 = if dark { 242 } else { 215 }
+      let px4: [u8; 4] = [r, g, b, 255]
+      run pngSrc.appendSlice(&px4)
+      px = px + 1
+    }
+    py = py + 1
+  }
+  let pngBytes = match move run Effect.result(png.encodePixels(4, 4, pngSrc.asSlice())) {
+    Result<Bytes, ImageError | OutOfMemoryError>.Success { value } => move value
+    Result<Bytes, ImageError | OutOfMemoryError>.Failure { .. } => {
+      Bytes.make()
+    }
+  }
+
+  let mut bin = List<u8>.make()
+
+  let twoPi: f32 = 6.2831853
+  let ys: [f32; 4] = [0.0, 0.45, 0.95, 1.45]
+  let radius: f32 = 0.24
+  let sides: u32 = 8
+  let ringVerts: u32 = sides + 1
+  let towerVertCount: usize = 36
+
+  let mut tPos = List<f32>.make()
+  let mut tNorm = List<f32>.make()
+  let mut tUv = List<f32>.make()
+  let mut tMorph = List<f32>.make()
+  let mut tJoints = List<u16>.make()
+  let mut tWeights = List<f32>.make()
+
+  let mut ri: usize = 0
+  while ri < 4 {
+    let y = ys[ri]
+    let vTex = y / 1.45
+    let mut w0: f32 = 1.0
+    let mut w1: f32 = 0.0
+    if ri == 1 {
+      w0 = 0.55
+      w1 = 0.45
+    } else if ri >= 2 {
+      w0 = 0.0
+      w1 = 1.0
+    }
+    let morphScale: f32 = if ri >= 2 { 0.14 } else { 0.0 }
+    let mut si: u32 = 0
+    while si <= sides {
+      let uFrac = u32.toF32(si) / u32.toF32(sides)
+      let ang = uFrac * twoPi
+      let nx = f32.cos(ang)
+      let nz = f32.sin(ang)
+      let p3: [f32; 3] = [nx * radius, y, nz * radius]
+      let n3: [f32; 3] = [nx, 0.0, nz]
+      let uv2: [f32; 2] = [uFrac * 2.0, vTex * 3.0]
+      let mp3: [f32; 3] = [nx * morphScale, 0.0, nz * morphScale]
+      let jt4: [u16; 4] = [0, 1, 0, 0]
+      let wt4: [f32; 4] = [w0, w1, 0.0, 0.0]
+      run tPos.appendSlice(&p3)
+      run tNorm.appendSlice(&n3)
+      run tUv.appendSlice(&uv2)
+      run tMorph.appendSlice(&mp3)
+      run tJoints.appendSlice(&jt4)
+      run tWeights.appendSlice(&wt4)
+      si = si + 1
+    }
+    ri = ri + 1
+  }
+
+  let mut tIdx = List<u16>.make()
+  ri = 0
+  while ri < 3 {
+    let row0 = usize.toU16(ri * u32.toUsize(ringVerts))
+    let row1 = row0 + u32.toU16(ringVerts)
+    let mut si: u16 = 0
+    while si < u32.toU16(sides) {
+      let a = row0 + si
+      let b = row1 + si
+      let c = row1 + si + 1
+      let d = row0 + si + 1
+      let quad6: [u16; 6] = [a, b, d, d, b, c]
+      run tIdx.appendSlice(&quad6)
+      si = si + 1
+    }
+    ri = ri + 1
+  }
+
+  // BV 0: tower POS (432B)
+  let bv0Off = bin.length()
+  let mut k: usize = 0
+  while k < tPos.length() {
+    run appendBytesF32Le(&mut bin, tPos.get(k))
+    k = k + 1
+  }
+  let bv0Len = bin.length() - bv0Off
+
+  // BV 1: tower NORM (432B)
+  let bv1Off = bin.length()
+  k = 0
+  while k < tNorm.length() {
+    run appendBytesF32Le(&mut bin, tNorm.get(k))
+    k = k + 1
+  }
+  let bv1Len = bin.length() - bv1Off
+
+  // BV 2: tower UV (288B)
+  let bv2Off = bin.length()
+  k = 0
+  while k < tUv.length() {
+    run appendBytesF32Le(&mut bin, tUv.get(k))
+    k = k + 1
+  }
+  let bv2Len = bin.length() - bv2Off
+
+  // BV 3: tower JOINTS_0 u16x4 (288B)
+  let bv3Off = bin.length()
+  k = 0
+  while k < tJoints.length() {
+    run appendBytesU16Le(&mut bin, tJoints.get(k))
+    k = k + 1
+  }
+  let bv3Len = bin.length() - bv3Off
+
+  // BV 4: tower WEIGHTS_0 f32x4 (576B)
+  let bv4Off = bin.length()
+  k = 0
+  while k < tWeights.length() {
+    run appendBytesF32Le(&mut bin, tWeights.get(k))
+    k = k + 1
+  }
+  let bv4Len = bin.length() - bv4Off
+
+  // BV 5: tower MORPH POSITION deltas f32x3 (432B)
+  let bv5Off = bin.length()
+  k = 0
+  while k < tMorph.length() {
+    run appendBytesF32Le(&mut bin, tMorph.get(k))
+    k = k + 1
+  }
+  let bv5Len = bin.length() - bv5Off
+
+  // BV 6: tower indices u16 (288B)
+  let tIdxCount = tIdx.length()
+  let bv6Off = bin.length()
+  k = 0
+  while k < tIdxCount {
+    run appendBytesU16Le(&mut bin, tIdx.get(k))
+    k = k + 1
+  }
+  run padBinTo4(&mut bin, 0)
+  let bv6Len = bin.length() - bv6Off
+
+  // BV 7: skin inverseBindMatrices (128B)
+  let bv7Off = bin.length()
+  let ibm0: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ]
+  let ibm1: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, -0.45, 0.0, 1.0,
+  ]
+  k = 0
+  while k < 16 {
+    run appendBytesF32Le(&mut bin, ibm0[k])
+    k = k + 1
+  }
+  k = 0
+  while k < 16 {
+    run appendBytesF32Le(&mut bin, ibm1[k])
+    k = k + 1
+  }
+  let bv7Len = bin.length() - bv7Off
+
+  // Accent child cube mesh (0.28 unit cube)
+  let ch: f32 = 0.14
+  let cubePos: [f32; 24] = [
+    -ch, -ch,  ch,
+     ch, -ch,  ch,
+     ch,  ch,  ch,
+    -ch,  ch,  ch,
+    -ch, -ch, -ch,
+     ch, -ch, -ch,
+     ch,  ch, -ch,
+    -ch,  ch, -ch,
+  ]
+  let cubeIdx: [u16; 36] = [
+    0, 1, 2,  0, 2, 3,
+    5, 4, 7,  5, 7, 6,
+    1, 5, 6,  1, 6, 2,
+    4, 0, 3,  4, 3, 7,
+    3, 2, 6,  3, 6, 7,
+    4, 5, 1,  4, 1, 0,
+  ]
+  // BV 8: cube POS (96B)
+  let bv8Off = bin.length()
+  k = 0
+  while k < 24 {
+    run appendBytesF32Le(&mut bin, cubePos[k])
+    k = k + 1
+  }
+  let bv8Len = bin.length() - bv8Off
+
+  // BV 9: cube indices u16 (72B)
+  let bv9Off = bin.length()
+  k = 0
+  while k < 36 {
+    run appendBytesU16Le(&mut bin, cubeIdx[k])
+    k = k + 1
+  }
+  run padBinTo4(&mut bin, 0)
+  let bv9Len = bin.length() - bv9Off
+
+  // BV 10: checker PNG bytes
+  let bv10Off = bin.length()
+  let pngRaw = Bytes.asSlice(&pngBytes)
+  run bin.appendSlice(pngRaw)
+  let bv10Len = pngRaw.length
+  run padBinTo4(&mut bin, 0)
+
+  // BV 11: times [0.0, 0.5, 1.0] (12B)
+  let bv11Off = bin.length()
+  run appendBytesF32Le(&mut bin, 0.0)
+  run appendBytesF32Le(&mut bin, 0.5)
+  run appendBytesF32Le(&mut bin, 1.0)
+  let bv11Len = bin.length() - bv11Off
+
+  // BV 12: bone 1 Z-rotation keyframes: 0 deg -> -65 deg -> 0 deg (48B)
+  let q0 = Quat.identity()
+  let qBend = Quat.fromAxisAngle(Vec3.new(0.0, 0.0, 1.0), -1.134464)
+  let bv12Off = bin.length()
+  run appendBytesF32Le(&mut bin, q0.x)
+  run appendBytesF32Le(&mut bin, q0.y)
+  run appendBytesF32Le(&mut bin, q0.z)
+  run appendBytesF32Le(&mut bin, q0.w)
+  run appendBytesF32Le(&mut bin, qBend.x)
+  run appendBytesF32Le(&mut bin, qBend.y)
+  run appendBytesF32Le(&mut bin, qBend.z)
+  run appendBytesF32Le(&mut bin, qBend.w)
+  run appendBytesF32Le(&mut bin, q0.x)
+  run appendBytesF32Le(&mut bin, q0.y)
+  run appendBytesF32Le(&mut bin, q0.z)
+  run appendBytesF32Le(&mut bin, q0.w)
+  let bv12Len = bin.length() - bv12Off
+
+  // BV 13: morph weight keyframes: 0.0 -> 1.0 -> 0.0 (12B)
+  let bv13Off = bin.length()
+  run appendBytesF32Le(&mut bin, 0.0)
+  run appendBytesF32Le(&mut bin, 1.0)
+  run appendBytesF32Le(&mut bin, 0.0)
+  let bv13Len = bin.length() - bv13Off
+
+  // BV 14: orbiting child cube translation keyframes (36B)
+  let bv14Off = bin.length()
+  run appendBytesF32Le(&mut bin, -0.55)
+  run appendBytesF32Le(&mut bin, 0.90)
+  run appendBytesF32Le(&mut bin, 0.25)
+  run appendBytesF32Le(&mut bin, 0.55)
+  run appendBytesF32Le(&mut bin, 1.15)
+  run appendBytesF32Le(&mut bin, 0.35)
+  run appendBytesF32Le(&mut bin, -0.55)
+  run appendBytesF32Le(&mut bin, 0.90)
+  run appendBytesF32Le(&mut bin, 0.25)
+  let bv14Len = bin.length() - bv14Off
+
+  // Compose compact glTF 2.0 JSON chunk.
+  let mut j = List<u8>.make()
+  run j.appendSlice(b"{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1,3]}],")
+  run j.appendSlice(b"\"nodes\":[")
+  run j.appendSlice(b"{\"name\":\"tower\",\"mesh\":0,\"skin\":0},")
+  run j.appendSlice(b"{\"name\":\"bone0\",\"children\":[2]},")
+  run j.appendSlice(b"{\"name\":\"bone1\",\"translation\":[0,0.45,0]},")
+  run j.appendSlice(b"{\"name\":\"orbitCube\",\"mesh\":1,\"translation\":[-0.55,0.9,0.25]}")
+  run j.appendSlice(b"],")
+  run j.appendSlice(b"\"skins\":[{\"inverseBindMatrices\":7,\"joints\":[1,2]}],")
+  run j.appendSlice(b"\"images\":[{\"bufferView\":10,\"mimeType\":\"image/png\"}],")
+  run j.appendSlice(b"\"textures\":[{\"source\":0}],")
+  run j.appendSlice(b"\"materials\":[")
+  run j.appendSlice(b"{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.15,\"roughnessFactor\":0.38}},")
+  run j.appendSlice(b"{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.48,0.18,1.0],\"metallicFactor\":0.85,\"roughnessFactor\":0.22},\"emissiveFactor\":[0.25,0.08,0.02]}")
+  run j.appendSlice(b"],")
+  run j.appendSlice(b"\"meshes\":[")
+  run j.appendSlice(b"{\"weights\":[0.0],\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4},\"indices\":6,\"material\":0,\"targets\":[{\"POSITION\":5}]}]},")
+  run j.appendSlice(b"{\"primitives\":[{\"attributes\":{\"POSITION\":8},\"indices\":9,\"material\":1}]}")
+  run j.appendSlice(b"],")
+  run j.appendSlice(b"\"animations\":[{\"samplers\":[")
+  run j.appendSlice(b"{\"input\":11,\"output\":12,\"interpolation\":\"LINEAR\"},")
+  run j.appendSlice(b"{\"input\":11,\"output\":13,\"interpolation\":\"LINEAR\"},")
+  run j.appendSlice(b"{\"input\":11,\"output\":14,\"interpolation\":\"LINEAR\"}")
+  run j.appendSlice(b"],\"channels\":[")
+  run j.appendSlice(b"{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}},")
+  run j.appendSlice(b"{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"weights\"}},")
+  run j.appendSlice(b"{\"sampler\":2,\"target\":{\"node\":3,\"path\":\"translation\"}}")
+  run j.appendSlice(b"]}],")
+
+  run j.appendSlice(b"\"buffers\":[{\"byteLength\":")
+  run pushIntDecimal(&mut j, bin.length())
+  run j.appendSlice(b"}],\"bufferViews\":[")
+  run pushBufferViewJson(&mut j, bv0Off, bv0Len, false)
+  run pushBufferViewJson(&mut j, bv1Off, bv1Len, true)
+  run pushBufferViewJson(&mut j, bv2Off, bv2Len, true)
+  run pushBufferViewJson(&mut j, bv3Off, bv3Len, true)
+  run pushBufferViewJson(&mut j, bv4Off, bv4Len, true)
+  run pushBufferViewJson(&mut j, bv5Off, bv5Len, true)
+  run pushBufferViewJson(&mut j, bv6Off, bv6Len, true)
+  run pushBufferViewJson(&mut j, bv7Off, bv7Len, true)
+  run pushBufferViewJson(&mut j, bv8Off, bv8Len, true)
+  run pushBufferViewJson(&mut j, bv9Off, bv9Len, true)
+  run pushBufferViewJson(&mut j, bv10Off, bv10Len, true)
+  run pushBufferViewJson(&mut j, bv11Off, bv11Len, true)
+  run pushBufferViewJson(&mut j, bv12Off, bv12Len, true)
+  run pushBufferViewJson(&mut j, bv13Off, bv13Len, true)
+  run pushBufferViewJson(&mut j, bv14Off, bv14Len, true)
+
+  run j.appendSlice(b"],\"accessors\":[")
+  run pushAccessorJson(&mut j, 0, 5126, towerVertCount, b"VEC3", false)
+  run pushAccessorJson(&mut j, 1, 5126, towerVertCount, b"VEC3", true)
+  run pushAccessorJson(&mut j, 2, 5126, towerVertCount, b"VEC2", true)
+  run pushAccessorJson(&mut j, 3, 5123, towerVertCount, b"VEC4", true)
+  run pushAccessorJson(&mut j, 4, 5126, towerVertCount, b"VEC4", true)
+  run pushAccessorJson(&mut j, 5, 5126, towerVertCount, b"VEC3", true)
+  run pushAccessorJson(&mut j, 6, 5123, tIdxCount, b"SCALAR", true)
+  run pushAccessorJson(&mut j, 7, 5126, 2, b"MAT4", true)
+  run pushAccessorJson(&mut j, 8, 5126, 8, b"VEC3", true)
+  run pushAccessorJson(&mut j, 9, 5123, 36, b"SCALAR", true)
+  run pushAccessorJson(&mut j, 10, 5121, bv10Len, b"SCALAR", true)
+  run pushAccessorJson(&mut j, 11, 5126, 3, b"SCALAR", true)
+  run pushAccessorJson(&mut j, 12, 5126, 3, b"VEC4", true)
+  run pushAccessorJson(&mut j, 13, 5126, 3, b"SCALAR", true)
+  run pushAccessorJson(&mut j, 14, 5126, 3, b"VEC3", true)
+  run j.appendSlice(b"]}")
+
+  while j.length() % 4 != 0 {
+    run j.append(32)
+  }
+
+  let totalBytes = 12 + 8 + j.length() + 8 + bin.length()
+  let mut glb = List<u8>.make()
+  run glb.reserve(totalBytes)
+  run appendBytesU32Le(&mut glb, 0x46546C67)
+  run appendBytesU32Le(&mut glb, 2)
+  run appendBytesU32Le(&mut glb, usize.toU32(totalBytes))
+  run appendBytesU32Le(&mut glb, usize.toU32(j.length()))
+  run appendBytesU32Le(&mut glb, 0x4E4F534A)
+  run glb.appendSlice(j.asSlice())
+  run appendBytesU32Le(&mut glb, usize.toU32(bin.length()))
+  run appendBytesU32Le(&mut glb, 0x004E4942)
+  run glb.appendSlice(bin.asSlice())
+  return move glb
+}

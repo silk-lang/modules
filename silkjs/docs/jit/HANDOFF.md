@@ -131,11 +131,13 @@ memory and publish cost is not measured.
 Typed registers and memory operands; integer moves, loads and stores of 1 to 8 bytes, the eight
 two-operand arithmetic operations, `imul`, unary group, shifts, `setcc`, `cmovcc`, SSE2 scalar
 doubles and conversions, jumps, calls, labels. External references are relocation records
-(`Absolute64`, `Relative32`) applied by `Code.link(base, addresses)`, so assembled bytes contain no
-process-local pointer.
+(`Absolute64`, `Relative32`, and `Value32` for a 32-bit runtime identity such as a shape version)
+applied by `Code.link(base, values)`, so assembled bytes contain no process-local pointer or
+identity. `src/link.silk` names each such reference as a typed `LinkSymbol` in a `LinkTable` and
+publishes through `link.place` (Step 1, increment 1L).
 
-`scripts/encodings.py` generates `src/asm_x64_fixtures.silk`: 1,717 encoder calls, each compared
-with the bytes llvm-mc 22.1.8 assembles. All match. `src/asm_x64_tests.silk` runs assembled code,
+`scripts/encodings.py` generates `src/asm_x64_fixtures.silk`: 1,802 encoder calls and 48 linked
+`Value32` forms, each compared with the bytes llvm-mc 22.1.8 assembles. All match. `src/asm_x64_tests.silk` runs assembled code,
 including a call back into Silk through a relocation.
 
 Not there: short (8-bit) jumps, AVX, 8/16-bit arithmetic, atomics, a frame layout, a register

@@ -39,7 +39,7 @@ and 6 (F4 12.7 and F5 3.7 instructions per schedule-loop iteration, register mod
   known, nothing recorded, one recorded shape not known, a method not known by shape);
   `jit_engine_tests.inlinedMethodSitesRecordTheirShapes` (a site the interpreter filled from
   `polyFields` has no record; the compile that inlines it records it; answers through a replaced
-  method and an own method on another receiver); `tests/baseline/t50.js` (a scheduler-like object
+  method and an own method on another receiver); `tests/baseline/t51.js` (a scheduler-like object
   whose methods inlined task bodies read: a replaced and restored method, an own method, a
   swapped prototype, a getter in the method's place).
 
@@ -111,9 +111,58 @@ broken down here. Without `--jit-dump` the Richards run is 1,800M, not the
 | `baseline_scripts.py`, release shell | 50 scripts at thresholds 1, 5, 60: all agree |
 | differential, every configuration that exists (`plain,observed,baseline,baseline-eager,opt,opt-eager`), `--count 1500 --timeout 60` (covers the light 500) | 1500 agree, 0 mismatch; 1500 programs optimized and exited in `opt` and in `opt-eager` (67,875 and 82,462 functions optimized, 735 and 754 inlined, failed 0) |
 | flavour runs `method,protos,calls`, 500 programs (seeds 6001 to 6500), same configurations | 500 agree, 0 mismatch; 500 programs optimized in `opt` and `opt-eager` (2,022 and 2,002 inlined) |
-| memcheck of `t50.js` on a dev shell of `babb667` at `--jit-opt=2 --jit-threshold=1` | 0 errors |
+| memcheck of `t51.js` (then named `t50.js`) on a dev shell of `babb667` at `--jit-opt=2 --jit-threshold=1` | 0 errors |
 | the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
 | interpreter budget (`js_compiled_inline.silk` and `js_shapes.silk` changed) | below: within 0.5% on all eight |
+
+## After merging M3 and its verification (the merge point's check), at `94ddbbc`
+
+M3 (`aca835f`, `40bde12`) and the increment 3 verification (`e025ccf`) came in while this
+increment ran. Conflicts: `x64_lower.lowerOnFrame` (M3's `register` argument kept, the site
+shapes passed to `inputOf`), the ledger, and `tests/baseline/t50.js`, which the verification
+took; this increment's script is `t51.js`. The full check ran again on the merged tree; the
+engine is the same as at the first merge (`56864af`; the verification changed no engine file),
+so `check.py` and the budget were run on that engine.
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 117 passed, 0 failed |
+| `scripts/check.py --skip-bench`, release engine `56864af` | all checks passed (the first run was killed for memory by a concurrent build's compiler; the rerun passed) |
+| `baseline_scripts.py`, release shell | 51 scripts at thresholds 1, 5, 60 and with `--jit-opt-stress=3` and `--jit-reconcile-every-safepoint`: all agree |
+| differential `plain,observed,baseline,baseline-eager,opt,opt-eager,opt-stress,opt-reconcile`, `--count 1500 --timeout 60` | 1500 agree, 0 mismatch; 1500 programs optimized and exited in each optimizer configuration; failed 0; inlined 735, 754, 766, 754; on the register backend 537, 562, 511, 562 functions (`opt`, `opt-eager`, `opt-stress`, `opt-reconcile`) |
+| flavours `method,protos,calls`, 500 programs (seeds 6001 to 6500), the same eight configurations | 500 agree, 0 mismatch; 500 programs optimized in each optimizer configuration; inlined 2,022, 2,002, 2,029, 2,002 |
+| memcheck of `t51.js`, dev shell of `94ddbbc`, `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint` | 0 errors in each run |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+| interpreter budget, engine `56864af` | worst Splay +0.37% (1,084,403,350 against 1,080,417,920), every benchmark within 0.5% |
+| Richards under callgrind, shell `94ddbbc` | optimized code 1,429,005,815 (the same as `babb667`); JIT compiler 199.9M (M3 alone: 202.9M) |
+| G3 | below |
+
+**G3** (from M3 on: no benchmark's optimizer CPU more than 5% above the M0 reference).
+`engines.py --rounds 15 --cpu 1` under the measurement lock with both build slots held, the M0,
+M3 and merged (`56864af`) shells interleaved ([`g3-x20-opt-cpu.json`](g3-x20-opt-cpu.json)),
+median ms:
+
+| benchmark | M0 this session | M3 | MF45 | MF45 / M0 | M0 pooled reference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 238.5 | 244.4 | 227.6 | 0.95 | 162.0 |
+| deltablue | 1,006.0 | 1,146.5 | 861.4 | 0.86 | 761.9 |
+| crypto | 2,079.9 | 1,946.4 | 1,932.9 | 0.93 | 1,968.9 |
+| raytrace | 2,375.8 | 2,410.6 | 2,327.5 | 0.98 | 2,493.5 |
+| earley-boyer | 2,511.4 | 2,637.8 | 2,668.1 | 1.06 | 2,165.2 |
+| regexp | 1,785.8 | 1,951.9 | 2,035.8 | 1.14 | 1,759.3 |
+| splay | 412.9 | 408.0 | 429.2 | 1.04 | 377.4 |
+| navier-stokes | 1,059.6 | 1,052.8 | 1,087.0 | 1.03 | 1,183.1 |
+
+The host was loaded by work outside the build slots: the M0 shell itself read 47% above its
+own reference on Richards, and M3 read 9% above M0 on RegExp in the same session. M0's rule
+applies: a reading above 5% counts once callgrind confirms it. Under callgrind (whole run, no
+`--jit-stats`, the same directory), the final shell `94ddbbc` against the M3 shell `aca835f`:
+Splay 1,772,608,994 against 1,776,264,616 (-0.21%), RegExp 15,591,653,972 against
+15,591,636,821 (+0.0001%), EarleyBoyer 19,335,068,844 against 19,335,069,156, NavierStokes
+14,017,333,639 against 14,017,334,002; against M0's recorded counts (`../m0/README.md`) every one
+is within 0.05%. Richards, DeltaBlue, Crypto and RayTrace run fewer instructions than before
+this increment (table above). No G3 reading is confirmed.
 
 ## Interpreter budget
 
@@ -159,7 +208,8 @@ Worst: Splay +0.37%, as at M0 and M1E. No struct field added (`../ledger.md`).
   `x64_lower` the new `inputOf` argument (lane A's increment 3 also edits `x64_lower`; the
   change is one call).
 - **G2** stays with increment 5a (defaults item 8).
-- **Script range.** `t50.js` is the first of Step 1's `t50` to `t59` (contract 7).
+- **Script range.** The script is `t51.js`: increment 3's verification took `t50.js` while this
+  increment ran (it was `t50.js` until the merge).
 
 ## Open items
 

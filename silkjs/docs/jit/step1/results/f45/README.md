@@ -216,3 +216,63 @@ Worst: Splay +0.37%, as at M0 and M1E. No struct field added (`../ledger.md`).
 - `x64_opt` must honour `FACT_KNOWN` on `check.callee` when 5a ports it (no test is emitted).
 - Sites whose receivers' shape is not hashed (dictionary-like objects) still probe when nothing
   recorded them; none on Richards.
+
+## Verification
+
+1 December 2026, a separate worktree (`wt/verify-f45`) at `2bbd7aca`, fresh release and dev
+builds of engine and shell.
+
+**Read against the contract and the plan.** `recordFromCache` records only what
+`readFieldCachedNoting` would record from the same entries: an own key as it is, a prototype
+key only while its epoch is current (so the holder is alive and the chain unchanged), with the
+receivers' shape found by its version (versions are never reused, `renewVersion`; a hashed
+shape, parked or not, still owns its prototype). The table owns no count, as before. It runs at
+compile time only; no interpreter path changed. In the back end a read with `FACT_KNOWN` is the
+known path or its exit (no general read), so every path that reaches the folded `check.callee`
+carries the target's closure: when the known path is not taken (another callee test pending,
+or a proven shape the method is not known for) the read jumps to its exit and the test is
+unreachable. A `FACT_KNOWN` read never takes `sameAs` and leaves nothing in the held values
+(`plain` needs a read list entry or a key), so no copied value reaches a folded test. Presets
+are unchanged: their known path already jumped over the test. `x64_opt` compiles neither
+`get.field` nor `check.callee` yet, so the fact cannot be dropped there today; the 5a entry of
+`../../plan.md` now says that its `check.callee` emits no code under `FACT_KNOWN`. The fallback
+in `js_compiled_inline.siteShapes` (the primary entry when the table lost the site) is still
+reachable when two sites take both of a record's table slots, so it is not dead code.
+
+**Targeted scripts** (`scratchpad`, not kept: each agrees with node 22 and, on the release
+shell, across `--jit-opt=2 --jit-threshold=1` with and without `--jit-opt-stress=1,2,3` and
+`--jit-reconcile-every-safepoint`, `--jit-opt=20 --jit-threshold=20`, and `--jit-opt=1
+--jit-opt-stress=5 --jit-reconcile-every-safepoint`): a method two prototypes up read through
+three receiver shapes, then shadowed and unshadowed on the middle prototype, replaced by a
+number (the call throws), a fourth shape; recorded shapes all known, then 60 new receiver
+shapes and dictionary-mode receivers; an argument that swaps the method between the read and
+the call (the call runs what was read); own methods of object literals reassigned under one
+shape; a method on `Object.prototype` through a class instance and a literal, then deleted;
+a Proxy receiver; methods on `String.prototype` and `Array.prototype` with primitive and array
+receivers across 720 sites; the read method passed as the argument, compared, and called by
+`call`; the method turned into a getter by a call inside the compiled loop. The optimized code
+of the first three is smaller than on the M3 shell (`aca835f`), so the new path ran. Shapes
+arriving after the code is optimized for two (8 rotating) run as fast as on the M3 shell
+(150 to 230 ms either way, noise). The shape-table walk does not show: 20,000 hashed shapes and
+600 inlined method sites on dictionary receivers spend 9.8M instructions in `candidates` in all
+at `--jit-opt=2 --jit-threshold=1`.
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 117 passed, 0 failed |
+| `scripts/check.py --skip-bench`, release engine | all checks passed (run before the fix; the release engine built with it is byte for byte the same, since only the JIT calls `recordFromCache`) |
+| `baseline_scripts.py`, release shell | 51 scripts, thresholds 1, 5, 60, both stress modes: all agree |
+| differential, all eight configurations, `--count 1500 --timeout 60` | 1500 agree, 0 mismatch; 1500 programs optimized and exited in each optimizer configuration; failed 0; inlined 735, 754, 766, 754; on the register backend 537, 562, 511, 562 functions |
+| flavours `method,protos,calls,classes,instanceof`, 500 programs (seed 45045), the same eight configurations | 500 agree, 0 mismatch; 500 programs optimized in each optimizer configuration; failed 0; inlined 1,759, 1,735, 1,779, 1,735 |
+| memcheck, dev shell, `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint`: `t51.js` and three of the scripts above | 0 errors in each of the 12 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+| interpreter budget against `de946cf` | worst Splay +0.37% (1,084,403,429 against 1,080,417,827); every benchmark within 0.5% (the same engine binary before and after the fix) |
+| callgrind whole run against the M3 shell `aca835f` | Richards 1,678,568,028 against 1,764,294,359 (-4.86%); DeltaBlue 5,925,433,995 against 6,691,729,496 (-11.45%) |
+
+Fixed: the own-key test in `recordFromCache` took any key with a clear top bit, which admits a
+setter key (top bits 01, `fieldSetterKey`) as an own key. It now takes top bits 00, the test
+`readFieldCachedNoting` makes by version. No `get_field2` site can hold a setter entry today
+(they are stored under `put_field` sites only), so nothing ran differently; the record would
+otherwise have named an accessor slot as a data slot. The checks in the table ran again on the
+engine and shell built with the fix, except where the row says otherwise.

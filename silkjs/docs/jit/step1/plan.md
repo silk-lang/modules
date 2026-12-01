@@ -292,8 +292,9 @@ were). Merge M1L, after M0.
 - **Owns.** New `x64_opt_objects.silk`: `to.ref`, `check.tag`, `check.shape`, `get.field` and
   `put.field` in all site forms (keyed, cached pairs, known reads, in-place adds), `tag.is`, `get.var`
   (owned cells, globals, the helper as a `callOut`), `equals` (helper on the slow path, a soft
-  safepoint), `atom.value`, `box.bool`, `unbox.bool`, `check.callee`, `is.callee`, `inline.frame` and
-  the shape dispatch (`knownArms`, `armEntry`). F6: a tag test of a value a field or element read
+  safepoint), `atom.value`, `box.bool`, `unbox.bool`, `check.callee` (no code when it carries
+  `FACT_KNOWN`, as in `x64_backend` since F45: the known read before it proved the callee),
+  `is.callee`, `inline.frame` and the shape dispatch (`knownArms`, `armEntry`). F6: a tag test of a value a field or element read
   just produced compares the tag in memory, fused into the read (8.6 per iteration predicted). G2's
   `polyFields` probe if assigned.
 - **Check.** Full. Scripts `t30` to `t42` under the four optimizer configurations; flavours

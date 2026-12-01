@@ -1,0 +1,219 @@
+//! Parallel moves for the register backend (step 1 design 6.6): the edge arguments into a
+//! block's parameters, the resolution moves between a value's places at a block boundary, a
+//! return's result into rax:rdx. Every move copies one 8-byte word; a `value` in two words
+//! (tag word, payload) is two moves.
+//!
+//! `resolve` turns a set of moves that happen at once into a sequence of single moves that x86
+//! can encode (a step reads at most one memory word), writing every destination exactly as
+//! the parallel move would. It emits each move whose destination no pending move still
+//! reads; what is left then are cycles (each location is written at most once, so the moves
+//! form cycles with trees hanging off them, and the trees go first), and one cycle at a time
+//! is broken by parking a source in r11 (xmm15 for a double register). A memory to memory
+//! move goes through r11, or through xmm15 while r11 is parked. Moves from constants and
+//! argument cells read nothing another move writes, so they come last, with r11 free for the
+//! argument pointer. `emit` writes the steps as instructions.
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u64
+import asm_x64 { Assembler, Mem, PackedOp, Reg, Width, Xmm }
+
+/// Where a word is: a general register, a double register, [rsp + disp] (a home slot or the
+/// code's area), [rbp + disp] (the baseline frame), [argv + disp] (the frame's argument cells,
+/// whose address the frame record keeps), or a constant.
+pub const WORD_GPR: u8 = 1
+pub const WORD_XMM: u8 = 2
+pub const WORD_STACK: u8 = 3
+pub const WORD_FRAME: u8 = 4
+pub const WORD_ARGUMENT: u8 = 5
+pub const WORD_CONST: u8 = 6
+
+/// One 8-byte word's place. `reg` is the machine register number (0 to 15).
+pub struct Word { pub kind: u8, pub reg: u8, pub disp: i32, pub value: u64 }
+impl Copy for Word {}
+impl Word {
+  pub fn gpr(reg: Reg) -> Word { return Word { kind: WORD_GPR, reg: Reg.value(reg), disp: 0, value: 0 } }
+  pub fn xmm(reg: Xmm) -> Word { return Word { kind: WORD_XMM, reg: Xmm.value(reg), disp: 0, value: 0 } }
+  pub fn stack(disp: i32) -> Word { return Word { kind: WORD_STACK, reg: 0, disp: disp, value: 0 } }
+  pub fn frame(disp: i32) -> Word { return Word { kind: WORD_FRAME, reg: 0, disp: disp, value: 0 } }
+  pub fn argument(disp: i32) -> Word { return Word { kind: WORD_ARGUMENT, reg: 0, disp: disp, value: 0 } }
+  pub fn constant(value: u64) -> Word { return Word { kind: WORD_CONST, reg: 0, disp: 0, value: value } }
+  /// Whether the two name the same location (two constants never do).
+  pub fn same(self: &Self, other: &Word) -> bool {
+    if self.kind != other.kind || self.kind == WORD_CONST { return false }
+    if self.kind == WORD_GPR || self.kind == WORD_XMM { return self.reg == other.reg }
+    return self.disp == other.disp
+  }
+  /// Whether the word is in memory.
+  pub fn memory(self: &Self) -> bool { return self.kind == WORD_STACK || self.kind == WORD_FRAME || self.kind == WORD_ARGUMENT }
+  /// Whether no move can write the word: a constant or an argument cell.
+  fn fixed(self: &Self) -> bool { return self.kind == WORD_CONST || self.kind == WORD_ARGUMENT }
+}
+
+/// The general register a GPR word names.
+pub fn gprOf(number: u8) -> Reg {
+  let all: [Reg; 16] = [Reg.Rax, Reg.Rcx, Reg.Rdx, Reg.Rbx, Reg.Rsp, Reg.Rbp, Reg.Rsi, Reg.Rdi, Reg.R8, Reg.R9, Reg.R10, Reg.R11, Reg.R12, Reg.R13, Reg.R14, Reg.R15]
+  return all[u8.toUsize(number)]
+}
+/// The double register an XMM word names.
+pub fn xmmOf(number: u8) -> Xmm {
+  let all: [Xmm; 16] = [Xmm.Xmm0, Xmm.Xmm1, Xmm.Xmm2, Xmm.Xmm3, Xmm.Xmm4, Xmm.Xmm5, Xmm.Xmm6, Xmm.Xmm7, Xmm.Xmm8, Xmm.Xmm9, Xmm.Xmm10, Xmm.Xmm11, Xmm.Xmm12, Xmm.Xmm13, Xmm.Xmm14, Xmm.Xmm15]
+  return all[u8.toUsize(number)]
+}
+
+/// One word copied from `from` to `to`.
+pub struct Move { pub from: Word, pub to: Word }
+impl Copy for Move {}
+
+fn r11() -> Word { return Word.gpr(Reg.R11) }
+fn xmm15() -> Word { return Word.xmm(Xmm.Xmm15) }
+/// A constant a 64-bit store can take as a sign-extended 32-bit immediate.
+fn fitsImm32(value: u64) -> bool {
+  let signed = u64.wrappingToI64(value)
+  return signed >= -2147483648 && signed <= 2147483647
+}
+
+/// Appends to `out` the steps of one move, through a scratch register when x86 has no single
+/// instruction for it. `scratch` is the free scratch (r11 or xmm15).
+effect fn step(out: &mut List<Move>, from: Word, to: Word, scratch: Word) -> () ! OutOfMemoryError ? &mut Allocator {
+  if from.same(&to) { return () }
+  let throughScratch = (from.memory() && to.memory()) || (from.kind == WORD_CONST && to.memory() && !fitsImm32(from.value))
+    || (from.kind == WORD_CONST && to.kind == WORD_XMM)
+  if throughScratch {
+    run out.append(Move { from: from, to: scratch })
+    run out.append(Move { from: scratch, to: to })
+    return ()
+  }
+  run out.append(Move { from: from, to: to })
+}
+
+/// The steps of the parallel move `moves` (each destination named once), appended to `out`.
+pub effect fn resolve(moves: &List<Move>, out: &mut List<Move>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut pending = List<Move>.make()
+  let mut fixed = List<Move>.make()
+  let mut i: usize = 0
+  while i < moves.length() {
+    let m = moves.get(i)
+    if !m.from.same(&m.to) {
+      if m.from.fixed() { run fixed.append(m) } else { run pending.append(m) }
+    }
+    i = i + 1
+  }
+  let mut done = List<bool>.make()
+  run done.appendRepeated(false, pending.length())
+  let mut left = pending.length()
+  // The parked register, while a cycle is being broken (kind 0: none).
+  let mut parked = Word { kind: 0, reg: 0, disp: 0, value: 0 }
+  while left > 0 {
+    let mut progress = false
+    let mut m: usize = 0
+    while m < pending.length() {
+      if !done.get(m) {
+        let wanted = pending.get(m)
+        let mut blocked = false
+        let mut n: usize = 0
+        while n < pending.length() && !blocked {
+          if n != m && !done.get(n) && pending.get(n).from.same(&wanted.to) { blocked = true }
+          n = n + 1
+        }
+        if !blocked {
+          let mut scratch = r11()
+          if parked.kind != 0 && parked.same(&scratch) { scratch = xmm15() }
+          run step(&mut out, wanted.from, wanted.to, scratch)
+          done.set(m, true)
+          left = left - 1
+          progress = true
+          if parked.kind != 0 && wanted.from.same(&parked) {
+            // The last reader of the parked register frees it.
+            let mut readers = false
+            let mut r: usize = 0
+            while r < pending.length() { if !done.get(r) && pending.get(r).from.same(&parked) { readers = true } r = r + 1 }
+            if !readers { parked = Word { kind: 0, reg: 0, disp: 0, value: 0 } }
+          }
+        }
+      }
+      m = m + 1
+    }
+    if !progress {
+      // Only cycles are left: park the first pending move's source, and every pending move
+      // that reads it reads the parked register instead.
+      if parked.kind != 0 { Intrinsic.trap("x64_moves: a second cycle while one is parked") }
+      let mut first: usize = 0
+      while done.get(first) { first = first + 1 }
+      let source = pending.get(first).from
+      if source.kind == WORD_XMM { parked = xmm15() } else { parked = r11() }
+      // A memory word parks through the other scratch only if it were busy; none is.
+      run step(&mut out, source, parked, xmm15())
+      let mut r: usize = 0
+      while r < pending.length() {
+        if !done.get(r) {
+          let mut reader = pending.get(r)
+          if reader.from.same(&source) { reader.from = parked pending.set(r, reader) }
+        }
+        r = r + 1
+      }
+    }
+  }
+  i = 0
+  while i < fixed.length() {
+    let wanted = fixed.get(i)
+    if wanted.from.kind == WORD_ARGUMENT && wanted.to.kind != WORD_GPR {
+      run out.append(Move { from: wanted.from, to: r11() })
+      run out.append(Move { from: r11(), to: wanted.to })
+    } else { run step(&mut out, wanted.from, wanted.to, r11()) }
+    i = i + 1
+  }
+}
+
+/// The memory operand of a memory word that is not an argument cell.
+fn memOf(word: &Word) -> Mem {
+  if word.kind == WORD_STACK { return Mem.at(Reg.Rsp, word.disp) }
+  return Mem.at(Reg.Rbp, word.disp)
+}
+
+/// Writes the steps `resolve` made as instructions. `argv` is where the frame keeps the
+/// address of its argument cells (StackFrame.arguments.data); an argument cell is read
+/// through r11.
+pub effect fn emit(a: &mut Assembler, steps: &List<Move>, argv: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut i: usize = 0
+  while i < steps.length() {
+    run emitStep(&mut a, steps.get(i), argv)
+    i = i + 1
+  }
+}
+
+/// One step as an instruction (or two, for an argument cell: its address, then the word).
+pub effect fn emitStep(a: &mut Assembler, step: Move, argv: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
+  let from = step.from
+  let to = step.to
+  if to.kind == WORD_GPR {
+    let dst = gprOf(to.reg)
+    if from.kind == WORD_GPR { run a.mov(Width.W64, dst, gprOf(from.reg)) return () }
+    if from.kind == WORD_XMM { run a.doubleToBits(dst, xmmOf(from.reg)) return () }
+    if from.kind == WORD_CONST { run a.loadConstant(dst, from.value) return () }
+    if from.kind == WORD_ARGUMENT {
+      run a.load(Width.W64, Reg.R11, argv)
+      run a.load(Width.W64, dst, Mem.at(Reg.R11, from.disp))
+      return ()
+    }
+    run a.load(Width.W64, dst, memOf(&from))
+    return ()
+  }
+  if to.kind == WORD_XMM {
+    let dst = xmmOf(to.reg)
+    if from.kind == WORD_XMM { run a.packed(PackedOp.Movapd, dst, xmmOf(from.reg)) return () }
+    if from.kind == WORD_GPR { run a.bitsToDouble(dst, gprOf(from.reg)) return () }
+    if from.memory() && from.kind != WORD_ARGUMENT { run a.loadDouble(dst, memOf(&from)) return () }
+    Intrinsic.trap("x64_moves: no step loads a double register from that")
+  }
+  if to.kind == WORD_STACK || to.kind == WORD_FRAME {
+    let mem = memOf(&to)
+    if from.kind == WORD_GPR { run a.store(Width.W64, mem, gprOf(from.reg)) return () }
+    if from.kind == WORD_XMM { run a.storeDouble(mem, xmmOf(from.reg)) return () }
+    if from.kind == WORD_CONST { run a.storeImm(Width.W64, mem, i64.wrappingToI32(u64.wrappingToI64(from.value))) return () }
+  }
+  Intrinsic.trap("x64_moves: a step x86 has no instruction for")
+}

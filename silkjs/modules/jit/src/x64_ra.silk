@@ -1,0 +1,1177 @@
+//! Register allocation for the register backend (x64_opt; step 1 design 6.2 to 6.5): linear
+//! scan over one interval per unit, on the compacted, verified uncounted form.
+//!
+//! Units. A value that needs storage has one unit per word: an `i32`, `bool`, `ref` or
+//! `optref` one general register unit, an `f64` one double register unit, a `value` two
+//! general register units (its tag word and its payload). Constants (`const.i32`,
+//! `const.f64`, `imm`) have none: they are immediates where they are used. An `arg` of a
+//! function that never writes its argument cells (Function.argumentSlots 0) and `this` have
+//! none: they are read in place from their cells. A `box.i32`, `box.bool`, `box.f64` or
+//! `box.ref` has none of its own: it is its operand's unit with a tag the code knows.
+//!
+//! Positions. Blocks are in reverse postorder; instruction i reads its operands and its exit
+//! slots at 2i + 2 and writes its result at 2i + 3; a block's parameters are written at
+//! 2 * firstInst + 1. A template writes its result after its last exit, so a result may take
+//! the register of an operand or exit value whose interval ends where the result's begins
+//! (an `add.i32` that takes its first operand's register undoes itself before it exits). The
+//! exit slots of a hard safepoint are read at 2i + 3, after the call.
+//!
+//! Liveness is the backward pass over blocks (Wimmer and Franz): a block's live-out is its
+//! successors' live-in plus its edge arguments, and a value live into a loop header is live to
+//! the end of the loop's last back edge. Each unit gets the hull of its value's live ranges;
+//! an edge moves a value whose interval covers its target's start (coversStart).
+//!
+//! Segments. A unit's hull is cut at every hard safepoint it crosses: segment 0 starts at the
+//! definition, segment k at the k-th crossed call, reloaded from the home slot there. A value
+//! with more than one segment is stored to its home slot once, right after its definition.
+//!
+//! Scan. Segments in order of their start (an instruction's temporaries before what starts
+//! after them): expire what ended; take the hinted register when it is free and no fixed block
+//! of the instruction table falls inside the segment, else the first free one; with none free,
+//! the segment or an active one of its class, whichever is read least per position it has
+//! left, goes to its home slot for the rest of its segment (each read counts 8 to the power of
+//! its block's loop depth, at most 6). The home slot is valid from the definition on: a value
+//! that ever lives there is stored at its definition (an edge, for a block parameter). A
+//! temporary never spills; an active segment that is no operand of its instruction does.
+//!
+//! The output (Assignment) gives each unit's place at any position, each instruction's
+//! temporaries, the home slots and what lives across each safepoint. `print` is its golden
+//! text form (tests, `--jit-dump`).
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import asm_x64 { Reg, Xmm }
+import ssa { Function, Op, Type, NONE, edgeCount, readsK }
+import ssa
+import ssa_verify { readsA, readsB }
+import x64_moves { Word }
+import x64_moves
+
+pub const CLASS_GPR: u8 = 1
+pub const CLASS_XMM: u8 = 2
+/// Segment.reg of a segment that has no register.
+pub const NO_REG: u8 = 255
+
+/// Need.safepoint: the instruction calls out of the code on its main path (hard: every
+/// register is lost), only on an out-of-line slow path (soft: the registers keep their values
+/// across it), or not at all.
+pub const SAFEPOINT_NONE: u8 = 0
+pub const SAFEPOINT_SOFT: u8 = 1
+pub const SAFEPOINT_HARD: u8 = 2
+/// Need.hint: where the result would best go. HINT_A: operand a's register (two-address
+/// arithmetic); HINT_PAYLOAD: the register of operand a's payload unit (an unbox).
+pub const HINT_NONE: u8 = 0
+pub const HINT_A: u8 = 1
+pub const HINT_PAYLOAD: u8 = 2
+
+/// What one instruction asks of the allocator (x64_opt's needs table): its safepoint kind,
+/// how many general register temporaries it takes at [2i + 2, 2i + 3], the general registers
+/// it blocks there (bit n: register number n), and a hint for its result.
+pub struct Need { pub safepoint: u8, pub temps: u8, pub blocked: u16, pub hint: u8 }
+impl Copy for Need {}
+impl Need { pub fn none() -> Need { return Need { safepoint: SAFEPOINT_NONE, temps: 0, blocked: 0, hint: HINT_NONE } } }
+
+/// What a value is to the allocator (Assignment.shapes).
+pub const SHAPE_NONE: u8 = 0
+/// A constant: `const.i32`, `const.f64`, `imm`.
+pub const SHAPE_CONSTANT: u8 = 1
+/// Read in place from its cell: `this`, and `arg` when Function.argumentSlots is 0.
+pub const SHAPE_CELL: u8 = 2
+/// A box of its operand (`box.i32`, `box.bool`, `box.f64`, `box.ref`): its root's unit.
+pub const SHAPE_BOX: u8 = 3
+/// One or two units of its own.
+pub const SHAPE_UNITS: u8 = 4
+
+/// The general registers the scan hands out, in order of preference, and the double
+/// registers. r11 and xmm15 are the scratch registers; rsp, rbp, r12 and r13 are pinned.
+pub const GPR_COUNT: usize = 11
+pub const XMM_COUNT: usize = 15
+pub fn gprAt(index: usize) -> Reg {
+  let all: [Reg; 11] = [Reg.Rax, Reg.Rcx, Reg.Rdx, Reg.Rbx, Reg.Rsi, Reg.Rdi, Reg.R8, Reg.R9, Reg.R10, Reg.R14, Reg.R15]
+  return all[index]
+}
+pub fn xmmAt(index: usize) -> Xmm {
+  let all: [Xmm; 15] = [Xmm.Xmm0, Xmm.Xmm1, Xmm.Xmm2, Xmm.Xmm3, Xmm.Xmm4, Xmm.Xmm5, Xmm.Xmm6, Xmm.Xmm7, Xmm.Xmm8, Xmm.Xmm9, Xmm.Xmm10, Xmm.Xmm11, Xmm.Xmm12, Xmm.Xmm13, Xmm.Xmm14]
+  return all[index]
+}
+/// Whether a C call keeps general register number `n` (rbx, r14, r15 among the allocatable).
+pub fn calleeSaved(n: u8) -> bool { return n == 3 || n == 14 || n == 15 }
+
+struct Unit { value: u32, part: u8, class: u8, start: u32, end: u32, firstSegment: u32, segments: u32 }
+impl Copy for Unit {}
+/// A piece of a unit's interval with one register, or none from `spillFrom` on (NO_REG:
+/// none at all). A temporary has unit NONE and `inst` its instruction.
+pub struct Segment { pub unit: u32, pub inst: u32, pub start: u32, pub end: u32, pub reg: u8, pub spillFrom: u32 }
+impl Copy for Segment {}
+
+/// The linear order of the blocks the allocator numbers positions in, and the code is laid
+/// out in (x64_opt): reverse postorder, with every loop's blocks moved together, the blocks a
+/// loop exits to after its last block. A loop's values are then live over the loop's
+/// positions only, not over an exit block that reverse postorder put among them.
+pub struct Order {
+  /// The blocks in order, each block's place in it, each instruction's slot (its block's first
+  /// slot plus its place in the block), and each block's loop depth.
+  pub linear: List<u32>,
+  pub rank: List<u32>,
+  slot: List<u32>,
+  pub depth: List<u32>,
+  /// By slot: its instruction, NONE for a block's parameter slot.
+  insts: List<u32>
+}
+impl Order {
+  /// Instruction i reads at this position; its result is written one after.
+  pub fn pos(self: &Self, inst: u32) -> u32 { return self.slot.get(u32.toUsize(inst)) * 2 + 2 }
+  /// Where block b's parameters are written, and its terminator's position.
+  pub fn start(self: &Self, f: &Function, b: u32) -> u32 { return self.pos(f.blocks.get(u32.toUsize(b)).firstInst) - 1 }
+  pub fn end(self: &Self, f: &Function, b: u32) -> u32 {
+    let block = f.blocks.get(u32.toUsize(b))
+    return self.pos(block.firstInst + block.instCount - 1)
+  }
+  /// The instruction that reads at position `at` (even) or writes at `at` (odd), or NONE.
+  pub fn instAt(self: &Self, at: u32) -> u32 {
+    if at < 2 { return NONE }
+    let slot = (at - 2) / 2
+    if u32.toUsize(slot) >= self.insts.length() { return NONE }
+    return self.insts.get(u32.toUsize(slot))
+  }
+  /// The last position.
+  pub fn last(self: &Self) -> u32 { return usize.toU32(self.insts.length()) * 2 + 1 }
+  /// The block after b in the order, or NONE.
+  pub fn next(self: &Self, b: u32) -> u32 {
+    let r = self.rank.get(u32.toUsize(b)) + 1
+    if u32.toUsize(r) >= self.linear.length() { return NONE }
+    return self.linear.get(u32.toUsize(r))
+  }
+}
+
+/// The order of f's blocks (Order). Loops are the natural loops of the back edges s -> h
+/// (h <= s in reverse postorder): h and every block that reaches s without passing h.
+pub effect fn order(f: &Function) -> Order ! OutOfMemoryError ? &mut Allocator {
+  let count = u32.toUsize(f.blockCount())
+  let mut predecessors = List<u32>.make()
+  let mut firstPredecessor = List<u32>.make()
+  run firstPredecessor.appendRepeated(0, count + 1)
+  // Predecessor lists, by counting.
+  let mut b: usize = 0
+  while b < count {
+    let term = f.terminator(f.blocks.get(b))
+    if term.edge != NONE {
+      let mut e: u32 = 0
+      while e < edgeCount(term.op) { let t = u32.toUsize(f.edge(term.edge + e).target) let had = firstPredecessor.get(t + 1) firstPredecessor.set(t + 1, had + 1) e = e + 1 }
+    }
+    b = b + 1
+  }
+  b = 0
+  while b < count { let sum = firstPredecessor.get(b + 1) + firstPredecessor.get(b) firstPredecessor.set(b + 1, sum) b = b + 1 }
+  run predecessors.appendRepeated(0, u32.toUsize(firstPredecessor.get(count)))
+  let mut filled = List<u32>.make()
+  run filled.appendRepeated(0, count)
+  b = 0
+  while b < count {
+    let term = f.terminator(f.blocks.get(b))
+    if term.edge != NONE {
+      let mut e: u32 = 0
+      while e < edgeCount(term.op) {
+        let t = u32.toUsize(f.edge(term.edge + e).target)
+        predecessors.set(u32.toUsize(firstPredecessor.get(t) + filled.get(t)), usize.toU32(b))
+        let count1 = filled.get(t) + 1
+        filled.set(t, count1)
+        e = e + 1
+      }
+    }
+    b = b + 1
+  }
+  // The loops: per header, the set of its blocks (one bit set of `words` words per header).
+  let words = count / 64 + 1
+  let mut headers = List<u32>.make()
+  let mut bodies = List<u64>.make()
+  let mut depth = List<u32>.make()
+  run depth.appendRepeated(0, count)
+  let mut h: usize = 0
+  while h < count {
+    let mut latches = List<u32>.make()
+    let mut p = firstPredecessor.get(h)
+    while p < firstPredecessor.get(h + 1) { let source = predecessors.get(u32.toUsize(p)) if u32.toUsize(source) >= h { run latches.append(source) } p = p + 1 }
+    if latches.length() != 0 {
+      let base = bodies.length()
+      run bodies.appendRepeated(0, words)
+      run headers.append(usize.toU32(h))
+      setBit(&mut bodies, base, h)
+      // Backward from the latches, not past the header.
+      let mut work = move latches
+      while work.length() != 0 {
+        let at = u32.toUsize(work.get(work.length() - 1))
+        drop work.pop()
+        if !hasBit(&bodies, base, at) {
+          setBit(&mut bodies, base, at)
+          let mut q = firstPredecessor.get(at)
+          while q < firstPredecessor.get(at + 1) { run work.append(predecessors.get(u32.toUsize(q))) q = q + 1 }
+        }
+      }
+      let mut m: usize = 0
+      while m < count { if hasBit(&bodies, base, m) { let d = depth.get(m) + 1 depth.set(m, d) } m = m + 1 }
+    }
+    h = h + 1
+  }
+  // Move the blocks that sit among a loop's blocks but are not of it after the loop's last
+  // block, until no loop has any (blocks only move later, so this ends).
+  let mut linear = List<u32>.make()
+  b = 0
+  while b < count { run linear.append(usize.toU32(b)) b = b + 1 }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut l: usize = 0
+    while l < headers.length() {
+      let base = l * words
+      let header = u32.toUsize(headers.get(l))
+      let mut first = linear.length()
+      let mut last: usize = 0
+      let mut r: usize = 0
+      while r < linear.length() {
+        let block = u32.toUsize(linear.get(r))
+        if hasBit(&bodies, base, block) { if r < first { first = r } last = r }
+        r = r + 1
+      }
+      drop header
+      let mut strays = List<u32>.make()
+      let mut kept = List<u32>.make()
+      r = 0
+      while r < linear.length() {
+        let block = linear.get(r)
+        if r > first && r < last && !hasBit(&bodies, base, u32.toUsize(block)) { run strays.append(block) } else { run kept.append(block) }
+        if r == last && strays.length() != 0 {
+          // Right after the loop's last block.
+          let mut k: usize = 0
+          while k < strays.length() { run kept.append(strays.get(k)) k = k + 1 }
+          changed = true
+        }
+        r = r + 1
+      }
+      linear = move kept
+      l = l + 1
+    }
+  }
+  let mut rank = List<u32>.make()
+  run rank.appendRepeated(0, count)
+  let mut slot = List<u32>.make()
+  run slot.appendRepeated(0, f.insts.length())
+  let mut insts = List<u32>.make()
+  let mut next: u32 = 0
+  let mut r: usize = 0
+  while r < count {
+    let block = linear.get(r)
+    rank.set(u32.toUsize(block), usize.toU32(r))
+    let info = f.blocks.get(u32.toUsize(block))
+    // The block's own slot for its parameters, then one per instruction.
+    run insts.append(NONE)
+    next = next + 1
+    let mut i: u32 = 0
+    while i < info.instCount { slot.set(u32.toUsize(info.firstInst + i), next) run insts.append(info.firstInst + i) next = next + 1 i = i + 1 }
+    r = r + 1
+  }
+  return Order { linear: move linear, rank: move rank, slot: move slot, depth: move depth, insts: move insts }
+}
+fn setBit(bits: &mut List<u64>, base: usize, index: usize) -> () {
+  let at = base + index / 64
+  let word = bits.get(at)
+  bits.set(at, u64.bitOr(word, u64.shiftLeft(1, usize.toU64(index % 64))))
+}
+fn hasBit(bits: &List<u64>, base: usize, index: usize) -> bool {
+  return u64.bitAnd(u64.shiftRight(bits.get(base + index / 64), usize.toU64(index % 64)), 1) != 0
+}
+
+/// The allocation of one function.
+pub struct Assignment {
+  /// Per value: SHAPE_*, and the value whose units hold it (itself; a box's operand's root;
+  /// NONE for a constant or a cell).
+  pub shapes: List<u8>,
+  pub roots: List<u32>,
+  /// Per value: its first unit and how many it has.
+  firstUnit: List<u32>,
+  unitCount: List<u8>,
+  units: List<Unit>,
+  segments: List<Segment>,
+  /// Per instruction: its first temporary among `segments` and how many it has.
+  tempFirst: List<u32>,
+  tempCount: List<u8>,
+  /// Per value: its home slot (bytes from rsp), or NONE; whether it is stored there at its
+  /// definition.
+  homes: List<u32>,
+  pub storedAtDef: List<bool>,
+  /// Bytes of the home area, from its base.
+  pub homeBytes: u32,
+  /// The linear order of the blocks and the positions.
+  pub order: Order,
+  /// Per value: its live interval, NONE when it has no units.
+  pub starts: List<u32>,
+  pub ends: List<u32>,
+  /// Per root value: the block parameter it is an edge argument of (the first such), and
+  /// per block parameter: the root of the argument its first edge passes, at that edge's
+  /// end (the hints of 6.5).
+  feeds: List<u32>,
+  fedBy: List<u32>,
+  fedAt: List<u32>,
+  /// Bit n: general register number n is used; bit n of xmms: xmm n.
+  pub gprsUsed: u32,
+  pub xmmsUsed: u32,
+  /// Units spilled for want of a register (a test of the register model counts them).
+  pub spills: u32
+}
+
+/// The shape of value v, defined by `def` (NONE: a block parameter).
+fn shapeOf(f: &Function, v: u32) -> u8 {
+  let info = f.value(v)
+  if info.def == NONE { return SHAPE_UNITS }
+  let op = f.inst(info.def).op
+  if op == Op.ConstI32 || op == Op.ConstF64 || op == Op.Imm { return SHAPE_CONSTANT }
+  if op == Op.This || (op == Op.Arg && f.argumentSlots == 0) { return SHAPE_CELL }
+  if op == Op.BoxI32 || op == Op.BoxBool || op == Op.BoxF64 || op == Op.BoxRef { return SHAPE_BOX }
+  return SHAPE_UNITS
+}
+fn unitCountOf(ty: Type) -> u8 { if ty == Type.Value { return 2 } return 1 }
+fn classOf(ty: Type) -> u8 { if ty == Type.F64 { return CLASS_XMM } return CLASS_GPR }
+
+struct Live { words: usize, bits: List<u64> }
+impl Live {
+  fn has(self: &Self, set: usize, v: u32) -> bool {
+    let word = self.bits.get(set * self.words + u32.toUsize(v / 64))
+    return u64.bitAnd(u64.shiftRight(word, u32.toU64(v % 64)), 1) != 0
+  }
+  fn put(self: &mut Self, set: usize, v: u32, on: bool) -> () {
+    let index = set * self.words + u32.toUsize(v / 64)
+    let bit = u64.shiftLeft(1, u32.toU64(v % 64))
+    let word = self.bits.get(index)
+    if on { self.bits.set(index, u64.bitOr(word, bit)) } else { self.bits.set(index, u64.bitAnd(word, u64.bitNot(bit))) }
+  }
+  fn join(self: &mut Self, set: usize, other: usize) -> () {
+    let mut w: usize = 0
+    while w < self.words {
+      let a = self.bits.get(set * self.words + w)
+      let b = self.bits.get(other * self.words + w)
+      self.bits.set(set * self.words + w, u64.bitOr(a, b))
+      w = w + 1
+    }
+  }
+}
+
+fn extend(ends: &mut List<u32>, v: u32, end: u32) -> () {
+  let index = u32.toUsize(v)
+  if ends.get(index) == NONE || ends.get(index) < end { ends.set(index, end) }
+}
+
+/// The exit slots of `inst` are read at this position: after the call for a hard safepoint.
+fn exitRead(order: &Order, inst: u32, need: Need) -> u32 {
+  if need.safepoint == SAFEPOINT_HARD { return order.pos(inst) + 1 }
+  return order.pos(inst)
+}
+
+/// Allocates f, which must be compacted, verified and uncounted. `needs` has one entry per
+/// instruction. Home slots are laid out from `homeBase` bytes above rsp.
+pub effect fn allocate(f: &Function, needs: &List<Need>, homeBase: u32) -> Assignment ! OutOfMemoryError ? &mut Allocator {
+  let values = f.valueCount()
+  let count = f.blockCount()
+  let linear = run order(&f)
+  let mut shapes = List<u8>.make()
+  let mut roots = List<u32>.make()
+  let mut v: u32 = 0
+  while v < values {
+    let shape = shapeOf(&f, v)
+    run shapes.append(shape)
+    run roots.append(NONE)
+    v = v + 1
+  }
+  // Roots in definition order: a box's operand is defined before it (reverse postorder and
+  // dominance), so its root is known.
+  v = 0
+  while v < values {
+    let shape = shapes.get(u32.toUsize(v))
+    if shape == SHAPE_UNITS { roots.set(u32.toUsize(v), v) }
+    v = v + 1
+  }
+  let mut i: u32 = 0
+  while i < usize.toU32(f.insts.length()) {
+    let inst = f.inst(i)
+    if inst.result != NONE && shapes.get(u32.toUsize(inst.result)) == SHAPE_BOX { let root = roots.get(u32.toUsize(inst.a)) roots.set(u32.toUsize(inst.result), root) }
+    i = i + 1
+  }
+  let mut starts = List<u32>.make()
+  run starts.appendRepeated(NONE, u32.toUsize(values))
+  let mut ends = List<u32>.make()
+  run ends.appendRepeated(NONE, u32.toUsize(values))
+  // Definitions.
+  let mut b: u32 = 0
+  while b < count {
+    let block = f.blocks.get(u32.toUsize(b))
+    let mut p: u32 = 0
+    while p < block.paramCount { starts.set(u32.toUsize(f.paramAt(block, p)), linear.start(&f, b)) p = p + 1 }
+    let mut n = block.firstInst
+    while n < block.firstInst + block.instCount {
+      let inst = f.inst(n)
+      if inst.result != NONE && roots.get(u32.toUsize(inst.result)) == inst.result { starts.set(u32.toUsize(inst.result), linear.pos(n) + 1) }
+      n = n + 1
+    }
+    b = b + 1
+  }
+  // Live sets: one per block (live-in) plus a working set at index count, in reverse of the
+  // linear order.
+  let words = u32.toUsize(values / 64 + 1)
+  let mut live = Live { words: words, bits: List<u64>.make() }
+  run live.bits.appendRepeated(0, words * (u32.toUsize(count) + 1))
+  let work = u32.toUsize(count)
+  let mut r = count
+  while r > 0 {
+    r = r - 1
+    b = linear.linear.get(u32.toUsize(r))
+    let block = f.blocks.get(u32.toUsize(b))
+    let start = linear.start(&f, b)
+    let end = linear.end(&f, b)
+    let mut w: usize = 0
+    while w < words { live.bits.set(work * words + w, 0) w = w + 1 }
+    let term = f.terminator(block)
+    if term.edge != NONE {
+      let mut e: u32 = 0
+      while e < edgeCount(term.op) {
+        let edge = f.edge(term.edge + e)
+        if linear.rank.get(u32.toUsize(edge.target)) > r { live.join(work, u32.toUsize(edge.target)) }
+        let mut g: u32 = 0
+        while g < edge.argCount {
+          let root = roots.get(u32.toUsize(f.edgeArg(edge, g)))
+          if root != NONE { live.put(work, root, true) }
+          g = g + 1
+        }
+        e = e + 1
+      }
+    }
+    // Everything live out is live through the block, as far as its definition.
+    v = 0
+    while v < values { if live.has(work, v) { extend(&mut ends, v, end) } v = v + 1 }
+    let mut n = block.firstInst + block.instCount
+    while n > block.firstInst {
+      n = n - 1
+      let inst = f.inst(n)
+      if inst.result != NONE && roots.get(u32.toUsize(inst.result)) == inst.result { live.put(work, inst.result, false) }
+      let at = linear.pos(n)
+      if readsA(inst.op) && inst.a != NONE { use(&roots, &mut live, work, &mut ends, inst.a, at) }
+      if readsB(inst.op) && inst.b != NONE { use(&roots, &mut live, work, &mut ends, inst.b, at) }
+      if readsK(inst.op) { use(&roots, &mut live, work, &mut ends, i32.wrappingToU32(inst.k), at) }
+      if inst.exit != NONE {
+        let exit = f.exit(inst.exit)
+        let read = exitRead(&linear, n, needs.get(u32.toUsize(n)))
+        let mut s: u32 = 0
+        while s < f.slotCount(exit) { use(&roots, &mut live, work, &mut ends, f.slot(exit, s).value, read) s = s + 1 }
+      }
+    }
+    let mut p: u32 = 0
+    while p < block.paramCount { live.put(work, f.paramAt(block, p), false) p = p + 1 }
+    // A loop header: what is live into it is live to the end of its last back edge.
+    let mut loopEnd: u32 = 0
+    let mut s: u32 = 0
+    while s < count {
+      let st = f.terminator(f.blocks.get(u32.toUsize(s)))
+      if st.edge != NONE && linear.rank.get(u32.toUsize(s)) >= r {
+        let mut e: u32 = 0
+        while e < edgeCount(st.op) { if f.edge(st.edge + e).target == b && linear.end(&f, s) > loopEnd { loopEnd = linear.end(&f, s) } e = e + 1 }
+      }
+      s = s + 1
+    }
+    v = 0
+    while v < values {
+      if live.has(work, v) {
+        if loopEnd != 0 { extend(&mut ends, v, loopEnd) }
+        extend(&mut ends, v, start)
+      }
+      v = v + 1
+    }
+    w = 0
+    while w < words { let word = live.bits.get(work * words + w) live.bits.set(u32.toUsize(b) * words + w, word) w = w + 1 }
+  }
+  // A value nothing reads still needs somewhere to be written.
+  v = 0
+  while v < values {
+    let index = u32.toUsize(v)
+    if starts.get(index) != NONE && (ends.get(index) == NONE || ends.get(index) < starts.get(index)) { ends.set(index, starts.get(index)) }
+    v = v + 1
+  }
+  // Units, cut at the hard safepoints they cross.
+  let mut hard = List<u32>.make()
+  r = 0
+  while r < count {
+    let block = f.blocks.get(u32.toUsize(linear.linear.get(u32.toUsize(r))))
+    i = block.firstInst
+    while i < block.firstInst + block.instCount { if needs.get(u32.toUsize(i)).safepoint == SAFEPOINT_HARD { run hard.append(linear.pos(i)) } i = i + 1 }
+    r = r + 1
+  }
+  let mut firstUnit = List<u32>.make()
+  run firstUnit.appendRepeated(NONE, u32.toUsize(values))
+  let mut unitCount = List<u8>.make()
+  run unitCount.appendRepeated(0, u32.toUsize(values))
+  let mut units = List<Unit>.make()
+  let mut segments = List<Segment>.make()
+  let mut storedAtDef = List<bool>.make()
+  run storedAtDef.appendRepeated(false, u32.toUsize(values))
+  v = 0
+  while v < values {
+    if roots.get(u32.toUsize(v)) == v {
+      let info = f.value(v)
+      let start = starts.get(u32.toUsize(v))
+      let end = ends.get(u32.toUsize(v))
+      firstUnit.set(u32.toUsize(v), usize.toU32(units.length()))
+      unitCount.set(u32.toUsize(v), unitCountOf(info.ty))
+      let mut part: u8 = 0
+      while part < unitCountOf(info.ty) {
+        let first = usize.toU32(segments.length())
+        let mut from = start
+        let mut h = firstAbove(&hard, start)
+        while h < hard.length() && hard.get(h) + 1 <= end {
+          // Crosses the call at hard[h]: the piece up to the call, then the rest.
+          run segments.append(Segment { unit: usize.toU32(units.length()), inst: NONE, start: from, end: hard.get(h), reg: NO_REG, spillFrom: NONE })
+          from = hard.get(h) + 1
+          storedAtDef.set(u32.toUsize(v), true)
+          h = h + 1
+        }
+        run segments.append(Segment { unit: usize.toU32(units.length()), inst: NONE, start: from, end: end, reg: NO_REG, spillFrom: NONE })
+        run units.append(Unit { value: v, part: part, class: classOf(info.ty), start: start, end: end, firstSegment: first, segments: usize.toU32(segments.length()) - first })
+        part = part + 1
+      }
+    }
+    v = v + 1
+  }
+  // Temporaries.
+  let mut tempFirst = List<u32>.make()
+  let mut tempCount = List<u8>.make()
+  i = 0
+  while i < usize.toU32(f.insts.length()) {
+    let need = needs.get(u32.toUsize(i))
+    run tempFirst.append(usize.toU32(segments.length()))
+    run tempCount.append(need.temps)
+    let mut t: u8 = 0
+    while t < need.temps {
+      run segments.append(Segment { unit: NONE, inst: i, start: linear.pos(i), end: linear.pos(i) + 1, reg: NO_REG, spillFrom: NONE })
+      t = t + 1
+    }
+    i = i + 1
+  }
+  let weights = run weigh(&f, &roots, &linear)
+  let mut assignment = Assignment { shapes: move shapes, roots: move roots, firstUnit: move firstUnit, unitCount: move unitCount, units: move units,
+    segments: move segments, tempFirst: move tempFirst, tempCount: move tempCount, homes: List<u32>.make(), storedAtDef: move storedAtDef, homeBytes: 0,
+    order: move linear, starts: move starts, ends: move ends, feeds: List<u32>.make(), fedBy: List<u32>.make(), fedAt: List<u32>.make(), gprsUsed: 0, xmmsUsed: 0, spills: 0 }
+  run assignment.edgeHints(&f)
+  run assignment.scan(&f, &needs, &weights)
+  run assignment.layHomes(&f, &needs, homeBase)
+  return move assignment
+}
+
+/// A read of value v at `at`: its root is live there.
+fn use(roots: &List<u32>, live: &mut Live, work: usize, ends: &mut List<u32>, v: u32, at: u32) -> () {
+  let root = roots.get(u32.toUsize(v))
+  if root == NONE { return () }
+  live.put(work, root, true)
+  extend(&mut ends, root, at)
+}
+/// The index of the first position in the sorted `positions` that is above `start`.
+fn firstAbove(positions: &List<u32>, start: u32) -> usize {
+  let mut low: usize = 0
+  let mut high = positions.length()
+  while low < high {
+    let middle = (low + high) / 2
+    if positions.get(middle) <= start { low = middle + 1 } else { high = middle }
+  }
+  return low
+}
+
+/// How hot each root's reads are: a read in block b counts 8^depth(b), at most 8^6.
+effect fn weigh(f: &Function, roots: &List<u32>, order: &Order) -> List<u64> ! OutOfMemoryError ? &mut Allocator {
+  let count = f.blockCount()
+  let mut weights = List<u64>.make()
+  run weights.appendRepeated(0, u32.toUsize(f.valueCount()))
+  let mut b: u32 = 0
+  while b < count {
+    let block = f.blocks.get(u32.toUsize(b))
+    let mut d = order.depth.get(u32.toUsize(b))
+    if d > 6 { d = 6 }
+    let heat = u64.shiftLeft(1, u32.toU64(3 * d))
+    let mut i = block.firstInst
+    while i < block.firstInst + block.instCount {
+      let inst = f.inst(i)
+      if readsA(inst.op) && inst.a != NONE { addWeight(&mut weights, &roots, inst.a, heat) }
+      if readsB(inst.op) && inst.b != NONE { addWeight(&mut weights, &roots, inst.b, heat) }
+      if readsK(inst.op) { addWeight(&mut weights, &roots, i32.wrappingToU32(inst.k), heat) }
+      if inst.edge != NONE {
+        let mut e: u32 = 0
+        while e < edgeCount(inst.op) {
+          let edge = f.edge(inst.edge + e)
+          let mut g: u32 = 0
+          while g < edge.argCount { addWeight(&mut weights, &roots, f.edgeArg(edge, g), heat) g = g + 1 }
+          e = e + 1
+        }
+      }
+      i = i + 1
+    }
+    b = b + 1
+  }
+  return move weights
+}
+fn addWeight(weights: &mut List<u64>, roots: &List<u32>, v: u32, heat: u64) -> () {
+  let root = roots.get(u32.toUsize(v))
+  if root == NONE { return () }
+  let before = weights.get(u32.toUsize(root))
+  weights.set(u32.toUsize(root), before + heat)
+}
+
+fn numberOf(class: u8, index: usize) -> u8 {
+  if class == CLASS_GPR { return Reg.value(gprAt(index)) }
+  return Xmm.value(xmmAt(index))
+}
+
+impl Assignment {
+  /// The linear scan (the file comment says how).
+  effect fn scan(self: &mut Self, f: &Function, needs: &List<Need>, weights: &List<u64>) -> () ! OutOfMemoryError ? &mut Allocator {
+    // Segment order: by start, temporaries (at even positions) never tie with a unit's
+    // segment (odd positions).
+    let mut order = List<u32>.make()
+    let mut s: usize = 0
+    while s < self.segments.length() { run order.append(usize.toU32(s)) s = s + 1 }
+    run sortByStart(&mut order, &self.segments)
+    // Fixed blocks: per general register, the positions of the instructions that block it.
+    let mut blocks = List<u32>.make()
+    let mut i: usize = 0
+    while i < needs.length() {
+      let need = needs.get(i)
+      if need.blocked != 0 { run blocks.append(usize.toU32(i)) run blocks.append(self.order.pos(usize.toU32(i))) }
+      i = i + 1
+    }
+    let mut active = List<u32>.make()
+    let mut o: usize = 0
+    while o < order.length() {
+      let index = order.get(o)
+      let segment = self.segments.get(u32.toUsize(index))
+      // Expire what ended before this starts.
+      let mut a: usize = 0
+      while a < active.length() {
+        let other = self.segments.get(u32.toUsize(active.get(a)))
+        if other.end < segment.start || other.spillFrom <= segment.start { drop active.remove(a) } else { a = a + 1 }
+      }
+      let class = self.classOfSegment(&segment)
+      let mut count = GPR_COUNT
+      if class == CLASS_XMM { count = XMM_COUNT }
+      // A value's two words share their spills: the payload goes to its home slot from where
+      // the tag word did (an exit names a pair in two registers or in its home slot).
+      let pair = self.sibling(index)
+      if segment.unit != NONE && pair != NONE && pair < index {
+        let first = self.segments.get(u32.toUsize(pair))
+        if first.spillFrom <= segment.start {
+          let mut spilled = segment
+          spilled.spillFrom = segment.start
+          self.segments.set(u32.toUsize(index), spilled)
+          o = o + 1
+          continue
+        }
+      }
+      let mut chosen: u8 = NO_REG
+      // The hint, when free.
+      let hinted = self.hintFor(&f, &needs, &segment)
+      if hinted != NO_REG && self.free(&active, class, hinted) && !blockedIn(&needs, &blocks, class, hinted, segment.start, segment.end) { chosen = hinted }
+      let mut r: usize = 0
+      while chosen == NO_REG && r < count {
+        let number = numberOf(class, r)
+        if self.free(&active, class, number) && !blockedIn(&needs, &blocks, class, number, segment.start, segment.end) { chosen = number }
+        r = r + 1
+      }
+      if chosen == NO_REG {
+        // Spill the lightest of this segment and the active ones of its class whose register
+        // this segment could take.
+        let mut victim = NONE
+        let mut best = u64.MAX
+        if segment.unit != NONE { best = self.cost(&weights, &segment, segment.start) }
+        a = 0
+        while a < active.length() {
+          let other = self.segments.get(u32.toUsize(active.get(a)))
+          let operand = segment.unit == NONE && other.unit != NONE && readBy(&f, &self.roots, segment.inst, self.units.get(u32.toUsize(other.unit)).value)
+          if other.unit != NONE && self.classOfSegment(&other) == class && !operand && active.get(a) != pair && !blockedIn(&needs, &blocks, class, other.reg, segment.start, segment.end) {
+            let theirs = self.cost(&weights, &other, segment.start)
+            if theirs < best || (theirs == best && victim == NONE && segment.unit == NONE) { best = theirs victim = active.get(a) }
+          }
+          a = a + 1
+        }
+        if victim == NONE {
+          if segment.unit == NONE { Intrinsic.trap("x64_ra: no register for a temporary") }
+          let mut spilled = segment
+          spilled.spillFrom = segment.start
+          self.segments.set(u32.toUsize(index), spilled)
+          self.storedAtDef.set(u32.toUsize(self.units.get(u32.toUsize(segment.unit)).value), true)
+          self.spills = self.spills + 1
+          self.spillTogether(pair, segment.start, &mut active)
+          o = o + 1
+          continue
+        }
+        let mut evicted = self.segments.get(u32.toUsize(victim))
+        chosen = evicted.reg
+        evicted.spillFrom = segment.start
+        self.segments.set(u32.toUsize(victim), evicted)
+        self.storedAtDef.set(u32.toUsize(self.units.get(u32.toUsize(evicted.unit)).value), true)
+        self.spills = self.spills + 1
+        let mut k: usize = 0
+        while k < active.length() { if active.get(k) == victim { drop active.remove(k) } else { k = k + 1 } }
+        let victimPair = self.sibling(victim)
+        self.spillTogether(victimPair, segment.start, &mut active)
+      }
+      let mut placed = segment
+      placed.reg = chosen
+      self.segments.set(u32.toUsize(index), placed)
+      if class == CLASS_GPR { self.gprsUsed = u32.bitOr(self.gprsUsed, u32.shiftLeft(1, u8.toU32(chosen))) }
+      else { self.xmmsUsed = u32.bitOr(self.xmmsUsed, u32.shiftLeft(1, u8.toU32(chosen))) }
+      run active.append(index)
+      o = o + 1
+    }
+  }
+  /// The segment of the other word of a `value` that covers the same positions as segment
+  /// `index`, or NONE.
+  fn sibling(self: &Self, index: u32) -> u32 {
+    let segment = self.segments.get(u32.toUsize(index))
+    if segment.unit == NONE { return NONE }
+    let unit = self.units.get(u32.toUsize(segment.unit))
+    if self.unitCount.get(u32.toUsize(unit.value)) != 2 { return NONE }
+    let other = self.units.get(u32.toUsize(self.firstUnit.get(u32.toUsize(unit.value)) + 1 - u8.toU32(unit.part)))
+    return other.firstSegment + (index - unit.firstSegment)
+  }
+  /// Sends segment `index` (NONE: nothing) to its home slot from `from`, when it is in a
+  /// register there: a `value`'s words go together.
+  fn spillTogether(self: &mut Self, index: u32, from: u32, active: &mut List<u32>) -> () {
+    if index == NONE { return () }
+    let mut segment = self.segments.get(u32.toUsize(index))
+    if segment.reg == NO_REG || segment.spillFrom <= from || segment.end < from { return () }
+    segment.spillFrom = from
+    self.segments.set(u32.toUsize(index), segment)
+    let mut k: usize = 0
+    while k < active.length() { if active.get(k) == index { drop active.remove(k) } else { k = k + 1 } }
+  }
+  fn classOfSegment(self: &Self, segment: &Segment) -> u8 {
+    if segment.unit == NONE { return CLASS_GPR }
+    return self.units.get(u32.toUsize(segment.unit)).class
+  }
+  /// Whether no active segment of `class` holds register `number`.
+  fn free(self: &Self, active: &List<u32>, class: u8, number: u8) -> bool {
+    let mut a: usize = 0
+    while a < active.length() {
+      let other = self.segments.get(u32.toUsize(active.get(a)))
+      if other.reg == number && self.classOfSegment(&other) == class { return false }
+      a = a + 1
+    }
+    return true
+  }
+  /// How much it costs to send `segment` to its home slot from `at`: its value's reads per
+  /// position it has left.
+  fn cost(self: &Self, weights: &List<u64>, segment: &Segment, at: u32) -> u64 {
+    let unit = self.units.get(u32.toUsize(segment.unit))
+    let left = u32.toU64(segment.end - at + 1)
+    return weights.get(u32.toUsize(unit.value)) * 1024 / left
+  }
+  /// Which parameter each edge argument feeds and which argument feeds each parameter
+  /// (the first edge that names them, in block order).
+  effect fn edgeHints(self: &mut Self, f: &Function) -> () ! OutOfMemoryError ? &mut Allocator {
+    let values = f.valueCount()
+    run self.feeds.appendRepeated(NONE, u32.toUsize(values))
+    run self.fedBy.appendRepeated(NONE, u32.toUsize(values))
+    run self.fedAt.appendRepeated(NONE, u32.toUsize(values))
+    let mut s: u32 = 0
+    while s < f.blockCount() {
+      let term = f.terminator(f.blocks.get(u32.toUsize(s)))
+      if term.edge != NONE {
+        let mut e: u32 = 0
+        while e < edgeCount(term.op) {
+          let edge = f.edge(term.edge + e)
+          let target = f.blocks.get(u32.toUsize(edge.target))
+          let mut g: u32 = 0
+          while g < edge.argCount {
+            let root = self.roots.get(u32.toUsize(f.edgeArg(edge, g)))
+            let parameter = f.paramAt(target, g)
+            if root != NONE {
+              if self.feeds.get(u32.toUsize(root)) == NONE { self.feeds.set(u32.toUsize(root), parameter) }
+              if self.fedBy.get(u32.toUsize(parameter)) == NONE { self.fedBy.set(u32.toUsize(parameter), root) self.fedAt.set(u32.toUsize(parameter), self.order.end(&f, s)) }
+            }
+            g = g + 1
+          }
+          e = e + 1
+        }
+      }
+      s = s + 1
+    }
+  }
+  /// The register `segment` would best take: after a hard safepoint, the one it had before;
+  /// for a unit's first segment, its instruction's hint (an operand's or a payload's
+  /// register), else the register of the parameter it feeds (an edge argument) or of the
+  /// argument that feeds it (a block parameter).
+  fn hintFor(self: &Self, f: &Function, needs: &List<Need>, segment: &Segment) -> u8 {
+    if segment.unit == NONE { return NO_REG }
+    let unit = self.units.get(u32.toUsize(segment.unit))
+    if segment.start != unit.start { return self.regOfUnitAt(unit.value, unit.part, segment.start - 1) }
+    let info = f.value(unit.value)
+    if info.def != NONE {
+      let need = needs.get(u32.toUsize(info.def))
+      let inst = f.inst(info.def)
+      if need.hint == HINT_A && unit.part == 0 {
+        let reg = self.regOfAt(inst.a, 0, segment.start - 1)
+        if reg != NO_REG { return reg }
+      }
+      if need.hint == HINT_PAYLOAD && unit.part == 0 {
+        let reg = self.regOfAt(inst.a, 1, segment.start - 1)
+        if reg != NO_REG { return reg }
+      }
+      let parameter = self.feeds.get(u32.toUsize(unit.value))
+      if parameter == NONE { return NO_REG }
+      return self.regOfAt(parameter, unit.part, self.starts.get(u32.toUsize(parameter)))
+    }
+    let arg = self.fedBy.get(u32.toUsize(unit.value))
+    if arg == NONE || self.unitsOf(arg) <= unit.part { return NO_REG }
+    return self.regOfAt(arg, unit.part, self.fedAt.get(u32.toUsize(unit.value)))
+  }
+  /// The register unit `part` of value v's root has at `at`, if it has been given one.
+  fn regOfAt(self: &Self, v: u32, part: u8, at: u32) -> u8 {
+    let root = self.roots.get(u32.toUsize(v))
+    if root == NONE || part >= self.unitCount.get(u32.toUsize(root)) { return NO_REG }
+    return self.regOfUnitAt(root, part, at)
+  }
+  fn regOfUnitAt(self: &Self, root: u32, part: u8, at: u32) -> u8 {
+    let unit = self.units.get(u32.toUsize(self.firstUnit.get(u32.toUsize(root)) + u8.toU32(part)))
+    let mut s = unit.firstSegment
+    while s < unit.firstSegment + unit.segments {
+      let segment = self.segments.get(u32.toUsize(s))
+      if segment.start <= at && at <= segment.end {
+        if segment.reg != NO_REG && at < segment.spillFrom { return segment.reg }
+        return NO_REG
+      }
+      s = s + 1
+    }
+    return NO_REG
+  }
+
+  /// Home slots: one per value that is ever in memory (stored at its definition) or lives
+  /// across a soft safepoint (its slow path stores it there); 8 bytes per word, a `value`'s
+  /// two words 16-byte aligned.
+  effect fn layHomes(self: &mut Self, f: &Function, needs: &List<Need>, homeBase: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    let values = f.valueCount()
+    let mut wanted = List<bool>.make()
+    run wanted.appendRepeated(false, u32.toUsize(values))
+    let mut v: u32 = 0
+    while v < values { if self.storedAtDef.get(u32.toUsize(v)) { wanted.set(u32.toUsize(v), true) } v = v + 1 }
+    let mut i: u32 = 0
+    while i < usize.toU32(needs.length()) {
+      if needs.get(u32.toUsize(i)).safepoint != SAFEPOINT_NONE {
+        let across = run self.liveAcross(self.order.pos(i))
+        let mut k: usize = 0
+        while k < across.length() { wanted.set(u32.toUsize(across.get(k)), true) k = k + 1 }
+      }
+      i = i + 1
+    }
+    run self.homes.appendRepeated(NONE, u32.toUsize(values))
+    let mut at = homeBase
+    // Pairs first, 16-byte aligned, then single words.
+    let mut pass: u8 = 2
+    while pass > 0 {
+      if pass == 2 { at = (at + 15) / 16 * 16 }
+      v = 0
+      while v < values {
+        if wanted.get(u32.toUsize(v)) && self.unitCount.get(u32.toUsize(v)) == pass {
+          self.homes.set(u32.toUsize(v), at)
+          at = at + u8.toU32(pass) * 8
+        }
+        v = v + 1
+      }
+      pass = pass - 1
+    }
+    self.homeBytes = at - homeBase
+  }
+
+  // ---- what the templates read ----
+
+  /// The values with units live across a safepoint at position `at` (2i + 2): defined
+  /// before it and read at or after it.
+  pub effect fn liveAcross(self: &Self, at: u32) -> List<u32> ! OutOfMemoryError ? &mut Allocator {
+    let mut across = List<u32>.make()
+    let mut v: usize = 0
+    while v < self.starts.length() {
+      let start = self.starts.get(v)
+      if start != NONE && self.roots.get(v) == usize.toU32(v) && start < at && self.ends.get(v) >= at { run across.append(usize.toU32(v)) }
+      v = v + 1
+    }
+    return move across
+  }
+  /// How many units value v's root has (0 for a constant or a cell).
+  pub fn unitsOf(self: &Self, v: u32) -> u8 {
+    let root = self.roots.get(u32.toUsize(v))
+    if root == NONE { return 0 }
+    return self.unitCount.get(u32.toUsize(root))
+  }
+  /// The place of unit `part` of value v's root at position `at`: its register, or its home
+  /// slot from where its segment spilled.
+  pub fn wordAt(self: &Self, v: u32, part: u8, at: u32) -> Word {
+    let root = self.roots.get(u32.toUsize(v))
+    let unit = self.units.get(u32.toUsize(self.firstUnit.get(u32.toUsize(root)) + u8.toU32(part)))
+    let mut s = unit.firstSegment
+    while s < unit.firstSegment + unit.segments {
+      let segment = self.segments.get(u32.toUsize(s))
+      if segment.start <= at && at <= segment.end {
+        if segment.reg != NO_REG && at < segment.spillFrom { return registerWord(unit.class, segment.reg) }
+        return self.homeWord(root, part)
+      }
+      s = s + 1
+    }
+    // Outside its interval (a value whose last read is earlier): its home if it has one,
+    // else the register of its last segment, which still holds it.
+    let home = self.homes.get(u32.toUsize(root))
+    if home != NONE { return self.homeWord(root, part) }
+    let last = self.segments.get(u32.toUsize(unit.firstSegment + unit.segments - 1))
+    return registerWord(unit.class, last.reg)
+  }
+  /// The home slot word of unit `part` of value v's root (it must have one).
+  pub fn homeWord(self: &Self, v: u32, part: u8) -> Word {
+    let root = self.roots.get(u32.toUsize(v))
+    let home = self.homes.get(u32.toUsize(root))
+    if home == NONE { Intrinsic.trap("x64_ra: a value without a home slot") }
+    return Word.stack(u32.wrappingToI32(home + u8.toU32(part) * 8))
+  }
+  /// Value v's root's home slot (bytes from rsp), or NONE.
+  pub fn homeOf(self: &Self, v: u32) -> u32 {
+    let root = self.roots.get(u32.toUsize(v))
+    if root == NONE { return NONE }
+    return self.homes.get(u32.toUsize(root))
+  }
+  /// Temporary k of instruction `inst`.
+  pub fn temp(self: &Self, inst: u32, k: u8) -> Reg {
+    let segment = self.segments.get(u32.toUsize(self.tempFirst.get(u32.toUsize(inst)) + u8.toU32(k)))
+    return x64_moves.gprOf(segment.reg)
+  }
+  /// Whether value v (a root) is live where block b starts, as far as its interval tells:
+  /// defined before it and read at or after it. An edge into b moves such a value when its
+  /// place differs at the two ends.
+  pub fn coversStart(self: &Self, f: &Function, b: u32, v: u32) -> bool {
+    let start = self.starts.get(u32.toUsize(v))
+    let at = self.order.start(&f, b)
+    return start != NONE && self.roots.get(u32.toUsize(v)) == v && start < at && self.ends.get(u32.toUsize(v)) >= at
+  }
+  /// The segment starts of value v's root after a hard safepoint (where the code reloads it
+  /// from its home slot into a register), as positions; and whether such a segment has a
+  /// register there.
+  pub fn reloadsAt(self: &Self, v: u32, at: u32) -> bool {
+    let root = self.roots.get(u32.toUsize(v))
+    if root == NONE || root != v { return false }
+    let first = self.firstUnit.get(u32.toUsize(root))
+    let mut part: u32 = 0
+    while part < u8.toU32(self.unitCount.get(u32.toUsize(root))) {
+      let unit = self.units.get(u32.toUsize(first + part))
+      let mut s = unit.firstSegment + 1
+      while s < unit.firstSegment + unit.segments {
+        let segment = self.segments.get(u32.toUsize(s))
+        if segment.start == at && segment.reg != NO_REG && segment.spillFrom > at { return true }
+        s = s + 1
+      }
+      part = part + 1
+    }
+    return false
+  }
+
+  /// The golden text form (step 1 design 6.5): per value with units its places and interval
+  /// and home, `v7 i32: rbx [12, 40] home 48` (a spilled piece prints `rbx/home@30`, a
+  /// segment after a call `| r14 [41, 60]`), then the home area's size and the registers
+  /// used, then per safepoint what lives across it and what its map names (`sp @61 soft live
+  /// [value v3 home 32, i32 v5 home 40] map [value v3]`) and
+  /// per exit the place of each slot at the exit (`e5 @20 [i32 v12 r14, value v3 rax:rdx]`).
+  pub effect fn print(self: &Self, f: &Function, needs: &List<Need>, out: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut v: u32 = 0
+    while v < f.valueCount() {
+      if self.roots.get(u32.toUsize(v)) == v {
+        run out.append(118) run ssa.number(&mut out, v) run out.append(32)
+        run out.appendSlice(typeName(f.value(v).ty)) run out.appendSlice(b":")
+        let first = self.firstUnit.get(u32.toUsize(v))
+        let unit0 = self.units.get(u32.toUsize(first))
+        let mut s: u32 = 0
+        while s < unit0.segments {
+          if s > 0 { run out.appendSlice(b" |") }
+          run out.append(32)
+          let mut part: u32 = 0
+          while part < u8.toU32(self.unitCount.get(u32.toUsize(v))) {
+            if part > 0 { run out.append(58) }
+            let unit = self.units.get(u32.toUsize(first + part))
+            let segment = self.segments.get(u32.toUsize(unit.firstSegment + s))
+            run self.printSegment(&segment, unit.class, &mut out)
+            part = part + 1
+          }
+          let segment = self.segments.get(u32.toUsize(unit0.firstSegment + s))
+          run out.appendSlice(b" [") run ssa.number(&mut out, segment.start) run out.appendSlice(b", ") run ssa.number(&mut out, segment.end) run out.append(93)
+          s = s + 1
+        }
+        let home = self.homes.get(u32.toUsize(v))
+        if home != NONE { run out.appendSlice(b" home ") run ssa.number(&mut out, home) }
+        run out.append(10)
+      }
+      v = v + 1
+    }
+    run out.appendSlice(b"homes ") run ssa.number(&mut out, self.homeBytes)
+    run out.appendSlice(b" spills ") run ssa.number(&mut out, self.spills)
+    run out.appendSlice(b" gprs") run registerList(self.gprsUsed, true, &mut out)
+    run out.appendSlice(b" xmms") run registerList(self.xmmsUsed, false, &mut out)
+    run out.append(10)
+    let mut i: u32 = 0
+    while i < usize.toU32(f.insts.length()) {
+      let need = needs.get(u32.toUsize(i))
+      if need.safepoint != SAFEPOINT_NONE {
+        run out.appendSlice(b"sp @") run ssa.number(&mut out, self.order.pos(i))
+        if need.safepoint == SAFEPOINT_HARD { run out.appendSlice(b" hard live [") } else { run out.appendSlice(b" soft live [") }
+        let across = run self.liveAcross(self.order.pos(i))
+        let mut k: usize = 0
+        while k < across.length() {
+          let w = across.get(k)
+          if k > 0 { run out.appendSlice(b", ") }
+          run out.appendSlice(typeName(f.value(w).ty)) run out.appendSlice(b" v") run ssa.number(&mut out, w)
+          run out.appendSlice(b" home ") run ssa.number(&mut out, self.homes.get(u32.toUsize(w)))
+          k = k + 1
+        }
+        // The map names what the frame holds without a count: refs, optrefs, values.
+        run out.appendSlice(b"] map [")
+        let mut named = false
+        k = 0
+        while k < across.length() {
+          let w = across.get(k)
+          let ty = f.value(w).ty
+          if ty == Type.Ref || ty == Type.OptRef || ty == Type.Value {
+            if named { run out.appendSlice(b", ") }
+            run out.appendSlice(typeName(ty)) run out.appendSlice(b" v") run ssa.number(&mut out, w)
+            named = true
+          }
+          k = k + 1
+        }
+        run out.appendSlice(b"]\n")
+      }
+      let inst = f.inst(i)
+      if inst.exit != NONE {
+        run out.append(101) run ssa.number(&mut out, inst.exit) run out.appendSlice(b" @") run ssa.number(&mut out, exitRead(&self.order, i, need)) run out.appendSlice(b" [")
+        let exit = f.exit(inst.exit)
+        let mut s: u32 = 0
+        while s < f.slotCount(exit) {
+          if s > 0 { run out.appendSlice(b", ") }
+          let slot = f.slot(exit, s)
+          run out.appendSlice(typeName(f.value(slot.value).ty)) run out.appendSlice(b" v") run ssa.number(&mut out, slot.value) run out.append(32)
+          run self.printPlace(slot.value, exitRead(&self.order, i, need), need.safepoint != SAFEPOINT_NONE, &mut out)
+          s = s + 1
+        }
+        run out.appendSlice(b"]\n")
+      }
+      i = i + 1
+    }
+  }
+  effect fn printSegment(self: &Self, segment: &Segment, class: u8, out: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+    if segment.reg == NO_REG { run out.appendSlice(b"home") return () }
+    run out.appendSlice(registerName(class, segment.reg))
+    if segment.spillFrom != NONE { run out.appendSlice(b"/home@") run ssa.number(&mut out, segment.spillFrom) }
+  }
+  /// The place of value v at position `at` as an exit names it (`atSafepoint`: its home).
+  effect fn printPlace(self: &Self, v: u32, at: u32, atSafepoint: bool, out: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let shape = self.shapes.get(u32.toUsize(v))
+    if shape == SHAPE_CONSTANT { run out.appendSlice(b"const") return () }
+    if shape == SHAPE_CELL { run out.appendSlice(b"cell") return () }
+    let root = self.roots.get(u32.toUsize(v))
+    if shape == SHAPE_BOX { run out.appendSlice(b"box ") if root == NONE { run out.appendSlice(b"const") return () } }
+    let mut part: u8 = 0
+    while part < self.unitCount.get(u32.toUsize(root)) {
+      if part > 0 { run out.append(58) }
+      let unit = self.units.get(u32.toUsize(self.firstUnit.get(u32.toUsize(root)) + u8.toU32(part)))
+      let mut word = self.wordAt(root, part, at)
+      if atSafepoint { word = self.homeWord(root, part) }
+      if word.kind == x64_moves.WORD_STACK { run out.appendSlice(b"home ") run ssa.number(&mut out, i32.wrappingToU32(word.disp)) }
+      else { run out.appendSlice(registerName(unit.class, word.reg)) }
+      part = part + 1
+    }
+  }
+}
+
+fn registerWord(class: u8, reg: u8) -> Word {
+  if class == CLASS_XMM { return Word.xmm(x64_moves.xmmOf(reg)) }
+  return Word.gpr(x64_moves.gprOf(reg))
+}
+
+/// Whether instruction `inst` reads value `v`'s root as an operand.
+fn readBy(f: &Function, roots: &List<u32>, inst: u32, v: u32) -> bool {
+  let at = f.inst(inst)
+  if readsA(at.op) && at.a != NONE && roots.get(u32.toUsize(at.a)) == v { return true }
+  if readsB(at.op) && at.b != NONE && roots.get(u32.toUsize(at.b)) == v { return true }
+  if readsK(at.op) && roots.get(u32.toUsize(i32.wrappingToU32(at.k))) == v { return true }
+  return false
+}
+/// Whether an instruction blocks general register `number` somewhere in [start, end]:
+/// `blocks` holds the instructions that block a register, each followed by its position.
+fn blockedIn(needs: &List<Need>, blocks: &List<u32>, class: u8, number: u8, start: u32, end: u32) -> bool {
+  if class != CLASS_GPR { return false }
+  let mut b: usize = 0
+  while b < blocks.length() {
+    let inst = blocks.get(b)
+    let at = blocks.get(b + 1)
+    b = b + 1
+    if at <= end && at + 1 >= start && (u16.toU32(needs.get(u32.toUsize(inst)).blocked) & u32.shiftLeft(1, u8.toU32(number))) != 0 { return true }
+    b = b + 1
+  }
+  return false
+}
+/// Sorts segment indices by start (insertion sort over runs that are mostly in order).
+effect fn sortByStart(order: &mut List<u32>, segments: &List<Segment>) -> () ! OutOfMemoryError ? &mut Allocator {
+  // Merge sort: the unit segments come in value order, the temporaries in instruction order.
+  let n = order.length()
+  let mut scratch = List<u32>.make()
+  run scratch.appendRepeated(0, n)
+  let mut width: usize = 1
+  while width < n {
+    let mut low: usize = 0
+    while low < n {
+      let mut middle = low + width
+      if middle > n { middle = n }
+      let mut high = low + 2 * width
+      if high > n { high = n }
+      let mut a = low
+      let mut b = middle
+      let mut k = low
+      while k < high {
+        if a < middle && (b >= high || segments.get(u32.toUsize(order.get(a))).start <= segments.get(u32.toUsize(order.get(b))).start) {
+          scratch.set(k, order.get(a)) a = a + 1
+        } else { scratch.set(k, order.get(b)) b = b + 1 }
+        k = k + 1
+      }
+      low = high
+    }
+    let mut c: usize = 0
+    while c < n { order.set(c, scratch.get(c)) c = c + 1 }
+    width = width * 2
+  }
+}
+
+pub fn typeName(ty: Type) -> &'static [u8] {
+  if ty == Type.I32 { return b"i32" }
+  if ty == Type.Bool { return b"bool" }
+  if ty == Type.F64 { return b"f64" }
+  if ty == Type.Ref { return b"ref" }
+  if ty == Type.OptRef { return b"optref" }
+  return b"value"
+}
+pub fn registerName(class: u8, number: u8) -> &'static [u8] {
+  if class == CLASS_XMM {
+    let names: [&'static [u8]; 16] = [b"xmm0", b"xmm1", b"xmm2", b"xmm3", b"xmm4", b"xmm5", b"xmm6", b"xmm7", b"xmm8", b"xmm9", b"xmm10", b"xmm11", b"xmm12", b"xmm13", b"xmm14", b"xmm15"]
+    return names[u8.toUsize(number)]
+  }
+  let names: [&'static [u8]; 16] = [b"rax", b"rcx", b"rdx", b"rbx", b"rsp", b"rbp", b"rsi", b"rdi", b"r8", b"r9", b"r10", b"r11", b"r12", b"r13", b"r14", b"r15"]
+  return names[u8.toUsize(number)]
+}
+effect fn registerList(mask: u32, gprs: bool, out: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut n: u32 = 0
+  while n < 16 {
+    if u32.bitAnd(u32.shiftRight(mask, n), 1) != 0 {
+      run out.append(32)
+      if gprs { run out.appendSlice(registerName(CLASS_GPR, u32.wrappingToU8(n))) } else { run out.appendSlice(registerName(CLASS_XMM, u32.wrappingToU8(n))) }
+    }
+    n = n + 1
+  }
+}

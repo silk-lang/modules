@@ -33,7 +33,8 @@ import x64_lower { Lowered, Refusal }
 import x64_lower as lower
 import ssa_input { inputOf }
 import ssa { KnownShapes, TARGET_EXACT, TARGET_KNOWN, TARGET_FLAGS, KNOWN_SYMBOLS }
-import jit_helpers { CompiledEnv, heldScanAddress }
+import jit_helpers { CompiledEnv }
+import x64_safepoints { heldScanAddress }
 import silkjs.js_gc as gc
 import jit_cost { Cost, now }
 import baseline
@@ -43,6 +44,9 @@ import baseline_env
 import silkjs.js_baseline as engineBaseline
 import silkjs.js_baseline { BaselineFrame }
 import x64_frame { FramePlan }
+import x64_opt
+import link
+import link { Binding, LinkTable }
 import x64_frame_exit { jitFrameExit }
 import x64_frame_exit as leaving
 
@@ -84,7 +88,13 @@ pub struct Options {
   /// optimized code on the same frame (docs/jit/optimizer.md).
   pub optimize: bool,
   /// --jit-opt=N: the entries baseline code runs before the function is optimized.
-  pub optimizeEntries: u32
+  pub optimizeEntries: u32,
+  /// --jit-opt-stress=N: in register-backend code every Nth guard fails (x64_opt.stress);
+  /// 0 off.
+  pub stress: u32,
+  /// --jit-reconcile-every-safepoint: register-backend code has the engine reconcile at
+  /// every safepoint, and every poll takes its slow path (contract 7).
+  pub reconcile: bool
 }
 /// The default of Options.optimizeEntries: enough runs for the site caches the optimizer
 /// reads to have settled.
@@ -96,7 +106,7 @@ pub const OPTIMIZE_ENTRIES: u32 = 500
 pub const BASELINE_ENTRIES: u32 = 100
 impl Options {
   pub fn make() -> Self {
-    return Self { enabled: false, threshold: 0, stats: false, dump: false, passes: 4294967295, inlining: true, optimize: false, optimizeEntries: OPTIMIZE_ENTRIES }
+    return Self { enabled: false, threshold: 0, stats: false, dump: false, passes: 4294967295, inlining: true, optimize: false, optimizeEntries: OPTIMIZE_ENTRIES, stress: 0, reconcile: false }
   }
 }
 
@@ -195,6 +205,10 @@ pub struct Jit {
   /// Functions given back to their baseline code for leaving too often.
   pub optimizeBacked: u64,
   pub optimized: u64,
+  /// Of `optimized`, the functions the register backend lowered (x64_opt) and the slot
+  /// backend lowered (x64_backend), during step 1's transition (x64_lower).
+  pub optimizedRegister: u64,
+  pub optimizedSlots: u64,
   pub optimizeRefused: u64,
   pub optimizedBytes: u64
 }
@@ -216,7 +230,7 @@ impl Jit {
       reported: 0, failed: 0, compileNanoseconds: 0, cost: Cost.make(),
       baselineTable: move baselineTable, baselineEnv: move baselineEnv, baselineSettings: Option<BaselineSettings>.none(), baselineReady: false, baselineSymbols: List<usize>.make(),
       baselineCompiled: 0, baselineRefused: 0, baselineBytes: 0, baselineUncovered: 0,
-      baselineInfo: List<BaselineInfo>.make(), leftAt: List<u64>.make(), leftSeen: List<u32>.make(), leftHow: List<u8>.make(), arrayNatives: List<usize>.make(), optimizeBacked: 0, optimized: 0, optimizeRefused: 0, optimizedBytes: 0 }
+      baselineInfo: List<BaselineInfo>.make(), leftAt: List<u64>.make(), leftSeen: List<u32>.make(), leftHow: List<u8>.make(), arrayNatives: List<usize>.make(), optimizeBacked: 0, optimized: 0, optimizedRegister: 0, optimizedSlots: 0, optimizeRefused: 0, optimizedBytes: 0 }
   }
   /// The runtime setup callback (QjsOptions.runtimeSetup) and its data word for self.
   pub fn setupAddress() -> *const u8 {
@@ -259,6 +273,8 @@ impl Jit {
     run line.appendSlice(b" baseline-steps-ended ") run decimal(&mut line, self.baselineEnv.get(0).stepsEnded)
     run line.appendSlice(b" baseline-resumes ") run decimal(&mut line, self.baselineEnv.get(0).resumes)
     run line.appendSlice(b" optimized ") run decimal(&mut line, self.optimized)
+    run line.appendSlice(b" optimized-register ") run decimal(&mut line, self.optimizedRegister)
+    run line.appendSlice(b" optimized-slots ") run decimal(&mut line, self.optimizedSlots)
     run line.appendSlice(b" optimize-refused ") run decimal(&mut line, self.optimizeRefused)
     run line.appendSlice(b" optimized-bytes ") run decimal(&mut line, self.optimizedBytes)
     run line.appendSlice(b" optimize-backed ") run decimal(&mut line, self.optimizeBacked)
@@ -333,6 +349,7 @@ pub unsafe fn attach(jit: &mut Jit, rt: *mut HeapHeader) -> () {
   unsafe inline.setKept(rt, unsafe Intrinsic.pointerRequalify<?[*]mut ValueBits, ?*mut ValueBits>(kept), KEPT_CAPACITY)
   let mut baselineEnv = BaselineEnv.make()
   baselineEnv.runtime = rt
+  baselineEnv.stress = u32.toU64(jit.options.stress)
   if jit.options.optimize {
     let recorded = unsafe jit.siteShapes.storage()
     unsafe inline.setSiteShapes(rt, unsafe Intrinsic.pointerRequalify<?[*]mut SiteShapes, ?*mut SiteShapes>(recorded), jit.siteShapes.length())
@@ -735,7 +752,12 @@ unsafe effect fn compileOptimized(jit: &mut Jit, bytecode: *mut HeapHeader) -> (
     }
     which = which + 1
   }
-  let lowered = run Effect.result(unsafe lower.lowerOnFrame(&function, &sites, move targets, move read, FramePlan.of(settings.frame, &shape), arrayAtoms[0], arrayAtoms[1], &mut cost))
+  // What the register backend's code jumps to: the shared prologue and leave stubs and the
+  // function's baseline code (its link table names each).
+  let addresses = x64_opt.Addresses { prologue: jit.baselineSymbols.get(u32.toUsize(baseline.STUB_PROLOGUE)), leave: jit.baselineSymbols.get(u32.toUsize(baseline.STUB_LEAVE)),
+    moved: info.entry + u32.toUsize(info.moved), finish: info.entry + u32.toUsize(info.finish), entry: info.entry, construct: Pointer.address<u8>(info.construct) }
+  let register = lower.Register { addresses: addresses, stress: jit.options.stress, reconcile: jit.options.reconcile }
+  let lowered = run Effect.result(unsafe lower.lowerOnFrame(&function, &sites, move targets, move read, FramePlan.of(settings.frame, &shape), arrayAtoms[0], arrayAtoms[1], register, &mut cost))
   jit.cost.add(&cost)
   if jit.options.dump { run dumpCost(b"jit: cost optimized", &cost) }
   drop function
@@ -804,8 +826,12 @@ unsafe effect fn compileOptimized(jit: &mut Jit, bytecode: *mut HeapHeader) -> (
     inlinedSites = inlined.length()
   }
   let mut construct: u32 = 0
+  let mut registers = false
+  let mut table = LinkTable.make()
+  let mut binding = Binding.make()
   let mut code = match move result {
     Lowered.Code { value, construct: at, .. } => { construct = at move value }
+    Lowered.Linked { value, construct: at, table: named, binding: bound } => { construct = at registers = true table = move named binding = move bound move value }
     Lowered.Refused { reason } => {
       jit.optimizeRefused = jit.optimizeRefused + 1
       if jit.options.dump { run sayRefusal(&reason) }
@@ -814,9 +840,12 @@ unsafe effect fn compileOptimized(jit: &mut Jit, bytecode: *mut HeapHeader) -> (
   }
   if jit.options.dump { run dumpMachine(&code) }
   let block = match &mut jit.memory {
-    Option<CodeMemory>.Some { value } => run publish(&mut value, &mut code, symbols.asSlice())
+    Option<CodeMemory>.Some { value } => {
+      if registers { run link.place(&mut value, &mut code, &table, &binding) } else { run publish(&mut value, &mut code, symbols.asSlice()) }
+    }
     Option<CodeMemory>.None => { return () }
   }
+  if registers { jit.optimizedRegister = jit.optimizedRegister + 1 } else { jit.optimizedSlots = jit.optimizedSlots + 1 }
   let entry = block.entry()
   run jit.blocks.append(move block)
   // Constructs run the code too, through its own construct entry.

@@ -200,7 +200,7 @@ FLAVORS = ["plain", "loop", "branch", "closure", "closures", "writes", "writes",
             "calls", "calls", "fields", "elements", "globals", "method", "literals", "operators", "classes", "tests", "shuffles", "instanceof",
             "protos", "protos", "protos", "tries", "tries", "tdz", "frames", "frames",
             "lazyargs", "lazyargs", "equality", "iteration", "iteration", "iteration",
-            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites", "deadlocals"]
+            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites", "deadlocals", "constglobals"]
 
 # Each area of the generator: a pattern that marks a program exercising it, and a source
 # rewrite that stands in for a miscompile there. The self-test runs the rewrite as a broken
@@ -672,6 +672,23 @@ class Generator:
                     f"{decl} w = {self.integer()}; var n = b; if (n > 9) n = {self.pick([2, 9])}; "
                     f"for ({decl} i = 0; i < {bound}; i = i + 1) {{ x = {work}; z = {mix}; {extra}x = {dead}; }} "
                     f"return {result};")
+        if flavor == "constglobals":
+            # Globals holding Ints that a hot inlined method reads, which the optimizer takes for
+            # constants under a code dependency (step 1 design 3.7, F1), rewritten once the
+            # function has run hot: by a callee between two reads, by the function's own store,
+            # through the global object, or by a redefinition. The reads after the change must
+            # see it at once (the test after the call) and later entries too (the invalidation).
+            k = f"__C{self.functions}"
+            change = self.pick([f"{k}set({self.integer()})", f"({k}m = {self.pick([1, 3, 15])})",
+                                f"(globalThis.{k}n = {self.integer()})",
+                                f"Object.defineProperty(globalThis, '{k}n', {{ value: {self.pick([4, 9])}, writable: true }}).x"])
+            when = self.pick([25, 60, 400, 900])
+            at = self.pick([0, 1, 3])
+            n = self.pick([3, 8, 20])
+            return (f"var t = 0; {k}c = {k}c + 1; "
+                    f"for (var i = 0; i < {n}; i++) {{ t = (t + {k}o.get(i)) | 0; "
+                    f"if ({k}c === {when} && i === {at}) {{ t = (t + __clamp({change})) | 0; t = (t + {k}o.get(i) + {k}o.top()) | 0; }} }} "
+                    f"return [t, {k}o.top(), {k}n, {k}m];")
         raise ValueError(flavor)
 
     def function(self) -> str:
@@ -706,6 +723,15 @@ class Generator:
                        f"function {k}at() {{ return arguments[2]; }} "
                        f"function {k}nm() {{ return {k}o.m(1, arguments); }} "
                        f"function {k}th() {{ return {k}r.apply(this, arguments); }}")
+            return f"{helpers} function {name}(a, b) {{ {body} }}"
+        if flavor == "constglobals":
+            k = f"__C{self.functions - 1}"
+            helpers = (f"var {k}n = {self.integer()}; var {k}m = {self.pick([3, 7, 255])}; var {k}c = 0; "
+                       f"function {k}P(v) {{ this.v = v; }} "
+                       f"{k}P.prototype.get = function (u) {{ return ((u & {k}m) + {k}n + this.v) | 0; }}; "
+                       f"{k}P.prototype.top = function () {{ return {k}n; }}; "
+                       f"var {k}o = new {k}P({self.pick([0, 1, 5])}); "
+                       f"function {k}set(x) {{ {k}n = x; return x; }}")
             return f"{helpers} function {name}(a, b) {{ {body} }}"
         if flavor == "classes":
             klass = (f"var __K{self.functions - 1} = class {{ #p; constructor(v) {{ this.#p = __clamp(v); }} get() {{ return this.#p; }} "

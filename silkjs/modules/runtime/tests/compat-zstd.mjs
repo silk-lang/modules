@@ -303,10 +303,10 @@ export function register(file, cases, directory) {
   // The optimal parser at level 22 takes seconds on these inputs.
   const add = (name, source) => { file(name + '.cjs', source); cases.push({ name, args: [join(directory, name + '.cjs')], timeout: 300000 }); };
   const allLevels = '[-131072, -1000, -50, -7, -5, -3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]';
-  add('zstd-levels-small', levels.replace('SMALL_LEVELS', allLevels).replace('[LEVELS]', '[1]'));
-  add('zstd-levels-fast', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[-131072, -5, -1, 1, 2, 3, 4]'));
-  add('zstd-levels-lazy', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]').replace(', w1m: words(1100000, 10)', ''));
-  add('zstd-levels-optimal', levels.replace('SMALL_LEVELS', '[]').replace('[LEVELS]', '[16, 17, 18, 19, 20, 21, 22]').replace(', w1m: words(1100000, 10)', ''));
+  add('zstd-levels-small', levels.replaceAll('SMALL_LEVELS', allLevels).replace('[LEVELS]', '[1]'));
+  add('zstd-levels-fast', levels.replaceAll('SMALL_LEVELS', '[]').replace('[LEVELS]', '[-131072, -5, -1, 1, 2, 3, 4]'));
+  add('zstd-levels-lazy', levels.replaceAll('SMALL_LEVELS', '[]').replace('[LEVELS]', '[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]').replace(', w1m: words(1100000, 10)', ''));
+  add('zstd-levels-optimal', levels.replaceAll('SMALL_LEVELS', '[]').replace('[LEVELS]', '[16, 17, 18, 19, 20, 21, 22]').replace(', w1m: words(1100000, 10)', ''));
   add('zstd-round-trips-a', roundTrips.replace('SEED', '71'));
   add('zstd-round-trips-b', roundTrips.replace('SEED', '72'));
   add('zstd-parameters', parameters);

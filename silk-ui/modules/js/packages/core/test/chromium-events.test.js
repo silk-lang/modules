@@ -216,7 +216,7 @@ test("Silk UI native JsHost + UiTree emits the exact same keyboard, checkbox, an
   }
   const silkRun = spawnSync(
     silk,
-    ["test", "--package", "ui-js-tests", "--filter", "keyboardEventsMatchChromium", "--no-cache"],
+    ["test", "--package", "ui-js-tests", "--filter", "keyboardEventsAndPassiveDefaultsMatchChromium", "--no-cache"],
     {
       cwd: silkUiRoot,
       env,

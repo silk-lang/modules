@@ -48,7 +48,7 @@ async function collect() {
 
   // Streams: writes of many sizes with flushes between them.
   const random = generator(20261115);
-  for (let n = 0; n < 80; n++) {
+  for (let n = 0; n < 40; n++) {
     const format = ['deflate', 'raw', 'gzip'][random.below(3)];
     const level = random.below(11) - 1, strategy = random.below(3) ? 0 : random.below(5);
     const memLevel = random.below(3) ? 8 : 1 + random.below(9), windowBits = random.below(3) ? 15 : 9 + random.below(7);

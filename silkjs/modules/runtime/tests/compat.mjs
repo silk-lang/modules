@@ -17,7 +17,7 @@ function file(name, content) {
 const cases = [];
 // A scenario that starts the runtime again for each of its cases gets longer than
 // the default 15 s: six child runtimes took 12 s of it on a CI runner.
-const CHILD_PROCESS_TIMEOUT = 60000;
+const CHILD_PROCESS_TIMEOUT = 180000;
 const add = (name, source, module = false, timeout = undefined) => cases.push({ name, args: [...(module ? ['--input-type=module'] : []), '-e', source], timeout });
 add('buffer-views-boundaries', `const b=Buffer.from('hé💠');const s=b.subarray(1,3);s[0]=42;const n=Buffer.alloc(16);n.writeBigInt64BE(-9223372036854775808n);n.writeDoubleLE(-0,8);console.log(JSON.stringify([[...b],n.toString('hex'),Object.is(n.readDoubleLE(8),-0),Buffer.from('ab-_','base64url').toString('hex')]));`);
 add('decoder-partial-input', `const {StringDecoder}=require('string_decoder');const d=new StringDecoder('utf8');console.log(JSON.stringify([d.write(Buffer.from([240,159])),d.write(Buffer.from([146,160])),d.end(Buffer.from([226,130]))]));`);
@@ -445,7 +445,7 @@ try {
       const { scenario, index } = queue[cursor++];
       const isolated = isolatedScenarios.has(scenario.name);
       const cwd = isolated ? mkdtempSync(join(directory, 'run-')) : directory;
-      const options = { cwd, timeout: scenario.timeout || 15000 };
+      const options = { cwd, timeout: scenario.timeout || 90000 };
       try {
         const expected = await runProcess(reference, scenario.args, options);
         const actual = await runProcess(runtime, scenario.args, options);

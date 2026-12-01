@@ -14,7 +14,7 @@ def measurements(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('screen', 'llvm', 'llvm-browser', 'compiler'):
+    for key in ('screen', 'llvm', 'llvm-browser', 'compiler', 'native-corpus'):
         parser.add_argument('--' + key, type=Path, required=True)
     opt = parser.parse_args()
     study = Path(__file__).resolve().parents[2]
@@ -35,7 +35,8 @@ def main():
             raise ValueError(f'{name} artifact or compiler differs from its check run')
         expected = {w['id']: w['expected'] for w in workloads if w['module'] == name + '.wasm'}
         if name in freeze['diagnostics']:
-            expected = {'diagnostic/' + name: observation['cases']['diagnostic/' + name]['expected']}
+            outcome = json.loads((opt.native_corpus / name / 'outcome.json').read_text())
+            expected = {'diagnostic/' + name: outcome['expected']['exitCode']}
         if expected != {k: v['expected'] for k, v in observation['cases'].items()}:
             raise ValueError(f'{name} incomplete workload checks')
         if any(set(v['engines']) != {'v8-opt', 'wasmtime'} for v in observation['cases'].values()):

@@ -93,12 +93,13 @@ def main():
             original = opt.kernels/module/(arm+'.wasm') if module in diagnostic else getattr(opt,arm)/(module+'.wasm')
             named_dir = opt.named if is_direct else opt.llvm_named
             named_path = named_dir/module/(arm+'.wasm')
+            imports = helpers['function_imports'](original)
             core, _ = sections(original)
             named_core, names = sections(named_path)
             matched = named_core == core
             raw = original.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
-            summary = dict(sha256=digest, coreSha256=core, namedCoreSha256=named_core,
+            summary = dict(functionImports=imports, sha256=digest, coreSha256=core, namedCoreSha256=named_core,
                            verifiedNames=matched, rawBytes=len(raw), gzip9Bytes=len(gzip.compress(raw, 9, mtime=0)))
             evidence[module][arm] = summary
             hot, rows = set(), []
@@ -112,7 +113,7 @@ def main():
                     if mode == 'fuel':
                         out[mode] = profile['fuel']
                         continue
-                    total, counts = self_samples(profile, mode)
+                    total, counts = self_samples(profile, mode, imports)
                     top = []
                     for idx, n in counts.most_common(5):
                         row = dict(index=idx, samples=n)

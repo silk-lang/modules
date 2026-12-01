@@ -55,7 +55,30 @@ def sections(path):
     return core.hexdigest(), names
 
 
-def self_samples(profile, mode):
+def function_imports(path):
+    """Count function imports in a frozen WASI command. Refuse other import descriptors."""
+    data = path.read_bytes()
+    pos = 8
+    while pos < len(data):
+        kind = data[pos]
+        size, pos = leb(data, pos + 1)
+        end = pos + size
+        if kind == 2:
+            count, pos = leb(data, pos)
+            for _ in range(count):
+                _, pos = string(data, pos)
+                _, pos = string(data, pos)
+                if data[pos] != 0:
+                    raise ValueError('expected only function imports in the WASI profile')
+                _, pos = leb(data, pos + 1)
+            if pos != end:
+                raise ValueError('invalid import section')
+            return count
+        pos = end
+    return 0
+
+
+def self_samples(profile, mode, imported_functions):
     counter = collections.Counter()
     total = 0
     if mode == 'v8':
@@ -76,7 +99,8 @@ def self_samples(profile, mode):
                 name = t['stringArray'][t['funcTable']['name'][func]]
                 match = re.fullmatch(r'<wasm function (\d+)>', name)
                 if match:
-                    counter[int(match[1])] += 1
+                    # Wasmtime 45 labels unnamed frames by *defined* function ordinal.
+                    counter[imported_functions + int(match[1])] += 1
     return total, counter
 
 
@@ -91,7 +115,7 @@ def main():
     named_core, names = sections(args.named)
     if core != named_core:
         raise ValueError('non-custom Wasm sections differ')
-    total, counts = self_samples(json.loads(args.profile.read_bytes()), args.mode)
+    total, counts = self_samples(json.loads(args.profile.read_bytes()), args.mode, function_imports(args.original))
     print(json.dumps(dict(samples=total, guestSamples=sum(counts.values()), top=[
         dict(index=i, name=names.get(i), samples=n) for i,n in counts.most_common(15)]), indent=2))
 

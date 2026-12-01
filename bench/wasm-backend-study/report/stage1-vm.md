@@ -1,5 +1,7 @@
 # Stage 1 VM experiments
 
+[Compiler prototype measurements](stage1-prototypes.md)
+
 The Stage 0B controls cleared the entry criteria for prototyping on this VM. The original suite A/A half-widths were 0.59% on Wasmtime and 0.99% on optimizing V8. Leaf and library edits reached 1.49% and 1.20%. The separate median-estimator replay used only archived observations. At the original 15 pairs it gave 1.10% and 1.40% on the two engines. The 30-pair confirmation remains reserved for the combined candidate. [Archived replay](../results/stage1/archived-median.json)
 
 ## Confirmation contract

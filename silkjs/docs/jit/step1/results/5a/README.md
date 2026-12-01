@@ -356,3 +356,11 @@ measure lock and both build slots held, the reference against the branch head's 
 Richards -0.19%, DeltaBlue -3.06%, Crypto +0.12%, RayTrace -0.38%, EarleyBoyer +0.32%,
 RegExp +0.18%, Splay +0.37%, NavierStokes +0.18%. Within 0.5% on all eight; Splay is still the
 worst.
+
+**After merging Step 5 R1** (`ce23b53`, regexp engine files), rebuilt at `13f0d8e`: `silk check`
+in the four packages pass, `silk test` in `jit` 124 passed, `baseline_scripts.py` 57 scripts and
+`regexp_scripts.py` 7 scripts agree, differential over the eight configurations, 500 programs,
+seeds 95001 to 95500, all agree (register backend 1,174 compiles in `opt`). G3 on that shell
+against M0's recorded counts: Richards -7.22%, DeltaBlue -20.48%, Crypto -44.04%, RayTrace
+-0.84%, EarleyBoyer +0.37%, RegExp +0.73% (R1's own reading is +0.73%), Splay +0.01%,
+NavierStokes +0.00%.

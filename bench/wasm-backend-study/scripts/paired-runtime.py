@@ -27,15 +27,15 @@ def observation(output, spec):
     return int(times[0])
 
 
-def estimate(pairs, seed):
+def estimate(pairs, seed, statistic=statistics.mean):
     logs = [math.log(p['candidate'] / p['baseline']) for p in pairs]
-    return interval(logs, seed)
+    return interval(logs, seed, statistic)
 
 
-def interval(logs, seed):
+def interval(logs, seed, statistic=statistics.mean):
     rng = random.Random(seed)
-    samples = sorted(statistics.mean(rng.choices(logs, k=len(logs))) for _ in range(10_000))
-    return dict(ratio=math.exp(statistics.mean(logs)), lower025=math.exp(samples[249]),
+    samples = sorted(statistic(rng.choices(logs, k=len(logs))) for _ in range(10_000))
+    return dict(ratio=math.exp(statistic(logs)), lower025=math.exp(samples[249]),
                 upper975=math.exp(samples[9749]), upper95=math.exp(samples[9499]))
 
 
@@ -129,20 +129,20 @@ def workload_inputs(spec, baseline, candidate):
     return workloads, paths
 
 
-def suite_estimates(workloads, trials, seed):
+def suite_estimates(workloads, trials, seed, statistic=statistics.mean):
     by_project = {}
     workload_results = {}
     for work in workloads:
         name = work['id']
-        workload_results[name] = estimate([trial[name] for trial in trials], seed)
+        workload_results[name] = estimate([trial[name] for trial in trials], seed, statistic)
         by_project.setdefault(work['project'], []).append(name)
     # Collapse within each trial before bootstrapping. Every draw keeps both arms
     # and all workloads in a block together; each project has equal suite weight.
     def project_logs(trial, names):
         return statistics.mean(math.log(trial[n]['candidate'] / trial[n]['baseline']) for n in names)
     project_blocks = {p: [project_logs(t, names) for t in trials] for p, names in by_project.items()}
-    projects = {p: interval(logs, seed) for p, logs in project_blocks.items()}
-    suite = interval([statistics.mean(values) for values in zip(*project_blocks.values())], seed)
+    projects = {p: interval(logs, seed, statistic) for p, logs in project_blocks.items()}
+    suite = interval([statistics.mean(values) for values in zip(*project_blocks.values())], seed, statistic)
     return dict(workloads=workload_results, projects=projects, suite=suite)
 
 
@@ -173,10 +173,15 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--pairs', type=int, choices=range(15, 31))
     mode.add_argument('--check-only', action='store_true', help='validate both arms once and suppress timings')
+    parser.add_argument('--stage1-confirmation', action='store_true',
+                        help='30 counterbalanced pairs and a bootstrap median of paired log-ratios')
     parser.add_argument('--seed', type=int, required=True)
     parser.add_argument('--warmups', type=int, default=3)
     parser.add_argument('--preopen', metavar='GUEST=HOST', action='append', default=[])
     args = parser.parse_args()
+    if args.stage1_confirmation and args.pairs != 30:
+        parser.error('Stage 1 confirmation requires --pairs 30')
+    statistic = statistics.median if args.stage1_confirmation else statistics.mean
     cold = args.engine == 'v8-tier-up'
     if args.warmups < 1 and not cold:
         parser.error('warmed measurements require at least one warmup pair')
@@ -204,7 +209,12 @@ def main():
         order = ['baseline', 'candidate'] * (count // 2)
         if count % 2:
             order.append(rng.choice(['baseline', 'candidate']))
-        rng.shuffle(order)
+        if args.stage1_confirmation:
+            for i in range(0, count - 1, 2):
+                if rng.randrange(2):
+                    order[i], order[i+1] = order[i+1], order[i]
+        else:
+            rng.shuffle(order)
         orders[w['id']] = order
     startup = {}
     trials = []
@@ -234,13 +244,13 @@ def main():
         print(json.dumps(dict(engine=args.engine, runtime=startup, verified=[w['id'] for w in workloads])))
         return
     if 'workloads' in spec:
-        results = dict(trials=trials, estimates=suite_estimates(workloads, trials, args.seed))
+        results = dict(trials=trials, estimates=suite_estimates(workloads, trials, args.seed, statistic))
     else:
         pairs = [t['workload'] for t in trials]
-        results = dict(pairs=pairs, estimate=estimate(pairs, args.seed))
+        results = dict(pairs=pairs, estimate=estimate(pairs, args.seed, statistic))
     print(json.dumps(dict(engine=args.engine, runtime=startup, platform=platform.platform(), machine=platform.machine(),
                           nodeOptions=os.environ.get('NODE_OPTIONS', ''), workload=spec, seed=args.seed,
-                          preopens=preopens, warmups=warmups, unit='guest ns', **results), indent=2))
+                          preopens=preopens, warmups=warmups, estimator=statistic.__name__+' of paired log-ratios', unit='guest ns', **results), indent=2))
 
 
 if __name__ == '__main__':

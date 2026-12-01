@@ -69,8 +69,8 @@ Code: `modules/jit/src/x64_backend.silk` (frame mode: `lowerOnFrame`, `callOnFra
 prologue and construct entry, the tails, `ownFrame`; shared with the register backend),
 `x64_frame_exit.silk` (the exit helper), `x64_exits.silk` (exit records and stubs, shared),
 the register backend of step 1 (`x64_lower` picks it per function while `x64_opt.covers` lists
-every instruction: `x64_opt.silk`, `x64_opt_numbers.silk`, `x64_ra.silk`, `x64_moves.silk`,
-`x64_safepoints.silk`, `x64_callsites.silk`; `designs-draft/step1-register-backend.md`), `ssa_shapes.silk` (shape facts and remembered properties),
+every instruction: `x64_opt.silk`, `x64_opt_numbers.silk`, `x64_opt_objects.silk`, `x64_ra.silk`, `x64_moves.silk`,
+`x64_safepoints.silk`, `x64_callsites.silk`; `designs-draft/step1-register-backend.md`), `ssa_shapes.silk` (shape facts and remembered properties, for both pipelines' forms),
 `ssa_ownership.silk` (`borrowFields`), `jit_runtime.silk` (`jitTierUp`, `compileOptimized`,
 `noteLeft`, `siteShapesOf`, `candidates`), `baseline.silk` (the stubs and tails optimized code uses); in the
 engine `js_core_types.silk` (`SiteShapes`, `noteSiteShape`, the watch bits of `ObjectData`) and

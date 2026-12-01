@@ -1,0 +1,361 @@
+//! The native regexp table (js_regexp_native) and the Matcher's native path
+//! (js_regexp_matcher) with a test host: its compile hook links small hand-written codes
+//! that follow the run block's contract (regexp_native), so the tier-up count, linking,
+//! refusal, bails, the full table, polls, stack growth and teardown run without a JIT.
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.core.effect { Effect }
+import silk.core.ownership { Copy }
+import silk.collections.list { List }
+import silk.testing.testing { Testing, AssertionError }
+import silk.num.u32
+import silk.num.usize
+import runtime_memory { RuntimeAllocator }
+import native_stack { currentFrameAddress }
+import js_heap { HeapHeader }
+import js_runtime as runtime
+import js_gc as gc
+import js_array_storage_test_support as storage
+import js_regexp_intrinsics_test_support { Hooks }
+import js_string_types { StringLengthError, StringOwner, stringReference }
+import js_exceptions { JsException }
+import js_owned_value { lendFor }
+import js_realm { Realm, lendRealm }
+import js_strings { Strings }
+import js_regexp_compile { compileString }
+import js_regexp_intrinsics_exec as execution
+import js_regexp_native as table
+import js_regexp_matcher { Matcher }
+import regexp_native {
+  RegExpRun,
+  RegExpNativeEntry,
+  runLayout,
+  RUN_MISS,
+  RUN_HIT,
+  RUN_POLL,
+  RUN_GROW,
+  RUN_BAIL,
+  CODE_NONE,
+  CODE_LINKED,
+  CODE_REFUSED,
+  BAIL_LIMIT,
+  UNDO_INLINE,
+  INTERRUPT_COUNTER_INIT,
+}
+import regexp_types { Captures, RegExpSyntaxError, RegExpStackOverflow, RegExpTimeout }
+import regexp_validate { RegExpValidationError }
+
+/// What the test host's compile hook does.
+const HOST_LINK_SCRIPTED: u32 = 0
+const HOST_LINK_MISS: u32 = 1
+const HOST_LINK_BAIL: u32 = 2
+const HOST_REFUSE: u32 = 3
+const HOST_LINK_WIDE: u32 = 4
+
+/// The test host: what its hook does and what it saw.
+struct TestHost { mode: u32, calls: u32, lastWide: u32, linked: u32 }
+impl Copy for TestHost {}
+/// The host as its hook left it.
+unsafe fn seen(host: *mut TestHost) -> TestHost { return unsafe Pointer.read<TestHost>(host) }
+unsafe fn setMode(host: *mut TestHost, mode: u32) -> () {
+  let mut anchor = ()
+  let held = unsafe Pointer.borrowMut<(), TestHost>(&mut anchor, host)
+  held.mode = mode
+}
+
+/// A code that exercises every exit: it polls once, then fills its stack past the inline
+/// words and asks for growth, then checks that growth kept the words and answers a match
+/// [start, start + 1) with group 1 unset. base holds its phase (a continuation it owns).
+export "C" fn silkjsRegexpNativeTestsScripted(state: *mut RegExpRun) -> u32 {
+  let mut anchor = ()
+  let block = unsafe Pointer.borrowMut<(), RegExpRun>(&mut anchor, state)
+  let registers = unsafe Pointer.assumeManyMut<i64>(block.registers)
+  let stack = unsafe Pointer.assumeManyMut<i64>(block.stack)
+  if Pointer.isNull<u8>(block.resume) {
+    if block.top != 0 || block.base != 0 || block.budget != INTERRUPT_COUNTER_INIT { return RUN_BAIL }
+    unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 0), -1)
+    unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 1), -1)
+    unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 2), -1)
+    unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 3), -1)
+    block.budget = 0
+    block.base = 1
+    block.resume = unsafe Intrinsic.pointerRequalify<*const u8, ?*const u8>(block.program)
+    return RUN_POLL
+  }
+  if block.base == 1 {
+    if block.budget != INTERRUPT_COUNTER_INIT { return RUN_BAIL }
+    let mut index: usize = 0
+    while index < block.capacity {
+      unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(stack, index), usize.toI64(index) * 3)
+      index = index + 1
+    }
+    block.top = block.capacity
+    block.base = 2
+    return RUN_GROW
+  }
+  if block.base == 2 {
+    if block.capacity != UNDO_INLINE * 2 { return RUN_BAIL }
+    let mut index: usize = 0
+    while index < block.top {
+      if unsafe Pointer.read<i64>(unsafe Pointer.atMut<i64>(stack, index)) != usize.toI64(index) * 3 { return RUN_BAIL }
+      index = index + 1
+    }
+    while index < block.capacity {
+      unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(stack, index), usize.toI64(index) * 3)
+      index = index + 1
+    }
+    block.top = block.capacity
+    block.base = 3
+    return RUN_GROW
+  }
+  if block.capacity != UNDO_INLINE * 4 { return RUN_BAIL }
+  if unsafe Pointer.read<i64>(unsafe Pointer.atMut<i64>(stack, UNDO_INLINE * 2 - 1)) != usize.toI64(UNDO_INLINE * 2 - 1) * 3 { return RUN_BAIL }
+  unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 0), usize.toI64(block.start))
+  unsafe Pointer.write<i64>(unsafe Pointer.atMut<i64>(registers, 1), usize.toI64(block.start) + 1)
+  return RUN_HIT
+}
+/// A code that never matches.
+export "C" fn silkjsRegexpNativeTestsMiss(state: *mut RegExpRun) -> u32 { return RUN_MISS }
+/// A code that always sends the exec back to the interpreter.
+export "C" fn silkjsRegexpNativeTestsBail(state: *mut RegExpRun) -> u32 { return RUN_BAIL }
+
+fn codeAddress(code: extern "C" fn(*mut RegExpRun) -> u32) -> *const u8 {
+  return unsafe Pointer.read<*const u8>(unsafe Intrinsic.pointerReinterpret<*const extern "C" fn(*mut RegExpRun) -> u32, *const *const u8>(Pointer.fromRef(&code)))
+}
+
+export "C" fn silkjsRegexpNativeTestsCompile(opaque: ?*mut u8, runtime: *mut HeapHeader, program: *mut HeapHeader, wide: u32) -> () {
+  let mut anchor = ()
+  let host = unsafe Pointer.borrowMut<(), TestHost>(&mut anchor,
+    unsafe Intrinsic.pointerReinterpret<*mut u8, *mut TestHost>(unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(opaque)))
+  host.calls = host.calls + 1
+  host.lastWide = wide
+  if host.mode == HOST_REFUSE || (host.mode == HOST_LINK_WIDE && wide == 0) {
+    unsafe table.refuse(runtime, program, wide != 0)
+    return ()
+  }
+  let mut code = codeAddress(silkjsRegexpNativeTestsScripted)
+  if host.mode == HOST_LINK_MISS { code = codeAddress(silkjsRegexpNativeTestsMiss) }
+  if host.mode == HOST_LINK_BAIL { code = codeAddress(silkjsRegexpNativeTestsBail) }
+  if unsafe table.link(runtime, program, wide != 0, code) { host.linked = host.linked + 1 }
+}
+
+fn compileHook() -> *const u8 {
+  let hook: extern "C" fn(?*mut u8, *mut HeapHeader, *mut HeapHeader, u32) -> () = silkjsRegexpNativeTestsCompile
+  return unsafe Pointer.read<*const u8>(unsafe Intrinsic.pointerReinterpret<*const extern "C" fn(?*mut u8, *mut HeapHeader, *mut HeapHeader, u32) -> (), *const *const u8>(Pointer.fromRef(&hook)))
+}
+
+/// The storage a host lends: 8 entries (6 usable at 75%) and 16 counters.
+struct Lent { entries: [RegExpNativeEntry; 8], counters: [u16; 16] }
+
+unsafe fn lend(rt: *mut HeapHeader, lent: &mut Lent, host: *mut TestHost, threshold: u32) -> () {
+  let opaque = unsafe Intrinsic.pointerRequalify<*mut u8, ?*mut u8>(unsafe Intrinsic.pointerReinterpret<*mut TestHost, *mut u8>(host))
+  unsafe table.setCompiler(rt, Pointer.fromMutRef<RegExpNativeEntry>(&mut lent.entries[0]), 8, Pointer.fromMutRef<u16>(&mut lent.counters[0]), 16,
+    threshold, compileHook(), opaque)
+}
+
+effect fn program(source: &[u8], flags: &[u8]) -> StringOwner
+  ! OutOfMemoryError | StringLengthError | RegExpSyntaxError | RegExpStackOverflow ? &mut Allocator {
+  let pattern = StringOwner.adopt(run Strings.fromLatin1(source))
+  let flagText = StringOwner.adopt(run Strings.fromLatin1(flags))
+  return StringOwner.adopt(run compileString(pattern.get(), flagText.get(), 256))
+}
+
+effect fn findAt<'a, 'm>(hooks: &mut Hooks<'m>, realm: Realm<'a>, matcher: &Matcher, start: usize, out: &mut Captures) -> bool
+  ! OutOfMemoryError | RegExpTimeout | RegExpValidationError ? &mut Allocator {
+  return run matcher.find(&mut hooks, realm, start, &mut out)
+}
+
+effect fn tiersUp<'a, 'm>(hooks: &mut Hooks<'m>, realm: Realm<'a>, rt: *mut HeapHeader, host: *mut TestHost) -> u32
+  ! OutOfMemoryError | StringLengthError | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError ? &mut Allocator {
+  let mut failures: u32 = 0
+  let code = run program(b"(a)|b", b"")
+  let subject = StringOwner.adopt(run Strings.fromLatin1(b"xyzb"))
+  let cell = stringReference(code.get())
+  let before = unsafe storage.rc(cell)
+  // Threshold 2: the first exec counts, the second compiles.
+  let first = unsafe Matcher.make(realm, code.get(), subject.get())
+  if !Pointer.isNull<u8>(first.code) || (unsafe seen(host)).calls != 0 { failures = failures | 1 }
+  let mut out = Captures.empty()
+  let counted = run findAt(&mut hooks, realm, &first, 0, &mut out)
+  if !counted || out.get(0) != 3 || out.get(1) != 4 { failures = failures | 2 }
+  let second = unsafe Matcher.make(realm, code.get(), subject.get())
+  if Pointer.isNull<u8>(second.code) || (unsafe seen(host)).calls != 1 || (unsafe seen(host)).lastWide != 0 { failures = failures | 4 }
+  if unsafe storage.rc(cell) != before + 1 || unsafe table.stateOf(rt, cell, false) != CODE_LINKED { failures = failures | 8 }
+  // The scripted code polls, grows twice and answers [1, 2) with group 1 unset.
+  let native = run findAt(&mut hooks, realm, &second, 1, &mut out)
+  if !native || out.length() != 4 || out.get(0) != 1 || out.get(1) != 2
+    || out.get(2) != -1 || out.get(3) != -1 { failures = failures | 16 }
+  // A wide subject has its own state: the entry exists, so it compiles at once.
+  let wide = StringOwner.adopt(run Strings.fromUtf16(&[0x100, 0x62]))
+  let third = unsafe Matcher.make(realm, code.get(), wide.get())
+  if Pointer.isNull<u8>(third.code) || (unsafe seen(host)).calls != 2 || (unsafe seen(host)).lastWide != 1 || unsafe table.stateOf(rt, cell, true) != CODE_LINKED { failures = failures | 32 }
+  if unsafe table.runsOf(rt, cell) != 2 { failures = failures | 64 }
+  return failures
+}
+
+effect fn refusesAndBails<'a, 'm>(hooks: &mut Hooks<'m>, realm: Realm<'a>, rt: *mut HeapHeader, host: *mut TestHost) -> u32
+  ! OutOfMemoryError | StringLengthError | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError ? &mut Allocator {
+  let mut failures: u32 = 0
+  let subject = StringOwner.adopt(run Strings.fromLatin1(b"aaab"))
+  // A refused program asks the host once and runs in the interpreter.
+  unsafe setMode(host, HOST_REFUSE)
+  let refused = run program(b"a+b", b"")
+  let refusedCell = stringReference(refused.get())
+  let one = unsafe Matcher.make(realm, refused.get(), subject.get())
+  let two = unsafe Matcher.make(realm, refused.get(), subject.get())
+  if !Pointer.isNull<u8>(one.code) || !Pointer.isNull<u8>(two.code) || (unsafe seen(host)).calls != 1 || unsafe table.stateOf(rt, refusedCell, false) != CODE_REFUSED {
+    failures = failures | 1
+  }
+  let mut out = Captures.empty()
+  let interpreted = run findAt(&mut hooks, realm, &two, 0, &mut out)
+  if !interpreted || out.get(0) != 0 || out.get(1) != 4 { failures = failures | 2 }
+  // A code's miss is the answer, whatever the interpreter would say.
+  unsafe setMode(host, HOST_LINK_MISS)
+  let missing = run program(b"b", b"")
+  let missed = unsafe Matcher.make(realm, missing.get(), subject.get())
+  let missHit = run findAt(&mut hooks, realm, &missed, 0, &mut out)
+  if Pointer.isNull<u8>(missed.code) || missHit { failures = failures | 4 }
+  // A bail runs the exec in the interpreter; BAIL_LIMIT of them refuse the width.
+  unsafe setMode(host, HOST_LINK_BAIL)
+  let bailing = run program(b"(a)(b)?", b"")
+  let bailingCell = stringReference(bailing.get())
+  let bails = unsafe Matcher.make(realm, bailing.get(), subject.get())
+  if Pointer.isNull<u8>(bails.code) { failures = failures | 8 }
+  let mut count: u16 = 0
+  while count < BAIL_LIMIT {
+    let bailed = run findAt(&mut hooks, realm, &bails, 1, &mut out)
+    if !bailed || out.get(0) != 1 || out.get(1) != 2 || out.get(2) != 1 || out.get(5) != -1 {
+      failures = failures | 16
+    }
+    count = count + 1
+  }
+  let after = unsafe Matcher.make(realm, bailing.get(), subject.get())
+  if !Pointer.isNull<u8>(after.code) || unsafe table.stateOf(rt, bailingCell, false) != CODE_REFUSED { failures = failures | 32 }
+  // Only the wide width links: the Latin-1 one is refused and stays interpreted.
+  unsafe setMode(host, HOST_LINK_WIDE)
+  let widthwise = run program(b"c", b"")
+  let latin = unsafe Matcher.make(realm, widthwise.get(), subject.get())
+  let wideSubject = StringOwner.adopt(run Strings.fromUtf16(&[0x100, 0x63]))
+  let wide = unsafe Matcher.make(realm, widthwise.get(), wideSubject.get())
+  if !Pointer.isNull<u8>(latin.code) || Pointer.isNull<u8>(wide.code) { failures = failures | 64 }
+  return failures
+}
+
+effect fn fillsTheTable<'a, 'm>(hooks: &mut Hooks<'m>, realm: Realm<'a>, rt: *mut HeapHeader, host: *mut TestHost) -> u32
+  ! OutOfMemoryError | StringLengthError | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError ? &mut Allocator {
+  let mut failures: u32 = 0
+  unsafe setMode(host, HOST_LINK_MISS)
+  // A subject of 256 units counts 2 per exec: threshold 2 compiles on the first exec.
+  let mut long = List<u8>.make()
+  run long.appendRepeated(0x7a, 256)
+  let subject = StringOwner.adopt(run Strings.fromLatin1(long.asSlice()))
+  let p0 = run program(b"q0", b"")
+  let p1 = run program(b"q1", b"")
+  let p2 = run program(b"q2", b"")
+  let p3 = run program(b"q3", b"")
+  let p4 = run program(b"q4", b"")
+  let p5 = run program(b"q5", b"")
+  let p6 = run program(b"q6", b"")
+  let mut linked: u32 = 0
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p0.get(), subject.get())).code) { linked = linked + 1 }
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p1.get(), subject.get())).code) { linked = linked + 1 }
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p2.get(), subject.get())).code) { linked = linked + 1 }
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p3.get(), subject.get())).code) { linked = linked + 1 }
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p4.get(), subject.get())).code) { linked = linked + 1 }
+  if !Pointer.isNull<u8>((unsafe Matcher.make(realm, p5.get(), subject.get())).code) { linked = linked + 1 }
+  // Six entries fill 8 to 75%: the seventh program finds no room, and its counter stops
+  // asking the host.
+  let calls = (unsafe seen(host)).calls
+  let seventh = unsafe Matcher.make(realm, p6.get(), subject.get())
+  let again = unsafe Matcher.make(realm, p6.get(), subject.get())
+  if linked != 6 || (unsafe seen(host)).linked != 6 { failures = failures | 1 }
+  if !Pointer.isNull<u8>(seventh.code) || !Pointer.isNull<u8>(again.code) { failures = failures | 2 }
+  if (unsafe seen(host)).calls != calls + 1 { failures = failures | 4 }
+  return failures
+}
+
+test effect fn nativeTableTiersUpLinksAndRunsCodeThroughEveryExit() -> ()
+  ! OutOfMemoryError | StringLengthError | JsException | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError | AssertionError<'static> {
+  let mut memory = run RuntimeAllocator.make(Allocator.systemAllocatorProvider())
+  let observer = run memory.observe()
+  let rt = run runtime.allocateRuntimeStorage(currentFrameAddress()) |> Effect.provideMut<Allocator>(&mut memory)
+  let context = run unsafe storage.context(rt) |> Effect.provideMut<Allocator>(&mut memory)
+  let mut hooks = Hooks.make(&observer)
+  let mut lent = Lent { entries: [RegExpNativeEntry.empty(); 8], counters: [0; 16] }
+  let mut host = TestHost { mode: HOST_LINK_SCRIPTED, calls: 0, lastWide: 9, linked: 0 }
+  unsafe lend(rt, &mut lent, Pointer.fromMutRef<TestHost>(&mut host), 2)
+  let failures = run tiersUp(&mut hooks, unsafe lendRealm(&context, context), rt, Pointer.fromMutRef<TestHost>(&mut host)) |> Effect.provideMut<Allocator>(&mut memory)
+  unsafe gc.releaseHeader(&mut hooks, rt, context)
+  run unsafe gc.destroyRuntime(&mut hooks, rt) |> Effect.provideMut<Allocator>(&mut memory)
+  run Testing.expect(failures == 0, "a program compiles at the threshold, links per width and its code's polls, growth and match are served")
+  run Testing.expect(observer.stats().allocationCount == 0 && observer.stats().usedBytes == 0,
+    "destroyRuntime releases the programs the table holds")
+}
+
+test effect fn nativeTableRefusesBailsAndKeepsWidthsApart() -> ()
+  ! OutOfMemoryError | StringLengthError | JsException | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError | AssertionError<'static> {
+  let mut memory = run RuntimeAllocator.make(Allocator.systemAllocatorProvider())
+  let observer = run memory.observe()
+  let rt = run runtime.allocateRuntimeStorage(currentFrameAddress()) |> Effect.provideMut<Allocator>(&mut memory)
+  let context = run unsafe storage.context(rt) |> Effect.provideMut<Allocator>(&mut memory)
+  let mut hooks = Hooks.make(&observer)
+  let mut lent = Lent { entries: [RegExpNativeEntry.empty(); 8], counters: [0; 16] }
+  let mut host = TestHost { mode: HOST_REFUSE, calls: 0, lastWide: 9, linked: 0 }
+  unsafe lend(rt, &mut lent, Pointer.fromMutRef<TestHost>(&mut host), 1)
+  let failures = run refusesAndBails(&mut hooks, unsafe lendRealm(&context, context), rt, Pointer.fromMutRef<TestHost>(&mut host)) |> Effect.provideMut<Allocator>(&mut memory)
+  unsafe gc.releaseHeader(&mut hooks, rt, context)
+  run unsafe gc.destroyRuntime(&mut hooks, rt) |> Effect.provideMut<Allocator>(&mut memory)
+  run Testing.expect(failures == 0, "refusal, a native miss, bails up to the limit and per-width states behave as the table says")
+  run Testing.expect(observer.stats().allocationCount == 0 && observer.stats().usedBytes == 0,
+    "destroyRuntime releases the programs the table holds")
+}
+
+test effect fn aFullNativeTableStopsAskingTheHost() -> ()
+  ! OutOfMemoryError | StringLengthError | JsException | RegExpSyntaxError | RegExpStackOverflow | RegExpTimeout | RegExpValidationError | AssertionError<'static> {
+  let mut memory = run RuntimeAllocator.make(Allocator.systemAllocatorProvider())
+  let observer = run memory.observe()
+  let rt = run runtime.allocateRuntimeStorage(currentFrameAddress()) |> Effect.provideMut<Allocator>(&mut memory)
+  let context = run unsafe storage.context(rt) |> Effect.provideMut<Allocator>(&mut memory)
+  let mut hooks = Hooks.make(&observer)
+  let mut lent = Lent { entries: [RegExpNativeEntry.empty(); 8], counters: [0; 16] }
+  let mut host = TestHost { mode: HOST_LINK_MISS, calls: 0, lastWide: 9, linked: 0 }
+  unsafe lend(rt, &mut lent, Pointer.fromMutRef<TestHost>(&mut host), 2)
+  let failures = run fillsTheTable(&mut hooks, unsafe lendRealm(&context, context), rt, Pointer.fromMutRef<TestHost>(&mut host)) |> Effect.provideMut<Allocator>(&mut memory)
+  unsafe gc.releaseHeader(&mut hooks, rt, context)
+  run unsafe gc.destroyRuntime(&mut hooks, rt) |> Effect.provideMut<Allocator>(&mut memory)
+  run Testing.expect(failures == 0, "a table at its load limit links nothing more and a full counter stops asking the host")
+  run Testing.expect(observer.stats().allocationCount == 0 && observer.stats().usedBytes == 0,
+    "destroyRuntime releases the programs the table holds")
+}
+
+test effect fn withoutAHostEveryExecRunsInTheInterpreter() -> ()
+  ! OutOfMemoryError | StringLengthError | JsException | RegExpSyntaxError | RegExpStackOverflow | AssertionError<'static> {
+  let mut memory = run RuntimeAllocator.make(Allocator.systemAllocatorProvider())
+  let observer = run memory.observe()
+  let rt = run runtime.allocateRuntimeStorage(currentFrameAddress()) |> Effect.provideMut<Allocator>(&mut memory)
+  let context = run unsafe storage.context(rt) |> Effect.provideMut<Allocator>(&mut memory)
+  let mut hooks = Hooks.make(&observer)
+  let realm = unsafe lendRealm(&context, context)
+  let code = run program(b"(b)c", b"") |> Effect.provideMut<Allocator>(&mut memory)
+  let text = run Strings.fromLatin1(b"abcbc") |> Effect.provideMut<Allocator>(&mut memory)
+  let subject = StringOwner.adopt(text)
+  let matcher = unsafe Matcher.make(realm, code.get(), subject.get())
+  let matched = run execution.execute(&mut hooks, &observer, realm, unsafe lendFor(code.get()), unsafe lendFor(subject.get()), 2)
+    |> Effect.provideMut<Allocator>(&mut memory)
+  let found = Pointer.isNull<u8>(matcher.code) && matched.matched && matched.captures.get(0) == 3 && matched.captures.get(1) == 5
+    && matched.captures.get(2) == 3 && unsafe table.stateOf(rt, stringReference(code.get()), false) == CODE_NONE
+  drop matched
+  drop subject
+  drop code
+  unsafe gc.releaseHeader(&mut hooks, rt, context)
+  run unsafe gc.destroyRuntime(&mut hooks, rt) |> Effect.provideMut<Allocator>(&mut memory)
+  run Testing.expect(found, "without a host the Matcher has no code and the interpreter answers")
+  run Testing.expect(observer.stats().allocationCount == 0 && observer.stats().usedBytes == 0, "nothing is retained")
+}
+
+test effect fn runLayoutNamesEveryFieldOnce() -> () ! AssertionError<'static> {
+  let layout = runLayout()
+  run Testing.expect(layout.input == 0 && layout.length == 8 && layout.start == 16 && layout.registers == 24 && layout.stack == 32
+    && layout.capacity == 40 && layout.top == 48 && layout.base == 56 && layout.position == 64 && layout.budget == 72
+    && layout.resume == 80 && layout.program == 88, "the run block is laid out in declaration order, 8-byte words but budget")
+}

@@ -1,0 +1,290 @@
+//! The runtime's table of native regexp code (CompiledTable.regexp, regexp_native): which
+//! programs have code for which subject width, when a program is hot enough to compile, and
+//! the counts the table holds on programs. A host lends the storage and its compile hook
+//! (setCompiler); without one the whole cost on an exec is codeFor's null test.
+//! Code belongs to the program, a regexp bytecode string cell, not to a RegExp object: every
+//! RegExp and every literal with the same program shares it.
+import silk.mem.pointer { Pointer }
+import silk.core.option { Option }
+import silk.core.hint
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+import js_heap { HeapCell, HeapHeader }
+import js_value { ValueBits }
+import js_core_types { RuntimeState }
+import js_gc { HeapHooks }
+import js_gc as gc
+import regexp_native {
+  RegExpNativeEntry,
+  RegExpNativeTable,
+  RegExpCompile,
+  CODE_NONE,
+  CODE_LINKED,
+  CODE_REFUSED,
+  BAIL_LIMIT,
+  LOAD_LIMIT_PERCENT,
+  PROBES,
+  COUNTER_FULL,
+  hash,
+}
+
+fn require(condition: bool) -> () { if !condition { Intrinsic.trap("js_regexp_native: invariant violated") } }
+
+/// Lends runtime capacity entries and counterSlots tier-up counters (each a power of two),
+/// and the host's compile hook (a RegExpCompile) with the word it passes back. Every entry
+/// is made empty and every counter zero here. A program whose count reaches threshold
+/// (1 to 0x7fff) is compiled. Called once, at setup, before any exec.
+pub unsafe fn setCompiler(runtime: *mut HeapHeader, entries: *mut RegExpNativeEntry, capacity: usize, counters: *mut u16,
+  counterSlots: usize, threshold: u32, compile: *const u8, opaque: ?*mut u8) -> () {
+  require(capacity >= PROBES && (capacity & (capacity - 1)) == 0)
+  require(counterSlots != 0 && (counterSlots & (counterSlots - 1)) == 0)
+  require(threshold >= 1 && threshold <= 0x7fff)
+  let slots = unsafe Pointer.assumeManyMut<RegExpNativeEntry>(entries)
+  let mut index: usize = 0
+  while index < capacity {
+    unsafe Pointer.write<RegExpNativeEntry>(unsafe Pointer.atMut<RegExpNativeEntry>(slots, index), RegExpNativeEntry.empty())
+    index = index + 1
+  }
+  let counts = unsafe Pointer.assumeManyMut<u16>(counters)
+  index = 0
+  while index < counterSlots {
+    unsafe Pointer.write<u16>(unsafe Pointer.atMut<u16>(counts, index), 0)
+    index = index + 1
+  }
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  require(Pointer.isNull<RegExpNativeEntry>(state.compiled.regexp.entries))
+  state.compiled.regexp = RegExpNativeTable { entries: unsafe Intrinsic.pointerRequalify<*mut RegExpNativeEntry, ?*mut RegExpNativeEntry>(entries),
+    mask: capacity - 1, counters: unsafe Intrinsic.pointerRequalify<*mut u16, ?*mut u16>(counters), counterMask: counterSlots - 1,
+    compile: unsafe Intrinsic.pointerRequalify<*const u8, ?*const u8>(compile), opaque: opaque, threshold: threshold, linked: 0 }
+}
+
+/// The code to run program on a subject of length units (wide: UTF-16), or null. Without a
+/// host this is one load and a branch. With one, a program with no entry is counted (one
+/// per exec and one per 256 subject units, at most threshold more) and compiled when its
+/// count reaches the threshold; a program with an entry but no code for this width yet is
+/// compiled at once. The compile hook runs synchronously, from here.
+@inlineAlways
+pub unsafe fn codeFor(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool, length: usize) -> ?*const u8 {
+  let anchor = ()
+  // Weighed for the interpreter, which has no host: the lookup's call stays off its path.
+  if hint.likely(Pointer.isNull<RegExpNativeEntry>((unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.regexp.entries)) {
+    return Pointer.null<u8>()
+  }
+  return unsafe codeLookup(runtime, program, wide, length)
+}
+
+@inlineNever
+unsafe fn codeLookup(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool, length: usize) -> ?*const u8 {
+  let width = widthOf(wide)
+  let found = unsafe find(runtime, program)
+  if found != usize.MAX {
+    let state = unsafe entryState(runtime, found, width)
+    if state == CODE_REFUSED { return Pointer.null<u8>() }
+    if state == CODE_NONE {
+      unsafe compile(runtime, program, width)
+      return unsafe linkedCode(runtime, program, width)
+    }
+    return unsafe linkedCode(runtime, program, width)
+  }
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = &mut state.compiled.regexp
+  let slot = unsafe Pointer.atMut<u16>(unsafe Pointer.assumeManyMut<u16>(unsafe Intrinsic.pointerRequalify<?*mut u16, *mut u16>(table.counters)),
+    hash(program) & table.counterMask)
+  let count = u16.toU32(unsafe Pointer.read<u16>(slot))
+  if count == u16.toU32(COUNTER_FULL) { return Pointer.null<u8>() }
+  let threshold = table.threshold
+  drop state
+  let mut step = threshold
+  if length / 256 < u32.toUsize(threshold) { step = usize.toU32(length / 256) }
+  step = step + 1
+  // Below threshold before, so at most 2 * 0x7fff: it fits the counter.
+  let reached = count + step
+  if reached < threshold {
+    unsafe Pointer.write<u16>(slot, u32.wrappingToU16(reached))
+    return Pointer.null<u8>()
+  }
+  unsafe compile(runtime, program, width)
+  // The program has an entry now (linked or refused), and a later program in this slot
+  // starts from zero; without one the table is full and the slot is not counted again.
+  if unsafe find(runtime, program) == usize.MAX {
+    unsafe Pointer.write<u16>(slot, COUNTER_FULL)
+    return Pointer.null<u8>()
+  }
+  unsafe Pointer.write<u16>(slot, 0)
+  return unsafe linkedCode(runtime, program, width)
+}
+
+/// The hook's success: program's code for one width. Makes the entry (and takes a count of
+/// program) when there is none; false, with nothing changed, when that would fill the table
+/// past LOAD_LIMIT_PERCENT or no slot within PROBES of the program's hash is free.
+pub unsafe fn link(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool, code: *const u8) -> bool {
+  unsafe requireHost(runtime)
+  let at = unsafe entryFor(runtime, program)
+  if at == usize.MAX { return false }
+  let width = widthOf(wide)
+  let mut anchor = ()
+  let entry = unsafe entryAt(&mut anchor, runtime, at)
+  entry.code[width] = unsafe Intrinsic.pointerRequalify<*const u8, ?*const u8>(code)
+  entry.state[width] = CODE_LINKED
+  return true
+}
+
+/// The hook's refusal: program runs in the interpreter on subjects of this width for the
+/// runtime's life. Makes the entry when there is room; without room the caller's counter
+/// stops further attempts.
+pub unsafe fn refuse(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool) -> () {
+  unsafe requireHost(runtime)
+  let at = unsafe entryFor(runtime, program)
+  if at == usize.MAX { return () }
+  let mut anchor = ()
+  let entry = unsafe entryAt(&mut anchor, runtime, at)
+  entry.state[widthOf(wide)] = CODE_REFUSED
+}
+
+/// A RUN_BAIL of program's code for this width: at BAIL_LIMIT bails the width is refused
+/// (its code stays where it is until the host frees it with the runtime).
+pub unsafe fn noteBail(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool) -> () {
+  let at = unsafe find(runtime, program)
+  require(at != usize.MAX)
+  let width = widthOf(wide)
+  let mut anchor = ()
+  let entry = unsafe entryAt(&mut anchor, runtime, at)
+  entry.bails[width] = entry.bails[width] + 1
+  if entry.bails[width] >= BAIL_LIMIT { entry.state[width] = CODE_REFUSED }
+}
+
+/// Releases every program the table holds and takes the host's storage back
+/// (destroyRuntime, beside js_compiled_inline.releaseKept). The host frees its code after.
+pub unsafe fn releaseAll<H: HeapHooks>(hooks: &mut H, runtime: *mut HeapHeader) -> () {
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = Intrinsic.replace(state.compiled.regexp, RegExpNativeTable.none())
+  drop state
+  if Pointer.isNull<RegExpNativeEntry>(table.entries) { return () }
+  let slots = unsafe Pointer.assumeManyMut<RegExpNativeEntry>(unsafe Intrinsic.pointerRequalify<?*mut RegExpNativeEntry, *mut RegExpNativeEntry>(table.entries))
+  let mut index: usize = 0
+  while index <= table.mask {
+    let slot = unsafe Pointer.atMut<RegExpNativeEntry>(slots, index)
+    let program = (unsafe Pointer.read<RegExpNativeEntry>(slot)).program
+    unsafe Pointer.write<RegExpNativeEntry>(slot, RegExpNativeEntry.empty())
+    match Pointer.nonNullMut<HeapHeader>(program) {
+      Option<*mut HeapHeader>.Some { value } => { unsafe gc.release(&mut hooks, runtime, ValueBits.String { reference: value }) }
+      Option<*mut HeapHeader>.None => ()
+    }
+    index = index + 1
+  }
+}
+
+/// The native runs of program so far, both widths (0 without an entry), for statistics.
+pub unsafe fn runsOf(runtime: *mut HeapHeader, program: *mut HeapHeader) -> u64 {
+  let at = unsafe find(runtime, program)
+  if at == usize.MAX { return 0 }
+  let mut anchor = ()
+  return (unsafe entryAt(&mut anchor, runtime, at)).runs
+}
+
+/// The entry state of program for one width (CODE_NONE without an entry).
+pub unsafe fn stateOf(runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool) -> u8 {
+  let at = unsafe find(runtime, program)
+  if at == usize.MAX { return CODE_NONE }
+  return unsafe entryState(runtime, at, widthOf(wide))
+}
+
+unsafe fn requireHost(runtime: *mut HeapHeader) -> () {
+  let anchor = ()
+  require(!Pointer.isNull<RegExpNativeEntry>((unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.regexp.entries))
+}
+
+@inlineAlways
+fn widthOf(wide: bool) -> usize {
+  if wide { return 1 }
+  return 0
+}
+
+unsafe fn entryAt<'a>(anchor: &'a mut (), runtime: *mut HeapHeader, index: usize) -> &'a mut RegExpNativeEntry {
+  let local = ()
+  let entries = (unsafe HeapCell.payload<RuntimeState, ()>(&local, runtime)).compiled.regexp.entries
+  let slots = unsafe Pointer.assumeManyMut<RegExpNativeEntry>(unsafe Intrinsic.pointerRequalify<?*mut RegExpNativeEntry, *mut RegExpNativeEntry>(entries))
+  return unsafe Pointer.borrowMut<(), RegExpNativeEntry>(&mut anchor.*, unsafe Pointer.atMut<RegExpNativeEntry>(slots, index))
+}
+
+unsafe fn entryState(runtime: *mut HeapHeader, index: usize, width: usize) -> u8 {
+  let mut anchor = ()
+  return (unsafe entryAt(&mut anchor, runtime, index)).state[width]
+}
+
+/// program's code for width when it is linked (counting the run), else null.
+unsafe fn linkedCode(runtime: *mut HeapHeader, program: *mut HeapHeader, width: usize) -> ?*const u8 {
+  let at = unsafe find(runtime, program)
+  if at == usize.MAX { return Pointer.null<u8>() }
+  let mut anchor = ()
+  let entry = unsafe entryAt(&mut anchor, runtime, at)
+  if entry.state[width] != CODE_LINKED { return Pointer.null<u8>() }
+  entry.runs = entry.runs + 1
+  return entry.code[width]
+}
+
+/// Calls the host's compile hook for program and width. It links or refuses, or does
+/// neither when the table has no room.
+unsafe fn compile(runtime: *mut HeapHeader, program: *mut HeapHeader, width: usize) -> () {
+  let anchor = ()
+  let state = unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)
+  let entry = unsafe Intrinsic.pointerRequalify<?*const u8, *const u8>(state.compiled.regexp.compile)
+  let opaque = state.compiled.regexp.opaque
+  drop state
+  let slot = unsafe Intrinsic.pointerReinterpret<*const *const u8, *const RegExpCompile>(Pointer.fromRef<*const u8>(&entry))
+  let hook = unsafe Pointer.read<RegExpCompile>(slot)
+  unsafe hook(opaque, runtime, program, usize.toU32(width))
+}
+
+/// The slot that holds program, or usize.MAX (always without a host).
+unsafe fn find(runtime: *mut HeapHeader, program: *mut HeapHeader) -> usize {
+  let anchor = ()
+  let table = &(unsafe HeapCell.payload<RuntimeState, ()>(&anchor, runtime)).compiled.regexp
+  if Pointer.isNull<RegExpNativeEntry>(table.entries) { return usize.MAX }
+  let slots = unsafe Pointer.assumeManyMut<RegExpNativeEntry>(unsafe Intrinsic.pointerRequalify<?*mut RegExpNativeEntry, *mut RegExpNativeEntry>(table.entries))
+  let start = hash(program)
+  let mut probe: usize = 0
+  while probe < PROBES {
+    let index = usize.wrappingAdd(start, probe) & table.mask
+    let held = (unsafe Pointer.borrow<(), RegExpNativeEntry>(&anchor, unsafe Pointer.atMut<RegExpNativeEntry>(slots, index))).program
+    if Pointer.isNull<HeapHeader>(held) { return usize.MAX }
+    if Pointer.address<HeapHeader>(held) == Pointer.address<HeapHeader>(program) { return index }
+    probe = probe + 1
+  }
+  return usize.MAX
+}
+
+/// The slot that holds program, made (holding a count of program) when there is none and
+/// the table has room; usize.MAX without room.
+unsafe fn entryFor(runtime: *mut HeapHeader, program: *mut HeapHeader) -> usize {
+  let found = unsafe find(runtime, program)
+  if found != usize.MAX { return found }
+  let mut anchor = ()
+  let state = unsafe HeapCell.payloadMut<RuntimeState, ()>(&mut anchor, runtime)
+  let table = &mut state.compiled.regexp
+  if usize.wrappingMultiply(u32.toUsize(table.linked) + 1, 100) > usize.wrappingMultiply(table.mask + 1, LOAD_LIMIT_PERCENT) {
+    return usize.MAX
+  }
+  let slots = unsafe Pointer.assumeManyMut<RegExpNativeEntry>(unsafe Intrinsic.pointerRequalify<?*mut RegExpNativeEntry, *mut RegExpNativeEntry>(table.entries))
+  let start = hash(program)
+  let mut probe: usize = 0
+  while probe < PROBES {
+    let index = usize.wrappingAdd(start, probe) & table.mask
+    let slot = unsafe Pointer.atMut<RegExpNativeEntry>(slots, index)
+    if Pointer.isNull<HeapHeader>((unsafe Pointer.read<RegExpNativeEntry>(slot)).program) {
+      unsafe HeapCell.retain(program)
+      let mut made = RegExpNativeEntry.empty()
+      made.program = unsafe Intrinsic.pointerRequalify<*mut HeapHeader, ?*mut HeapHeader>(program)
+      unsafe Pointer.write<RegExpNativeEntry>(slot, made)
+      table.linked = table.linked + 1
+      return index
+    }
+    probe = probe + 1
+  }
+  return usize.MAX
+}

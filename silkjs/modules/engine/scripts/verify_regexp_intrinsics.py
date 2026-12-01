@@ -162,6 +162,7 @@ int main(int argc,char**argv){if(argc==3&&strcmp(argv[1],"sweep")==0){sweep(atoi
 SILK_SOURCE = r'''
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.core.effect { Effect }
+import silk.core.result { Result }
 import silk.io.writer { Writer, WriterError }
 import silk.io.writer_native { StdoutWriter }
 import byte_buffer { ByteBuffer }
@@ -173,21 +174,23 @@ import js_string_types { StringLengthError }
 import js_exceptions { JsException }
 import js_regexp_intrinsics_test_support as fixture
 import js_regexp_intrinsics_test_support { Hooks }
+import js_realm { lendRealm }
 import js_array_storage_test_support as storage
 import js_array_storage_test_support { trap }
-pub effect fn main() -> i32 ! OutOfMemoryError | StringLengthError | JsException | WriterError {
+effect fn start() -> i32 ! OutOfMemoryError | StringLengthError | JsException | WriterError {
  let mut memory = run RuntimeAllocator.make(Allocator.systemAllocatorProvider()) let observer = run memory.observe()
  let rt = run runtime.allocateRuntimeStorage(currentFrameAddress()) |> Effect.provideMut<Allocator>(&mut memory)
  let ctx = run unsafe storage.context(rt) |> Effect.provideMut<Allocator>(&mut memory)
  let mut hooks = Hooks.make(&observer)
- run unsafe fixture.prepare(&mut hooks, ctx) |> Effect.provideMut<Allocator>(&mut memory)
+ let realm = unsafe lendRealm(&ctx, ctx)
+ run fixture.prepare(&mut hooks, realm) |> Effect.provideMut<Allocator>(&mut memory)
  let mut system = Allocator.systemAllocatorProvider() let mut out = ByteBuffer.make()
  let mut mode: u32 = 0 while mode < CASE_COUNT {
-  let record = run unsafe fixture.runCase(&mut hooks, ctx, mode) |> Effect.provideMut<Allocator>(&mut memory)
+  let record = run fixture.runCase(&mut hooks, realm, mode) |> Effect.provideMut<Allocator>(&mut memory)
   let mut field: usize = 0 while field < 24 { run out.writeU32(record[field]) |> Effect.provideMut<Allocator>(&mut system) field = field + 1 }
   mode = mode + 1
  }
- unsafe fixture.finish(&mut hooks, ctx)
+ fixture.finish(&mut hooks, realm)
  unsafe gc.releaseHeader(&mut hooks, rt, ctx) run unsafe gc.destroyRuntime(&mut hooks, rt) |> Effect.provideMut<Allocator>(&mut memory)
  if observer.stats().usedBytes != 0 || observer.stats().allocationCount != 0 { trap() }
  run out.writeU32(0) |> Effect.provideMut<Allocator>(&mut system)
@@ -195,6 +198,13 @@ pub effect fn main() -> i32 ! OutOfMemoryError | StringLengthError | JsException
  SWEEPS
  let mut writer = StdoutWriter.make() run Writer.writeAll(out.asSlice()) |> Effect.provideMut<Writer>(&mut writer)
  return 0
+}
+pub effect fn main() -> i32 {
+ let outcome = run Effect.result(start())
+ return match move outcome {
+  Result<i32, OutOfMemoryError | StringLengthError | JsException | WriterError>.Success { value } => value
+  Result<i32, OutOfMemoryError | StringLengthError | JsException | WriterError>.Failure { .. } => 70
+ }
 }
 '''
 
@@ -248,7 +258,7 @@ def main():
         shutil.copytree(ROOT / 'src', temp / 'src')
         source = SILK_SOURCE.replace('CASE_COUNT', str(len(CASES))).replace('SWEEPS', sweep_calls)
         (temp / 'src/main.silk').write_text(source)
-        version = tomllib.loads((ROOT / 'silk.toml').read_text())['package']['silk-version']
+        version = toolchain.release_version()
         (temp / 'silk.toml').write_text(f'[package]\nname="regexp-intrinsics-oracle"\nversion="0.0.0"\nsilk-version="{version}"\n')
         command = [silk, 'run', '--quiet', '--release']
         if args.stdlib:

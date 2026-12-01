@@ -22,6 +22,7 @@ fields (`entries`, `count`, `activations`, `activationWords`, `activationTop`, `
 | M1E | `BaselineFrame` | `site` | `usize` | 8 | no (baseline code never writes it) | |
 | M1E | `BaselineFrame` | `link` | `usize` | 8 | no | |
 | MCD | `CompiledTable` | `watchEnded` | `?*const u8` | 8 | no: only when a watched binding is written (`js_var_refs.store`, `js_gc.watchEnded`) | Splay +0.37% (unchanged); every benchmark within 0.5%, `cd/README.md` |
+| MR1 | `CompiledTable` | `regexp` | `RegExpNativeTable` (`regexp_native`) | 56 | `regexp.entries`, once per `Matcher` (every exec; every replace, match and split call): one load and a branch while no host lends a table | Splay +0.37% (unchanged), RegExp +0.28%; every benchmark within 0.5%, `../../step5/results/r1/README.md` |
 
 M1E totals: `RuntimeState` +48 bytes (all in `CompiledTable`), `BaselineFrame` +16 bytes (a
 baseline frame's record, `recordBytes`, grows by 16), `FunctionBytecode` unchanged.

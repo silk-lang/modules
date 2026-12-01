@@ -30,3 +30,31 @@ the `claude/magical-gates-4s5duz` branch of `silk-lang/silk`.
   corpus check JSON (baselines and the loop-rotation fix).
 - `patches/inline-always-reach-trace-wip.patch`: the paused inline-always
   prototype (a trace of the inliner's reach cap). This is not production code.
+
+## Check release target features
+
+The pinned LLVM release links with `--strip-all`. Save the shipping module before
+building the metadata copy below. Use the same Silk binary, sources, stdlib and
+release options for both builds. The extra link keeps LLVM's `target_features`
+custom section. Only the original shipping module supplies size and timing data.
+
+```sh
+study="$PWD/bench/wasm-backend-study"
+pkg=ui-restyle-bench
+module="build/wasm32-wasip1/release/$pkg.wasm"
+out=$(mktemp -d)
+silk build -p "$pkg" --target wasm32-wasip1 --release --backend llvm
+cp "$module" "$out/llvm.wasm"
+PATH="/path/to/the/shipping/clang/bin:$PATH" SILK_CLANG="$study/scripts/clang-keep-features" \
+  silk build -p "$pkg" --target wasm32-wasip1 --release --backend llvm --cache-dir "$out/metadata-cache"
+cp "$module" "$out/llvm-features.wasm"
+silk build -p "$pkg" --target wasm32-wasip1 --release --backend direct
+node "$study/scripts/check-features.mjs" "$out/llvm.wasm" "$module" "$out/llvm-features.wasm"
+```
+
+The check requires Node and `wasm-tools` (tested with 1.240.0). It verifies that
+removing the retained section reproduces the shipping binary byte for byte, then
+validates both backends from MVP plus the features LLVM declared. It prints the
+binary hashes and feature lists. An unknown feature, missing section, different
+shipping binary or validation error exits nonzero. When shipping LLVM already
+retains the section, omit the final argument.

@@ -1,0 +1,1957 @@
+//! Instanced Physical PBR renderer: stable instance slots, per-view visible lists, 3-cascade CSM,
+//! and pipeline variants compiled on first use.
+//!
+//! Instances keep the slot they were written to. Each frame `prepareFrame` culls them against the
+//! camera and every shadow cascade, picks a level of detail, and writes one list of visible slot
+//! numbers per draw group; the vertex stage reads its instance through that list. Nothing is sorted
+//! or copied per instance, so a caller may update only what changed.
+//!
+//! Draw groups are `material variant x mesh` for the camera and `cascade x mesh` for shadows. A
+//! material variant is the set of lobes the material uses (clearcoat, sheen, transmission, alpha
+//! cutout), so each pipeline shades only what its instances need.
+//!
+//! The three shadow cascades share one depth atlas, `3 * shadowRes` wide, and are drawn in a single
+//! render pass with one viewport each: a render pass has a fixed cost however small it is.
+import geometry { EnvCube, PRIM_BOUND_RADIUS, PRIM_LODS, PrimitiveMegaMesh }
+import gfx_advanced.generated_shaders { clusterCull }
+import gfx_advanced.physical {
+  CLUSTER_MAX_PER_FROXEL,
+  CLUSTER_TOTAL,
+  ClusterLight,
+  CsmConfig,
+  MAX_CLUSTER_LIGHTS,
+  PhysicalSceneParams,
+  computeCascadeViewProj,
+}
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache {
+  compileShaderModule,
+  createComputePipeline,
+  createRenderPipeline,
+}
+import gfx_gpu.staging { createBufferWithBytes }
+import gfx_math.projection {
+  lookAtRh,
+  mat4Identity,
+  mat4Inverse,
+  orthographicRhZo,
+  perspectiveRhZo,
+}
+import gfx_render.resources { MeshHandle, ResourceStore, TextureHandle }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.num.f32
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import transform_compose { TRS_FLOATS, composeTransforms, settleComposedOnce }
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BufferBindingLayout,
+  Color,
+  ColorTargetState,
+  ComputePassDescriptor,
+  ComputePipelineDescriptor,
+  ComputeState,
+  DepthStencilState,
+  Extent3D,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  TextureDescriptor,
+  TextureViewDescriptor,
+  VertexAttribute,
+  VertexBufferLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  ComputePipeline,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  ShaderModule,
+  Texture,
+  TextureView,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+pub const MODEL_WORDS: usize = 16
+pub const MODEL_BYTES: usize = 64
+pub const MATERIAL_WORDS: usize = 24
+pub const MATERIAL_BYTES: usize = 96
+pub const FRAME_UNIFORM_FLOATS: usize = 176
+pub const FRAME_UNIFORM_BYTES: usize = 704
+/// Shadow cascades, laid out left to right in the shadow atlas.
+pub const CSM_CASCADES: u32 = 3
+/// Text meshes an instance may reference instead of a unit primitive.
+pub const TEXT_MESH_SLOTS: usize = 8
+/// Instance kinds: `0..5` are the unit primitives, `6..13` the text meshes.
+pub const INSTANCE_KINDS: u32 = 14
+/// Largest silhouette error, in pixels, a coarser level of detail may introduce on screen.
+pub const LOD_MAX_ERROR_PX: f32 = 0.25
+/// The same bound in shadow-map texels; shadow lookups are filtered, so it is looser.
+pub const SHADOW_LOD_MAX_ERROR_PX: f32 = 0.5
+const WGPU_WHOLE_SIZE: u64 = 0xFFFFFFFFFFFFFFFF
+
+const INITIAL_CAPACITY: usize = 256
+/// Views an instance can be visible in: the camera and the three cascades.
+const VIEWS: usize = 4
+/// Meshes a draw group can use: 6 primitives x 4 levels of detail, then 8 text meshes.
+const MESH_SLOTS: usize = 32
+const TEXT_SLOT_BASE: usize = 24
+const MATERIAL_VARIANTS: usize = 16
+const MAIN_GROUPS: usize = 512
+const GROUP_COUNT: usize = 608
+const NO_GROUP: u32 = 0xFFFFFFFF
+const NON_UNIFORM_BIT: u32 = 0x80000000
+
+const KEY_CLEARCOAT: u32 = 1
+const KEY_SHEEN: u32 = 2
+const KEY_TRANSMISSION: u32 = 4
+const KEY_CUTOUT: u32 = 8
+const KEY_DOUBLE_SIDED: u32 = 16
+const KEY_LIGHT_LIST: u32 = 32
+const KEY_LIGHT_CLUSTERED: u32 = 64
+const KEY_SHADOWS: u32 = 128
+const KEY_DIRECT: u32 = 256
+const KEY_CSM: u32 = 512
+
+const CSM_INSTANCED_WGSL: &[u8] = b"@group(0) @binding(0) var<uniform> uCascade: mat4x4<f32>;\n@group(0) @binding(1) var<storage, read> instanceModels: array<mat4x4<f32>>;\n@group(0) @binding(2) var<storage, read> visibleIds: array<u32>;\n\n@vertex\nfn vs(@location(0) pos: vec3<f32>, @builtin(instance_index) drawIndex: u32) -> @builtin(position) vec4<f32> {\n  return uCascade * (instanceModels[visibleIds[drawIndex] & 0x7fffffffu] * vec4<f32>(pos, 1.0));\n}\n"
+
+const PBR_WGSL: &[u8] = b"// Instanced physical PBR, one source for every pipeline variant.\n//\n// The renderer prepends a prelude that defines the variant:\n//   const HAS_CLEARCOAT / HAS_SHEEN / HAS_TRANSMISSION : bool   material lobes\n//   fn alphaTest(alpha, cutoff) discards below the cutoff in cutout variants and is empty otherwise.\n//                               A shader that can discard loses hidden-surface removal on tile-based\n//                               GPUs, so the statement must not appear in the other variants at all.\n//   const LIGHT_MODE : u32      0 = up to 8 point lights in the frame uniforms, 1 = light list, 2 = clustered\n//   const SHADOWS : bool        cascaded sun shadows from the atlas\n//   const DIRECT_OUT : bool     tonemap and vignette here and write the swapchain; otherwise write HDR\n//   alias F / V3 / V4 / M3      lighting precision: f32, or f16 when the device has shader-f16\n// Positions, light vectors, shadow lookups and texture coordinates always stay f32.\n\nstruct ClusterLight {\n  posRadius: vec4<f32>,\n  colorIntensity: vec4<f32>,\n  dirInner: vec4<f32>,\n  spotKind: vec4<f32>,\n}\n\nstruct InstancedFrameUniforms {\n  viewProj: mat4x4<f32>,\n  view: mat4x4<f32>,\n  cascadeVp0: mat4x4<f32>,\n  cascadeVp1: mat4x4<f32>,\n  cascadeVp2: mat4x4<f32>,\n  fastLights: array<vec4<f32>, 16>,\n  cascadeSplits: vec4<f32>,\n  cameraPos: vec4<f32>,\n  sunDirIntensity: vec4<f32>,\n  sunColorAmbient: vec4<f32>,\n  clusterNearParams: vec4<f32>,\n  viewportFarEnv: vec4<f32>,\n  extraFlags: vec4<f32>,\n  toneParams: vec4<f32>,\n}\n\nstruct InstanceMaterial {\n  baseColor: vec4<f32>,\n  emissiveAndCutoff: vec4<f32>,\n  mrClearcoat: vec4<f32>,\n  sheenTrans: vec4<f32>,\n  transmissionParams: vec4<f32>,\n  attenuationAndFlags: vec4<f32>,\n}\n\n@group(0) @binding(0) var<uniform> frame: InstancedFrameUniforms;\n@group(0) @binding(1) var<storage, read> instanceModels: array<mat4x4<f32>>;\n@group(0) @binding(2) var<storage, read> lights: array<ClusterLight>;\n@group(0) @binding(3) var<storage, read> clusterGrid: array<vec4<u32>>;\n@group(0) @binding(4) var<storage, read> clusterIndices: array<u32>;\n@group(0) @binding(5) var csmAtlas: texture_depth_2d;\n@group(0) @binding(6) var csmCompareSamp: sampler_comparison;\n@group(0) @binding(7) var envMap: texture_cube<f32>;\n@group(0) @binding(8) var envSamp: sampler;\n@group(0) @binding(9) var<storage, read> instanceMaterials: array<InstanceMaterial>;\n@group(0) @binding(10) var<storage, read> visibleIds: array<u32>;\n\nstruct VsIn {\n  @location(0) pos: vec3<f32>,\n  @location(1) normal: vec3<f32>,\n  @builtin(instance_index) drawIndex: u32,\n}\n\nstruct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n  @location(0) worldPosViewZ: vec4<f32>,\n  @location(1) worldNormal: vec3<f32>,\n  @location(2) @interpolate(flat) instIdx: u32,\n}\n\nstruct PixelBrdf {\n  diffuseColor: V3,\n  f0: V3,\n  ndv: F,\n  a2VisVOverPi: F,\n  a2m1: F,\n  k: F,\n  oneMinusK: F,\n  clearcoat: F,\n  coatA2VisVOverPi: F,\n  coatA2m1: F,\n  coatK: F,\n  coatOneMinusK: F,\n  sheenColor: V3,\n  sheenHalfInvR: F,\n  sheenNorm: F,\n  sheenAtten: F,\n}\n\nconst INV_PI: F = 0.31830989;\n\nconst PCF_OFFSETS_4: array<vec2<f32>, 4> = array<vec2<f32>, 4>(\n  vec2<f32>(-0.326212, -0.405805),\n  vec2<f32>( 0.840144,  0.073580),\n  vec2<f32>(-0.695914,  0.657137),\n  vec2<f32>( 0.473434, -0.580026),\n);\n\n@vertex\nfn vs(input: VsIn) -> VsOut {\n  var out: VsOut;\n  // Slot number of the instance; the top bit marks a transform that is not a uniform scale and\n  // rotation, whose normals need the cofactor matrix.\n  let packed = visibleIds[input.drawIndex];\n  let inst = packed & 0x7fffffffu;\n  let m = instanceModels[inst];\n  let wp = m * vec4<f32>(input.pos, 1.0);\n  out.clipPos = frame.viewProj * wp;\n  var viewZ: f32 = 0.0;\n  if (SHADOWS || LIGHT_MODE == 2u) {\n    viewZ = -(frame.view * wp).z;\n  }\n  out.worldPosViewZ = vec4<f32>(wp.xyz, viewZ);\n  var wn: vec3<f32>;\n  if (packed >= 0x80000000u) {\n    let c0 = m[0].xyz;\n    let c1 = m[1].xyz;\n    let c2 = m[2].xyz;\n    let cof0 = cross(c1, c2);\n    let cof1 = cross(c2, c0);\n    let cof2 = cross(c0, c1);\n    let detSign = select(-1.0, 1.0, dot(c0, cof0) >= 0.0);\n    wn = (cof0 * input.normal.x + cof1 * input.normal.y + cof2 * input.normal.z) * detSign;\n  } else {\n    wn = m[0].xyz * input.normal.x + m[1].xyz * input.normal.y + m[2].xyz * input.normal.z;\n  }\n  let wnLenSq = dot(wn, wn);\n  out.worldNormal = select(vec3<f32>(0.0, 1.0, 0.0), wn * inverseSqrt(wnLenSq), wnLenSq > 1e-30);\n  out.instIdx = inst;\n  return out;\n}\n\nfn charlieV(ndv: F, ndl: F) -> F {\n  return 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 0.1);\n}\n\nfn csmTap(uv: vec2<f32>, tile: f32, cmpDepth: f32) -> f32 {\n  let c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));\n  return textureSampleCompareLevel(csmAtlas, csmCompareSamp, vec2<f32>((c.x + tile) * (1.0 / 3.0), c.y), cmpDepth);\n}\n\nfn sampleCsmPcf5(worldPos: vec3<f32>, viewZ: f32, ndl: f32) -> f32 {\n  var tile: f32 = 2.0;\n  var sc = frame.cascadeVp2 * vec4<f32>(worldPos, 1.0);\n  if (viewZ <= frame.cascadeSplits.x) {\n    tile = 0.0;\n    sc = frame.cascadeVp0 * vec4<f32>(worldPos, 1.0);\n  } else if (viewZ <= frame.cascadeSplits.y) {\n    tile = 1.0;\n    sc = frame.cascadeVp1 * vec4<f32>(worldPos, 1.0);\n  }\n  let ndc = sc.xyz / max(abs(sc.w), 1e-6);\n  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);\n  let depthRef = ndc.z;\n  let inBounds = uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99 && depthRef >= 0.0 && depthRef <= 1.0;\n  let tileTexels = max(f32(textureDimensions(csmAtlas).y), 1.0);\n  let texelStep = vec2<f32>(1.0 / tileTexels) * max(frame.cascadeSplits.w * 0.55, 1.25);\n  let bias = max(0.004 * (1.0 - ndl), 0.0012);\n  let cmpDepth = depthRef - bias;\n  var litSum = csmTap(uv, tile, cmpDepth);\n  for (var pi: u32 = 0u; pi < 4u; pi = pi + 1u) {\n    litSum = litSum + csmTap(uv + PCF_OFFSETS_4[pi] * texelStep, tile, cmpDepth);\n  }\n  return select(1.0, litSum * 0.2, inBounds);\n}\n\nfn evalLightBrdf(N: V3, V: V3, L: V3, ndl: F, lightCol: V3, b: PixelBrdf) -> V3 {\n  let H = normalize(V + L);\n  let ndh = max(dot(N, H), 0.0);\n  let vdh = max(dot(V, H), 0.0);\n  let m = clamp(1.0 - vdh, 0.0, 1.0);\n  let m2 = m * m;\n  let m5 = m2 * m2 * m;\n  let Fr = b.f0 + (V3(1.0) - b.f0) * m5;\n  let dd = ndh * ndh * b.a2m1 + 1.0;\n  let specNdl = Fr * ((b.a2VisVOverPi * ndl) / (max(dd * dd, DENOM_FLOOR) * (ndl * b.oneMinusK + b.k)));\n  let kD = V3(1.0) - Fr;\n  var out = (kD * b.diffuseColor * ndl + specNdl) * lightCol;\n  if (HAS_CLEARCOAT) {\n    let fc = (0.04 + 0.96 * m5) * b.clearcoat;\n    let cdc = ndh * ndh * b.coatA2m1 + 1.0;\n    let coatNdl = fc * ((b.coatA2VisVOverPi * ndl) / (max(cdc * cdc, DENOM_FLOOR) * (ndl * b.coatOneMinusK + b.coatK)));\n    out = out * (1.0 - fc) + coatNdl * lightCol;\n  }\n  if (HAS_SHEEN) {\n    let sin2 = max(1.0 - ndh * ndh, 1e-4);\n    let Ds = b.sheenNorm * exp2(log2(sin2) * b.sheenHalfInvR);\n    let Vs = charlieV(b.ndv, ndl);\n    let sheenBrdf = b.sheenColor * (Ds * Vs);\n    out = out * b.sheenAtten + sheenBrdf * (lightCol * ndl);\n  }\n  return out;\n}\n\n// Point light from the frame uniforms: xyz + 1/range^2, and colour premultiplied by intensity.\nfn evalPointLightFast(posInvR2: vec4<f32>, colPremul: vec3<f32>, worldPos: vec3<f32>, Nw: vec3<f32>, N: V3, V: V3, b: PixelBrdf) -> V3 {\n  let toL = posInvR2.xyz - worldPos;\n  let distSq = dot(toL, toL);\n  let ratioSq = distSq * posInvR2.w;\n  if (ratioSq >= 1.0) {\n    return V3(0.0);\n  }\n  let nDotToL = dot(Nw, toL);\n  if (nDotToL <= 0.0) {\n    return V3(0.0);\n  }\n  let invDist = inverseSqrt(max(distSq, 1e-8));\n  let L = toL * invDist;\n  let ndl = nDotToL * invDist;\n  let falloff = 1.0 - ratioSq * ratioSq;\n  let atten = (falloff * falloff) / (distSq + 0.25);\n  return evalLightBrdf(N, V, V3(L), F(ndl), V3(colPremul * atten), b);\n}\n\nfn evalListLight(l: ClusterLight, worldPos: vec3<f32>, Nw: vec3<f32>, N: V3, V: V3, b: PixelBrdf) -> V3 {\n  let kind = l.spotKind.y;\n  var L = vec3<f32>(0.0, 1.0, 0.0);\n  var ndl: f32 = 0.0;\n  var atten: f32 = 1.0;\n  if (kind < 0.5) {\n    L = normalize(-l.dirInner.xyz);\n    ndl = max(dot(Nw, L), 0.0);\n    if (ndl <= 0.0) {\n      return V3(0.0);\n    }\n  } else {\n    let toL = l.posRadius.xyz - worldPos;\n    let distSq = dot(toL, toL);\n    let ratioSq = distSq * l.spotKind.z;\n    if (ratioSq >= 1.0) {\n      return V3(0.0);\n    }\n    let nDotToL = dot(Nw, toL);\n    if (nDotToL <= 0.0) {\n      return V3(0.0);\n    }\n    let invDist = inverseSqrt(max(distSq, 1e-8));\n    L = toL * invDist;\n    ndl = nDotToL * invDist;\n    let falloff = 1.0 - ratioSq * ratioSq;\n    atten = (falloff * falloff) / (distSq + 0.25);\n    if (kind > 1.5) {\n      let theta = dot(-L, normalize(l.dirInner.xyz));\n      let spot = smoothstep(l.spotKind.x, max(l.dirInner.w, l.spotKind.x + 0.001), theta);\n      atten = atten * spot;\n    }\n  }\n  return evalLightBrdf(N, V, V3(L), F(ndl), V3(l.colorIntensity.rgb * atten), b);\n}\n\nfn acesFilmic(x: V3) -> V3 {\n  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), V3(0.0), V3(1.0));\n}\n\nfn linearToSrgbVec3(c: V3) -> V3 {\n  let cl = clamp(c, V3(0.0), V3(1.0));\n  let lo = cl * 12.92;\n  let hi = 1.055 * pow(max(cl, V3(0.0031308)), V3(1.0 / 2.4)) - V3(0.055);\n  return select(hi, lo, cl <= V3(0.0031308));\n}\n\nfn agxDefaultContrastApprox(x: V3) -> V3 {\n  return ((((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - V3(0.00232));\n}\n\nfn agxToSrgb(linearRgb: V3) -> V3 {\n  let agxMat = M3(\n    V3(0.84247906, 0.04232824, 0.04237565),\n    V3(0.07843360, 0.87846864, 0.07843360),\n    V3(0.07922375, 0.07916613, 0.87914297),\n  );\n  let agxInvMat = M3(\n    V3(1.19687901, -0.05289685, -0.05297164),\n    V3(-0.09802088, 1.15190313, -0.09804345),\n    V3(-0.09902974, -0.09896118, 1.15107367),\n  );\n  var val = agxMat * max(linearRgb, V3(TINY_RGB));\n  val = clamp(log2(val) * 0.060606064 + V3(0.7559958), V3(0.0), V3(1.0));\n  val = agxDefaultContrastApprox(val);\n  val = clamp(agxInvMat * val, V3(0.0), V3(1.0));\n  let s = sqrt(val);\n  let hi = (-0.077734 * val + 0.121434) * s + (1.021501 * val - 0.065305);\n  let lo = val * val * 7.60;\n  return clamp(select(hi, lo, val <= V3(0.0729075)), V3(0.0), V3(1.0));\n}\n\n// Linear HDR radiance of a lit pixel (alpha is the material alpha).\nfn shadePixel(input: VsOut, mat: InstanceMaterial) -> V3 {\n  let base = V3(mat.baseColor.rgb);\n  let emissive = V3(mat.emissiveAndCutoff.rgb);\n  let worldPos = input.worldPosViewZ.xyz;\n  let viewZ = input.worldPosViewZ.w;\n  let Nw = normalize(input.worldNormal);\n  let Vw = normalize(frame.cameraPos.xyz - worldPos);\n  let N = V3(Nw);\n  let V = V3(Vw);\n  let ndv = max(dot(N, V), 1e-3);\n  let om = clamp(1.0 - ndv, 0.0, 1.0);\n  let om2 = om * om;\n  let mrCc = V4(mat.mrClearcoat);\n  let shTr = V4(mat.sheenTrans);\n  let trPar = V4(mat.transmissionParams);\n  let metallic = clamp(mrCc.x, 0.0, 1.0);\n  let roughness = clamp(mrCc.y, 0.045, 1.0);\n  let clearcoat = clamp(mrCc.z, 0.0, 1.0);\n  let sheenColor = shTr.rgb;\n  let transmission = clamp(trPar.x, 0.0, 1.0);\n  let ior = max(trPar.y, 1.01);\n  let iorRatio = (ior - 1.0) / (ior + 1.0);\n  let iorF0 = V3(iorRatio * iorRatio);\n  let f0 = mix(iorF0, base, metallic);\n  let kDScale = (1.0 - metallic) * (1.0 - transmission);\n  let sheenMax = max(sheenColor.r, max(sheenColor.g, sheenColor.b));\n  let roughA = roughness * roughness;\n  let roughA2 = roughA * roughA;\n  let rp1 = roughness + 1.0;\n  let rK = (rp1 * rp1) * 0.125;\n  let rOneMinusK = 1.0 - rK;\n  var pb: PixelBrdf;\n  pb.diffuseColor = base * (kDScale * INV_PI);\n  pb.f0 = f0;\n  pb.ndv = ndv;\n  pb.a2VisVOverPi = (roughA2 * INV_PI) * (0.25 / max(ndv * rOneMinusK + rK, 1e-5));\n  pb.a2m1 = roughA2 - 1.0;\n  pb.k = rK;\n  pb.oneMinusK = rOneMinusK;\n  var clearcoatRough: F = 0.045;\n  if (HAS_CLEARCOAT) {\n    clearcoatRough = clamp(mrCc.w, 0.045, 1.0);\n    let coatA = clearcoatRough * clearcoatRough;\n    let coatA2 = coatA * coatA;\n    let crp1 = clearcoatRough + 1.0;\n    let cK = (crp1 * crp1) * 0.125;\n    let cOneMinusK = 1.0 - cK;\n    pb.clearcoat = clearcoat;\n    pb.coatA2VisVOverPi = (coatA2 * INV_PI) * (0.25 / max(ndv * cOneMinusK + cK, 1e-5));\n    pb.coatA2m1 = coatA2 - 1.0;\n    pb.coatK = cK;\n    pb.coatOneMinusK = cOneMinusK;\n  }\n  if (HAS_SHEEN) {\n    let sheenRough = clamp(shTr.w, 0.08, 1.0);\n    let shInvR = 1.0 / max(sheenRough * sheenRough, 1e-3);\n    pb.sheenColor = sheenColor;\n    pb.sheenHalfInvR = shInvR * 0.5;\n    pb.sheenNorm = (2.0 + shInvR) * (0.5 * INV_PI);\n    pb.sheenAtten = clamp(1.0 - sheenMax * max(om2 * om, 0.15), 0.0, 1.0);\n  }\n\n  let sunDirW = frame.sunDirIntensity.xyz;\n  let sunColorW = frame.sunColorAmbient.rgb * frame.sunDirIntensity.w;\n  let sunColor = V3(sunColorW);\n  let sunNdlW = max(dot(Nw, sunDirW), 0.0);\n  var directLit = V3(0.0);\n  if (sunNdlW > 0.0) {\n    var shadow: f32 = 1.0;\n    if (SHADOWS) {\n      shadow = sampleCsmPcf5(worldPos, viewZ, sunNdlW);\n    }\n    directLit = evalLightBrdf(N, V, V3(sunDirW), F(sunNdlW), V3(sunColorW * shadow), pb);\n  }\n  let lightCnt = u32(max(frame.extraFlags.y, 0.0));\n  if (LIGHT_MODE == 0u) {\n    let fastCnt = min(lightCnt, 8u);\n    for (var li: u32 = 0u; li < fastCnt; li = li + 1u) {\n      directLit = directLit + evalPointLightFast(frame.fastLights[li * 2u], frame.fastLights[li * 2u + 1u].rgb, worldPos, Nw, N, V, pb);\n    }\n  } else if (LIGHT_MODE == 2u) {\n    let cxMax = u32(max(frame.clusterNearParams.x, 1.0));\n    let cyMax = u32(max(frame.clusterNearParams.y, 1.0));\n    let czMax = u32(max(frame.clusterNearParams.z, 1.0));\n    let zNear = max(frame.clusterNearParams.w, 0.01);\n    let zFar = max(frame.viewportFarEnv.z, zNear + 0.1);\n    let fx = clamp(u32((input.clipPos.x * frame.viewportFarEnv.x) * f32(cxMax)), 0u, cxMax - 1u);\n    let fy = clamp(u32((input.clipPos.y * frame.viewportFarEnv.y) * f32(cyMax)), 0u, cyMax - 1u);\n    let sliceRatio = clamp(log(max(viewZ, zNear) / zNear) / max(log(zFar / zNear), 1e-4), 0.0, 0.9999);\n    let fz = clamp(u32(sliceRatio * f32(czMax)), 0u, czMax - 1u);\n    let cid = fx + fy * cxMax + fz * cxMax * cyMax;\n    let gridEntry = clusterGrid[cid];\n    let cOff = gridEntry.x;\n    let cCnt = min(gridEntry.y, 32u);\n    for (var ci: u32 = 0u; ci < cCnt; ci = ci + 1u) {\n      let li = clusterIndices[cOff + ci];\n      directLit = directLit + evalListLight(lights[li], worldPos, Nw, N, V, pb);\n    }\n  } else {\n    for (var li: u32 = 0u; li < lightCnt; li = li + 1u) {\n      directLit = directLit + evalListLight(lights[li], worldPos, Nw, N, V, pb);\n    }\n  }\n  let Rw = reflect(-Vw, Nw);\n  let envScale = F(frame.viewportFarEnv.w);\n  let envCol = V3(textureSampleLevel(envMap, envSamp, Rw, f32(roughness) * 4.0).rgb) * envScale;\n  var transmitted = V3(0.0);\n  if (HAS_TRANSMISSION) {\n    let thickness = max(trPar.z, 0.0);\n    let attenDist = max(trPar.w, 0.005);\n    let attenColor = clamp(V3(mat.attenuationAndFlags.rgb), V3(0.01), V3(1.0));\n    let refrDir = refract(-Vw, Nw, 1.0 / f32(ior));\n    let refrEnv = V3(textureSampleLevel(envMap, envSamp, select(-Vw, normalize(refrDir), dot(refrDir, refrDir) > 1e-4), f32(roughness) * 2.0).rgb) * envScale;\n    let beerCoeff = (V3(1.0) - attenColor) / attenDist;\n    let beerAtten = exp(-beerCoeff * thickness);\n    transmitted = (refrEnv * base + sunColor * 0.15 * base) * beerAtten * transmission;\n  }\n  let om4 = om2 * om2;\n  let om5 = om4 * om;\n  let fEnv = f0 + (V3(1.0) - f0) * om5;\n  let ambient = V4(frame.sunColorAmbient);\n  let ambientDiff = base * kDScale * ambient.w * ambient.rgb;\n  var iblLit = ambientDiff + envCol * fEnv + transmitted;\n  if (HAS_CLEARCOAT) {\n    let coatEnv = V3(textureSampleLevel(envMap, envSamp, Rw, f32(clearcoatRough) * 4.0).rgb) * envScale;\n    let fCoatEnv = (0.04 + 0.96 * om5) * clearcoat;\n    iblLit = iblLit * (1.0 - fCoatEnv) + coatEnv * fCoatEnv;\n  }\n  let sheenAmbient = sheenColor * (om4 * 0.55) * ambient.w;\n  return directLit + iblLit + sheenAmbient + emissive;\n}\n\n@fragment\nfn fs(input: VsOut) -> @location(0) vec4<f32> {\n  let mat = instanceMaterials[input.instIdx];\n  let alpha = mat.baseColor.a;\n  alphaTest(alpha, mat.emissiveAndCutoff.w);\n  let unlit = mat.attenuationAndFlags.w > 0.5;\n  if (DIRECT_OUT) {\n    let a = clamp(alpha, 0.0, 1.0);\n    if (a <= 0.00001) {\n      return vec4<f32>(0.0, 0.0, 0.0, 1.0);\n    }\n    var hdrRgb = V3(mat.baseColor.rgb) + V3(mat.emissiveAndCutoff.rgb);\n    if (!unlit) {\n      hdrRgb = shadePixel(input, mat);\n    }\n    let expScale = F(select(frame.toneParams.x / a, frame.toneParams.x, a >= 0.9999));\n    let linearRgb = max(hdrRgb, V3(0.0)) * expScale;\n    var srgb = V3(0.0);\n    if (frame.toneParams.y >= 0.5) {\n      srgb = agxToSrgb(linearRgb);\n    } else {\n      srgb = linearToSrgbVec3(acesFilmic(linearRgb));\n    }\n    let uv = input.clipPos.xy * frame.viewportFarEnv.xy;\n    let d = uv - vec2<f32>(0.5, 0.5);\n    let vig = clamp(1.0 - dot(d, d) * 0.28, 0.80, 1.0);\n    return vec4<f32>((vec3<f32>(srgb) * a) * vig, 1.0);\n  }\n  if (unlit) {\n    return vec4<f32>(mat.baseColor.rgb + mat.emissiveAndCutoff.rgb, alpha);\n  }\n  return vec4<f32>(vec3<f32>(shadePixel(input, mat)), alpha);\n}\n"
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn createZeroBuf(
+  gfx: &GfxDevice,
+  label: &[u8],
+  usage: sys.WGPUBufferUsage,
+  bytes: usize,
+) -> Buffer ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let mut zeros = List<u8>.make()
+  run zeros.appendRepeated(0, bytes)
+  return move run createBufferWithBytes(gfx, label, usage, zeros.asSlice())
+}
+
+fn bufEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUBufferBindingType, minBytes: u64) -> BindGroupLayoutEntry<'static> {
+  let mut bl = BufferBindingLayout.default()
+  bl.setType(ty)
+  bl.setMinBindingSize(minBytes)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setBuffer(bl)
+  return e
+}
+
+fn tex2dEntry(binding: u32, vis: sys.WGPUShaderStage, sampleTy: sys.WGPUTextureSampleType, dim: sys.WGPUTextureViewDimension) -> BindGroupLayoutEntry<'static> {
+  let mut tl = TextureBindingLayout.default()
+  tl.setSampleType(sampleTy)
+  tl.setViewDimension(dim)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setTexture(tl)
+  return e
+}
+
+fn sampEntry(binding: u32, vis: sys.WGPUShaderStage, ty: sys.WGPUSamplerBindingType) -> BindGroupLayoutEntry<'static> {
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(ty)
+  let mut e = BindGroupLayoutEntry.default()
+  e.setBinding(binding)
+  e.setVisibility(vis)
+  e.setSampler(sl)
+  return e
+}
+
+fn writeMat4Floats(dst: &mut [f32], base: usize, m: &[f32; 16]) -> () {
+  let mut i: usize = 0
+  while i < 16 {
+    dst[base + i] = m[i]
+    i = i + 1
+  }
+}
+
+fn writeVec4Floats(dst: &mut [f32], base: usize, v0: f32, v1: f32, v2: f32, v3: f32) -> () {
+  dst[base] = v0
+  dst[base + 1] = v1
+  dst[base + 2] = v2
+  dst[base + 3] = v3
+}
+
+fn writeMat4Words(dst: &mut [u32], base: usize, m: &[f32; 16]) -> () {
+  let mut i: usize = 0
+  while i < 16 {
+    dst[base + i] = f32.toBits(m[i])
+    i = i + 1
+  }
+}
+
+fn writeVec4Words(dst: &mut [u32], base: usize, v0: f32, v1: f32, v2: f32, v3: f32) -> () {
+  dst[base] = f32.toBits(v0)
+  dst[base + 1] = f32.toBits(v1)
+  dst[base + 2] = f32.toBits(v2)
+  dst[base + 3] = f32.toBits(v3)
+}
+
+effect fn createCsmPipelineVariant(
+  gfx: &GfxDevice,
+  pipeLayout: &PipelineLayout,
+  mod: &ShaderModule,
+  cull: sys.WGPUCullMode,
+  label: &[u8],
+) -> RenderPipeline ! GfxError {
+  let mut shAttr = VertexAttribute.default()
+  shAttr.setFormat(sys.WGPUVertexFormat_Float32x3)
+  shAttr.setOffset(0)
+  shAttr.setShaderLocation(0)
+  let shAttrs = [shAttr]
+  let mut shVbl = VertexBufferLayout.default().withAttributes(&shAttrs)
+  shVbl.setArrayStride(48)
+  let shVbls = [shVbl]
+  let shVs = VertexState.default().withModule(mod).withEntryPoint(b"vs").withBuffers(&shVbls)
+  let mut shDepth = DepthStencilState.default()
+  shDepth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+  shDepth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+  shDepth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+  shDepth.setDepthBias(2)
+  shDepth.setDepthBiasSlopeScale(1.5)
+  let mut shPrim = PrimitiveState.default()
+  shPrim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  shPrim.setFrontFace(sys.WGPUFrontFace_CCW)
+  shPrim.setCullMode(cull)
+  let mut shMs = MultisampleState.default()
+  shMs.setCount(1)
+  shMs.setMask(0xFFFFFFFF)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(label)
+    .withLayout(pipeLayout)
+    .withVertex(shVs)
+    .withDepthStencil(&shDepth)
+  desc.setPrimitive(shPrim)
+  desc.setMultisample(shMs)
+  return move run createRenderPipeline(gfx, &desc)
+}
+
+effect fn createPhysPipelineVariant(
+  gfx: &GfxDevice,
+  pipeLayout: &PipelineLayout,
+  mod: &ShaderModule,
+  vsEntry: &[u8],
+  fragEntry: &[u8],
+  format: u32,
+  cull: sys.WGPUCullMode,
+  label: &[u8],
+) -> RenderPipeline ! GfxError {
+  let mut aPos = VertexAttribute.default()
+  aPos.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aPos.setOffset(0)
+  aPos.setShaderLocation(0)
+  let mut aNorm = VertexAttribute.default()
+  aNorm.setFormat(sys.WGPUVertexFormat_Float32x3)
+  aNorm.setOffset(12)
+  aNorm.setShaderLocation(1)
+  let attrs = [aPos, aNorm]
+  let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+  vbl.setArrayStride(48)
+  let vbls = [vbl]
+  let vs = VertexState.default().withModule(mod).withEntryPoint(vsEntry).withBuffers(&vbls)
+  let mut ct = ColorTargetState.default()
+  ct.setFormat(format)
+  ct.setWriteMask(sys.WGPUColorWriteMask_All)
+  let targets = [ct]
+  let fs = FragmentState.default().withModule(mod).withEntryPoint(fragEntry).withTargets(&targets)
+  let mut depth = DepthStencilState.default()
+  depth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+  depth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+  depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  prim.setFrontFace(sys.WGPUFrontFace_CCW)
+  prim.setCullMode(cull)
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(label)
+    .withLayout(pipeLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+    .withDepthStencil(&depth)
+  desc.setPrimitive(prim)
+  desc.setMultisample(ms)
+  return move run createRenderPipeline(gfx, &desc)
+}
+
+fn writeAlignedModel16(
+  mDst: &mut [u32],
+  mBase: usize,
+  m0w: u32, m1w: u32, m2w: u32, m3w: u32,
+  m4w: u32, m5w: u32, m6w: u32, m7w: u32,
+  m8w: u32, m9w: u32, m10w: u32, m11w: u32,
+  m12w: u32, m13w: u32, m14w: u32, m15w: u32,
+) -> bool {
+  if mBase + 16 > mDst.length {
+    return false
+  }
+  mDst[mBase + 0] = m0w
+  mDst[mBase + 1] = m1w
+  mDst[mBase + 2] = m2w
+  mDst[mBase + 3] = m3w
+  mDst[mBase + 4] = m4w
+  mDst[mBase + 5] = m5w
+  mDst[mBase + 6] = m6w
+  mDst[mBase + 7] = m7w
+  mDst[mBase + 8] = m8w
+  mDst[mBase + 9] = m9w
+  mDst[mBase + 10] = m10w
+  mDst[mBase + 11] = m11w
+  mDst[mBase + 12] = m12w
+  mDst[mBase + 13] = m13w
+  mDst[mBase + 14] = m14w
+  mDst[mBase + 15] = m15w
+  return true
+}
+
+fn writeMaterialDiff24(matDst: &mut [u32], matBase: usize, words: &[u32; 24]) -> bool {
+  let mut dirty = false
+  let mut wi: usize = 0
+  while wi < 24 {
+    let val = words[wi]
+    if matDst[matBase + wi] != val {
+      matDst[matBase + wi] = val
+      dirty = true
+    }
+    wi = wi + 1
+  }
+  return dirty
+}
+
+fn packAlignedMaterialSlot(
+  matDst: &mut [u32],
+  matBase: usize,
+  words: &[u32],
+  w: usize,
+  initBadBits: u32,
+  flagW: u32,
+  anyAlphaCutoff: &mut bool,
+  dirtyOut: &mut bool,
+) -> bool {
+  if matBase + 24 > matDst.length {
+    return false
+  }
+  let expMask: u32 = 0x7F800000
+  let expInc: u32 = 0x00800000
+  let signMask: u32 = 0x80000000
+  let oneBits: u32 = f32.toBits(1.0)
+  let billionBits: u32 = f32.toBits(1000000000.0)
+
+  let attenDistWord = words[w + 39]
+  let ac0Word = words[w + 40]
+  let ac1Word = words[w + 41]
+  let ac2Word = words[w + 42]
+  let mut badBits = initBadBits
+    | ((attenDistWord & expMask) + expInc)
+    | ((ac0Word & expMask) + expInc)
+    | ((ac1Word & expMask) + expInc)
+    | ((ac2Word & expMask) + expInc)
+
+  let mut dirty = false
+  let mut k: usize = 0
+  while k < 19 {
+    let word = words[w + 20 + k]
+    badBits = badBits | ((word & expMask) + expInc)
+    if matDst[matBase + k] != word {
+      matDst[matBase + k] = word
+      dirty = true
+    }
+    k = k + 1
+  }
+  let wireAttenDist = f32.fromBits(attenDistWord)
+  if (badBits & signMask) != 0 || wireAttenDist < 0.0 {
+    dirtyOut.* = dirty
+    return false
+  }
+  if f32.fromBits(words[w + 27]) > 0.0 {
+    anyAlphaCutoff.* = true
+  }
+  let isZeroAtten = wireAttenDist == 0.0
+  let out19 = if isZeroAtten { billionBits } else { attenDistWord }
+  let out20 = if isZeroAtten { oneBits } else { ac0Word }
+  let out21 = if isZeroAtten { oneBits } else { ac1Word }
+  let out22 = if isZeroAtten { oneBits } else { ac2Word }
+  if matDst[matBase + 19] != out19 {
+    matDst[matBase + 19] = out19
+    dirty = true
+  }
+  if matDst[matBase + 20] != out20 {
+    matDst[matBase + 20] = out20
+    dirty = true
+  }
+  if matDst[matBase + 21] != out21 {
+    matDst[matBase + 21] = out21
+    dirty = true
+  }
+  if matDst[matBase + 22] != out22 {
+    matDst[matBase + 22] = out22
+    dirty = true
+  }
+  if matDst[matBase + 23] != flagW {
+    matDst[matBase + 23] = flagW
+    dirty = true
+  }
+  dirtyOut.* = dirty
+  return true
+}
+
+/// Whether mesh slot `slot` is drawn without back-face culling: the plane and the text meshes.
+fn slotIsDoubleSided(slot: usize) -> bool {
+  return slot >= TEXT_SLOT_BASE || slot / PRIM_LODS == 2
+}
+
+/// Coarsest level of detail of primitive `kind` whose error stays within `maxErrorPx` on screen.
+fn selectLod(lodError: &[f32; 24], kind: usize, pxPerUnit: f32, maxErrorPx: f32) -> usize {
+  let base = kind * PRIM_LODS
+  let mut lod: usize = 0
+  let mut l: usize = 1
+  while l < PRIM_LODS {
+    if lodError[base + l] * pxPerUnit <= maxErrorPx {
+      lod = l
+    }
+    l = l + 1
+  }
+  return lod
+}
+
+/// Lengths of the x, y, z and w rows of a column-major matrix over its first three columns.
+fn rowNorms(m: &[f32; 16]) -> [f32; 4] {
+  return [
+    f32.sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]),
+    f32.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]),
+    f32.sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]),
+    f32.sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]),
+  ]
+}
+
+/// Culls the instances in slots `[0, instCount)` and `[extraBase, extraBase + extraCount)` against
+/// the camera and the cascades, selects levels of detail, and writes the visible slot numbers
+/// grouped by draw group. Returns how many numbers it wrote.
+fn compileDrawList(
+  models: &[u32],
+  kinds: &[u32],
+  variants: &[u32],
+  viewGroups: &mut [u32],
+  idBits: &mut [u32],
+  visibleIds: &mut [u32],
+  groupFirst: &mut [u32; 608],
+  groupCount: &mut [u32; 608],
+  lodError: &[f32; 24],
+  instCount: usize,
+  extraBase: usize,
+  extraCount: usize,
+  viewProj: &[f32; 16],
+  viewportHeight: f32,
+  shadows: bool,
+  cascades: &[[f32; 16]; 3],
+  shadowRes: f32,
+) -> usize {
+  let mut gi: usize = 0
+  while gi < GROUP_COUNT {
+    groupCount[gi] = 0
+    gi = gi + 1
+  }
+  let vpN = rowNorms(viewProj)
+  let pxScale = 0.5 * viewportHeight * vpN[1]
+  let casN: [[f32; 4]; 3] = [rowNorms(&cascades[0]), rowNorms(&cascades[1]), rowNorms(&cascades[2])]
+
+  let mut pass: usize = 0
+  while pass < 2 {
+    let mut i: usize = if pass == 0 { 0 } else { extraBase }
+    let end: usize = if pass == 0 { instCount } else { extraBase + extraCount }
+    while i < end {
+      let b = i * MODEL_WORDS
+      let m0 = f32.fromBits(models[b])
+      let m1 = f32.fromBits(models[b + 1])
+      let m2 = f32.fromBits(models[b + 2])
+      let m4 = f32.fromBits(models[b + 4])
+      let m5 = f32.fromBits(models[b + 5])
+      let m6 = f32.fromBits(models[b + 6])
+      let m8 = f32.fromBits(models[b + 8])
+      let m9 = f32.fromBits(models[b + 9])
+      let m10 = f32.fromBits(models[b + 10])
+      let s0 = m0 * m0 + m1 * m1 + m2 * m2
+      let s1 = m4 * m4 + m5 * m5 + m6 * m6
+      let s2 = m8 * m8 + m9 * m9 + m10 * m10
+      let scale = f32.sqrt(f32.max(s0, f32.max(s1, s2)))
+      let x = f32.fromBits(models[b + 12])
+      let y = f32.fromBits(models[b + 13])
+      let z = f32.fromBits(models[b + 14])
+      // A transform that is a rotation and uniform scale keeps normals with its own 3x3; any other
+      // needs the cofactor matrix, which the vertex stage builds when the top bit is set.
+      let tol = s0 * 0.0001
+      let uniform = s0 > 1e-12
+        && f32.abs(s1 - s0) <= tol
+        && f32.abs(s2 - s0) <= tol
+        && f32.abs(m0 * m4 + m1 * m5 + m2 * m6) <= tol
+        && f32.abs(m0 * m8 + m1 * m9 + m2 * m10) <= tol
+        && f32.abs(m4 * m8 + m5 * m9 + m6 * m10) <= tol
+      idBits[i] = if uniform { usize.toU32(i) } else { usize.toU32(i) | NON_UNIFORM_BIT }
+      // A transform with a NaN or an infinity fails every comparison below and is not drawn.
+      let finite = scale < 1.0e30 && f32.abs(x) < 1.0e30 && f32.abs(y) < 1.0e30 && f32.abs(z) < 1.0e30
+      let kind = u32.toUsize(kinds[i])
+      let variant = u32.toUsize(variants[i])
+      let g = i * VIEWS
+
+      if !finite {
+        viewGroups[g] = NO_GROUP
+        viewGroups[g + 1] = NO_GROUP
+        viewGroups[g + 2] = NO_GROUP
+        viewGroups[g + 3] = NO_GROUP
+      } else if kind >= 6 {
+        // Text meshes carry no bounds here: always drawn, in every view.
+        let slot = TEXT_SLOT_BASE + (kind - 6)
+        let mainGroup = variant * MESH_SLOTS + slot
+        viewGroups[g] = usize.toU32(mainGroup)
+        groupCount[mainGroup] = groupCount[mainGroup] + 1
+        let mut c: usize = 0
+        while c < 3 {
+          if shadows {
+            let sg = MAIN_GROUPS + c * MESH_SLOTS + slot
+            viewGroups[g + 1 + c] = usize.toU32(sg)
+            groupCount[sg] = groupCount[sg] + 1
+          } else {
+            viewGroups[g + 1 + c] = NO_GROUP
+          }
+          c = c + 1
+        }
+      } else {
+        // A sheared or unevenly scaled transform can stretch a direction further than its longest
+        // column; the Frobenius norm bounds that.
+        let boundScale = if uniform { scale } else { f32.sqrt(s0 + s1 + s2) }
+        let radius = PRIM_BOUND_RADIUS[kind] * boundScale
+        let cx = viewProj[0] * x + viewProj[4] * y + viewProj[8] * z + viewProj[12]
+        let cy = viewProj[1] * x + viewProj[5] * y + viewProj[9] * z + viewProj[13]
+        let cz = viewProj[2] * x + viewProj[6] * y + viewProj[10] * z + viewProj[14]
+        let cw = viewProj[3] * x + viewProj[7] * y + viewProj[11] * z + viewProj[15]
+        let rw = radius * vpN[3]
+        let lim = cw + rw
+        let rx = radius * vpN[0]
+        let ry = radius * vpN[1]
+        let rz = radius * vpN[2]
+        if cx - rx <= lim && cx + rx >= -lim && cy - ry <= lim && cy + ry >= -lim && cz + rz >= -rw && cz - rz <= lim {
+          let pxPerUnit = pxScale * scale / f32.max(cw, 0.0001)
+          let slot = kind * PRIM_LODS + selectLod(lodError, kind, pxPerUnit, LOD_MAX_ERROR_PX)
+          let mainGroup = variant * MESH_SLOTS + slot
+          viewGroups[g] = usize.toU32(mainGroup)
+          groupCount[mainGroup] = groupCount[mainGroup] + 1
+        } else {
+          viewGroups[g] = NO_GROUP
+        }
+
+        let mut c: usize = 0
+        while c < 3 {
+          let mut sg = NO_GROUP
+          if shadows {
+            let cm = &cascades[c]
+            let lx = cm[0] * x + cm[4] * y + cm[8] * z + cm[12]
+            let ly = cm[1] * x + cm[5] * y + cm[9] * z + cm[13]
+            let lz = cm[2] * x + cm[6] * y + cm[10] * z + cm[14]
+            let n = casN[c]
+            let sx = radius * n[0]
+            let sy = radius * n[1]
+            let sz = radius * n[2]
+            if lx - sx <= 1.0 && lx + sx >= -1.0 && ly - sy <= 1.0 && ly + sy >= -1.0 && lz + sz >= 0.0 && lz - sz <= 1.0 {
+              let texelsPerUnit = 0.5 * shadowRes * n[0] * scale
+              let slot = kind * PRIM_LODS + selectLod(lodError, kind, texelsPerUnit, SHADOW_LOD_MAX_ERROR_PX)
+              let group = MAIN_GROUPS + c * MESH_SLOTS + slot
+              sg = usize.toU32(group)
+              groupCount[group] = groupCount[group] + 1
+            }
+          }
+          viewGroups[g + 1 + c] = sg
+          c = c + 1
+        }
+      }
+      i = i + 1
+    }
+    pass = pass + 1
+  }
+
+  let mut cursors: [u32; 608] = [0; 608]
+  let mut total: u32 = 0
+  gi = 0
+  while gi < GROUP_COUNT {
+    groupFirst[gi] = total
+    cursors[gi] = total
+    total = total + groupCount[gi]
+    gi = gi + 1
+  }
+
+  pass = 0
+  while pass < 2 {
+    let mut k: usize = if pass == 0 { 0 } else { extraBase * VIEWS }
+    let end: usize = if pass == 0 { instCount * VIEWS } else { (extraBase + extraCount) * VIEWS }
+    while k < end {
+      let group = viewGroups[k]
+      if group != NO_GROUP {
+        let gu = u32.toUsize(group)
+        let at = cursors[gu]
+        visibleIds[u32.toUsize(at)] = idBits[k / VIEWS]
+        cursors[gu] = at + 1
+      }
+      k = k + 1
+    }
+    pass = pass + 1
+  }
+  return u32.toUsize(total)
+}
+
+effect fn appendBoolConst(out: &mut Bytes, name: &[u8], on: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run Bytes.append(&mut out, b"const ")
+  run Bytes.append(&mut out, name)
+  if on {
+    run Bytes.append(&mut out, b": bool = true;\n")
+  } else {
+    run Bytes.append(&mut out, b": bool = false;\n")
+  }
+}
+
+/// WGSL for the pipeline variant `key`: a prelude of constants and aliases, then the shared source.
+effect fn buildVariantWgsl(key: u32) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run appendBoolConst(&mut out, b"HAS_CLEARCOAT", (key & KEY_CLEARCOAT) != 0)
+  run appendBoolConst(&mut out, b"HAS_SHEEN", (key & KEY_SHEEN) != 0)
+  run appendBoolConst(&mut out, b"HAS_TRANSMISSION", (key & KEY_TRANSMISSION) != 0)
+  if (key & KEY_CUTOUT) != 0 {
+    run Bytes.append(&mut out, b"fn alphaTest(alpha: f32, cutoff: f32) {\n  if (cutoff > 0.0 && alpha < cutoff) {\n    discard;\n  }\n}\n")
+  } else {
+    run Bytes.append(&mut out, b"fn alphaTest(alpha: f32, cutoff: f32) {}\n")
+  }
+  run appendBoolConst(&mut out, b"SHADOWS", (key & KEY_SHADOWS) != 0)
+  run appendBoolConst(&mut out, b"DIRECT_OUT", (key & KEY_DIRECT) != 0)
+  if (key & KEY_LIGHT_CLUSTERED) != 0 {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 2u;\n")
+  } else if (key & KEY_LIGHT_LIST) != 0 {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 1u;\n")
+  } else {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 0u;\n")
+  }
+  run Bytes.append(&mut out, b"alias F = f32;\nalias V3 = vec3<f32>;\nalias V4 = vec4<f32>;\nalias M3 = mat3x3<f32>;\n")
+  run Bytes.append(&mut out, b"const DENOM_FLOOR: F = 3.2e-6;\nconst TINY_RGB: F = 0.000001;\n")
+  run Bytes.append(&mut out, PBR_WGSL)
+  return move out
+}
+
+/// What `prepareFrame` decided for the frame the encode functions are about to draw.
+struct FramePlan {
+  instCount: usize,
+  shadows: bool,
+  clustered: bool,
+  lightMode: u32,
+  /// Pipeline index for material variant `v`: solid at `v * 2`, double-sided at `v * 2 + 1`.
+  mainPipes: [usize; 32],
+  csmSolid: usize,
+  csmDoubleSided: usize,
+}
+
+impl Copy for FramePlan {}
+
+/// Cached, single-bindgroup instanced Physical PBR renderer with stable instance slots.
+pub struct InstancedPhysicalRenderer {
+  pub shadowRes: u32,
+  surfaceFormat: u32,
+  clusterLayout: BindGroupLayout,
+  clusterPipeLayout: PipelineLayout,
+  clusterPipeline: Option<ComputePipeline>,
+  clusterParamsBuf: Buffer,
+  lightsBuf: Buffer,
+  clusterGridBuf: Buffer,
+  clusterIndicesBuf: Buffer,
+  clusterBg: BindGroup,
+  capacity: usize,
+  reserved: usize,
+  modelBuf: Buffer,
+  materialBuf: Buffer,
+  visibleBuf: Buffer,
+  csmLayout: BindGroupLayout,
+  csmPipeLayout: PipelineLayout,
+  csmMod: ShaderModule,
+  csmTex: Texture,
+  csmAtlasView: TextureView,
+  csmCascadeBufs: List<Buffer>,
+  csmBgs: List<BindGroup>,
+  frameLayout: BindGroupLayout,
+  physPipeLayout: PipelineLayout,
+  frameUniformBuf: Buffer,
+  envSampler: Sampler,
+  cmpSampler: Sampler,
+  frameBgs: List<BindGroup>,
+  moduleKeys: List<u32>,
+  modules: List<ShaderModule>,
+  pipelineKeys: List<u32>,
+  pipelines: List<RenderPipeline>,
+  modelWords: List<u32>,
+  materialWords: List<u32>,
+  /// Position, rotation and scale per slot, allocated when a host first asks for them.
+  transforms: List<f32>,
+  instKind: List<u32>,
+  instVariant: List<u32>,
+  viewGroups: List<u32>,
+  idBits: List<u32>,
+  visibleIds: List<u32>,
+  groupFirst: [u32; 608],
+  groupCount: [u32; 608],
+  lastMaterialInstCount: u32,
+  materialsDirty: bool,
+  lightFloats: List<f32>,
+  plan: FramePlan,
+}
+
+/// Storage buffers and CPU arrays sized for `capacity` instances.
+struct InstanceStorage {
+  modelBuf: Buffer,
+  materialBuf: Buffer,
+  visibleBuf: Buffer,
+}
+
+effect fn createInstanceStorage(
+  gfx: &GfxDevice,
+  capacity: usize,
+) -> InstanceStorage ! GfxError | OutOfMemoryError ? &mut Allocator {
+  let modelBuf = run createZeroBuf(gfx, b"iphys-models", sys.WGPUBufferUsage_Storage, capacity * MODEL_BYTES)
+  let materialBuf = run createZeroBuf(gfx, b"iphys-materials", sys.WGPUBufferUsage_Storage, capacity * MATERIAL_BYTES)
+  let visibleBuf = run createZeroBuf(gfx, b"iphys-visible", sys.WGPUBufferUsage_Storage, capacity * VIEWS * 4)
+  return InstanceStorage { modelBuf: move modelBuf, materialBuf: move materialBuf, visibleBuf: move visibleBuf }
+}
+
+effect fn createCsmBindGroup(
+  gfx: &GfxDevice,
+  layout: &BindGroupLayout,
+  cascadeBuf: &Buffer,
+  modelBuf: &Buffer,
+  visibleBuf: &Buffer,
+) -> BindGroup ! GfxError {
+  let mut e0 = BindGroupEntry.default().withBuffer(cascadeBuf)
+  e0.setBinding(0)
+  e0.setSize(64)
+  let mut e1 = BindGroupEntry.default().withBuffer(modelBuf)
+  e1.setBinding(1)
+  e1.setSize(modelBuf.getSize())
+  let mut e2 = BindGroupEntry.default().withBuffer(visibleBuf)
+  e2.setBinding(2)
+  e2.setSize(visibleBuf.getSize())
+  let entries = [e0, e1, e2]
+  return move run unwrapGpu<BindGroup>(
+    move run Effect.result(
+      gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(layout).withEntries(&entries)),
+    ),
+  )
+}
+
+effect fn createFrameBindGroup(
+  gfx: &GfxDevice,
+  layout: &BindGroupLayout,
+  frameUniformBuf: &Buffer,
+  modelBuf: &Buffer,
+  lightsBuf: &Buffer,
+  clusterGridBuf: &Buffer,
+  clusterIndicesBuf: &Buffer,
+  csmAtlasView: &TextureView,
+  cmpSampler: &Sampler,
+  envView: &TextureView,
+  envSampler: &Sampler,
+  materialBuf: &Buffer,
+  visibleBuf: &Buffer,
+) -> BindGroup ! GfxError {
+  let mut fe0 = BindGroupEntry.default().withBuffer(frameUniformBuf)
+  fe0.setBinding(0)
+  fe0.setSize(u32.toU64(usize.toU32(FRAME_UNIFORM_BYTES)))
+  let mut fe1 = BindGroupEntry.default().withBuffer(modelBuf)
+  fe1.setBinding(1)
+  fe1.setSize(modelBuf.getSize())
+  let mut fe2 = BindGroupEntry.default().withBuffer(lightsBuf)
+  fe2.setBinding(2)
+  fe2.setSize(lightsBuf.getSize())
+  let mut fe3 = BindGroupEntry.default().withBuffer(clusterGridBuf)
+  fe3.setBinding(3)
+  fe3.setSize(clusterGridBuf.getSize())
+  let mut fe4 = BindGroupEntry.default().withBuffer(clusterIndicesBuf)
+  fe4.setBinding(4)
+  fe4.setSize(clusterIndicesBuf.getSize())
+  let mut fe5 = BindGroupEntry.default().withTextureView(csmAtlasView)
+  fe5.setBinding(5)
+  let mut fe6 = BindGroupEntry.default().withSampler(cmpSampler)
+  fe6.setBinding(6)
+  let mut fe7 = BindGroupEntry.default().withTextureView(envView)
+  fe7.setBinding(7)
+  let mut fe8 = BindGroupEntry.default().withSampler(envSampler)
+  fe8.setBinding(8)
+  let mut fe9 = BindGroupEntry.default().withBuffer(materialBuf)
+  fe9.setBinding(9)
+  fe9.setSize(materialBuf.getSize())
+  let mut fe10 = BindGroupEntry.default().withBuffer(visibleBuf)
+  fe10.setBinding(10)
+  fe10.setSize(visibleBuf.getSize())
+  let feArr = [fe0, fe1, fe2, fe3, fe4, fe5, fe6, fe7, fe8, fe9, fe10]
+  return move run unwrapGpu<BindGroup>(
+    move run Effect.result(
+      gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(layout).withEntries(&feArr)),
+    ),
+  )
+}
+
+impl InstancedPhysicalRenderer {
+  pub effect fn create(
+    gfx: &GfxDevice,
+    surfaceFormat: u32,
+    shadowRes: u32,
+  ) -> InstancedPhysicalRenderer ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let shRes = if shadowRes >= 64 { shadowRes } else { 256 }
+
+    // 1. Cluster cull compute layout, buffers, cached bind group, pipeline (used when > 16 lights).
+    let c0 = bufEntry(0, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Uniform, 144)
+    let c1 = bufEntry(1, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_ReadOnlyStorage, 64)
+    let c2 = bufEntry(2, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 16)
+    let c3 = bufEntry(3, sys.WGPUShaderStage_Compute, sys.WGPUBufferBindingType_Storage, 4)
+    let clusterEntries = [c0, c1, c2, c3]
+    let clusterLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"iphys-cluster-bgl").withEntries(&clusterEntries)),
+      ),
+    )
+    let clusterPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[clusterLayout.reference()])),
+      ),
+    )
+    let clusterParamsBuf = run createZeroBuf(gfx, b"iphys-cluster-params", sys.WGPUBufferUsage_Uniform, 144)
+    let lightsBuf = run createZeroBuf(gfx, b"iphys-lights", sys.WGPUBufferUsage_Storage, MAX_CLUSTER_LIGHTS * 64)
+    let clusterGridBuf = run createZeroBuf(gfx, b"iphys-cluster-grid", sys.WGPUBufferUsage_Storage, CLUSTER_TOTAL * 16)
+    let clusterIndicesBuf = run createZeroBuf(gfx, b"iphys-cluster-idx", sys.WGPUBufferUsage_Storage, CLUSTER_TOTAL * CLUSTER_MAX_PER_FROXEL * 4)
+
+    let mut cl0 = BindGroupEntry.default().withBuffer(&clusterParamsBuf)
+    cl0.setBinding(0)
+    cl0.setSize(144)
+    let mut cl1 = BindGroupEntry.default().withBuffer(&lightsBuf)
+    cl1.setBinding(1)
+    cl1.setSize(lightsBuf.getSize())
+    let mut cl2 = BindGroupEntry.default().withBuffer(&clusterGridBuf)
+    cl2.setBinding(2)
+    cl2.setSize(clusterGridBuf.getSize())
+    let mut cl3 = BindGroupEntry.default().withBuffer(&clusterIndicesBuf)
+    cl3.setBinding(3)
+    cl3.setSize(clusterIndicesBuf.getSize())
+    let clEntries = [cl0, cl1, cl2, cl3]
+    let clusterBg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(&gfx.device, &BindGroupDescriptor.default().withLayout(&clusterLayout).withEntries(&clEntries)),
+      ),
+    )
+
+    // 2. Instance storage: models (64B), dirty-tracked materials (96B), visible slot numbers.
+    let capacity = INITIAL_CAPACITY
+    let storage = move run createInstanceStorage(gfx, capacity)
+
+    // 3. Shadow atlas, cascade matrices and bind groups. Pipelines are compiled on first use.
+    let s0 = bufEntry(0, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_Uniform, 64)
+    let s1 = bufEntry(1, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_ReadOnlyStorage, u32.toU64(usize.toU32(MODEL_BYTES)))
+    let s2 = bufEntry(2, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_ReadOnlyStorage, 4)
+    let csmEntries = [s0, s1, s2]
+    let csmLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"iphys-csm-bgl").withEntries(&csmEntries)),
+      ),
+    )
+    let csmPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[csmLayout.reference()])),
+      ),
+    )
+    let csmMod = run compileShaderModule(gfx, b"iphys_csm", CSM_INSTANCED_WGSL)
+
+    let mut csmExt = Extent3D.default()
+    csmExt.setWidth(shRes * CSM_CASCADES)
+    csmExt.setHeight(shRes)
+    csmExt.setDepthOrArrayLayers(1)
+    let mut csmTexDesc = TextureDescriptor.default().withLabel(b"iphys-csm-atlas")
+    csmTexDesc.setSize(csmExt)
+    csmTexDesc.setFormat(sys.WGPUTextureFormat_Depth32Float)
+    csmTexDesc.setDimension(sys.WGPUTextureDimension_2D)
+    csmTexDesc.setMipLevelCount(1)
+    csmTexDesc.setSampleCount(1)
+    csmTexDesc.setUsage(sys.WGPUTextureUsage_RenderAttachment | sys.WGPUTextureUsage_TextureBinding)
+    let csmTex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &csmTexDesc)))
+    let csmAtlasView = run unwrapGpu<TextureView>(move run Effect.result(csmTex.createView(&TextureViewDescriptor.default())))
+
+    let mut csmCascadeBufs = List<Buffer>.make()
+    let mut csmBgs = List<BindGroup>.make()
+    let mut ci: u32 = 0
+    while ci < CSM_CASCADES {
+      let cBuf = run createZeroBuf(gfx, b"iphys-csm-vp", sys.WGPUBufferUsage_Uniform, 64)
+      let cBg = move run createCsmBindGroup(gfx, &csmLayout, &cBuf, &storage.modelBuf, &storage.visibleBuf)
+      run csmCascadeBufs.append(move cBuf)
+      run csmBgs.append(move cBg)
+      ci = ci + 1
+    }
+
+    // 4. Frame bind group layout shared by every PBR pipeline variant.
+    let vfStage = sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment
+    let f0 = bufEntry(0, vfStage, sys.WGPUBufferBindingType_Uniform, u32.toU64(usize.toU32(FRAME_UNIFORM_BYTES)))
+    let f1 = bufEntry(1, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_ReadOnlyStorage, u32.toU64(usize.toU32(MODEL_BYTES)))
+    let f2 = bufEntry(2, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 64)
+    let f3 = bufEntry(3, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 16)
+    let f4 = bufEntry(4, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, 4)
+    let f5 = tex2dEntry(5, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Depth, sys.WGPUTextureViewDimension_2D)
+    let f6 = sampEntry(6, sys.WGPUShaderStage_Fragment, sys.WGPUSamplerBindingType_Comparison)
+    let f7 = tex2dEntry(7, sys.WGPUShaderStage_Fragment, sys.WGPUTextureSampleType_Float, sys.WGPUTextureViewDimension_Cube)
+    let f8 = sampEntry(8, sys.WGPUShaderStage_Fragment, sys.WGPUSamplerBindingType_Filtering)
+    let f9 = bufEntry(9, sys.WGPUShaderStage_Fragment, sys.WGPUBufferBindingType_ReadOnlyStorage, u32.toU64(usize.toU32(MATERIAL_BYTES)))
+    let f10 = bufEntry(10, sys.WGPUShaderStage_Vertex, sys.WGPUBufferBindingType_ReadOnlyStorage, 4)
+    let frameEntries = [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10]
+    let frameLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(&gfx.device, &BindGroupLayoutDescriptor.default().withLabel(b"iphys-frame-bgl").withEntries(&frameEntries)),
+      ),
+    )
+    let physPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[frameLayout.reference()])),
+      ),
+    )
+
+    let frameUniformBuf = run createZeroBuf(gfx, b"iphys-frame-u", sys.WGPUBufferUsage_Uniform, FRAME_UNIFORM_BYTES)
+
+    let mut envDesc = SamplerDescriptor.default().withLabel(b"iphys-env-samp")
+    envDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    envDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    envDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    envDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    envDesc.setMipmapFilter(sys.WGPUMipmapFilterMode_Linear)
+    let envSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &envDesc)))
+
+    let mut cmpDesc = SamplerDescriptor.default().withLabel(b"iphys-cmp-samp")
+    cmpDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    cmpDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    cmpDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    cmpDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    cmpDesc.setCompare(sys.WGPUCompareFunction_LessEqual)
+    let cmpSampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &cmpDesc)))
+
+    let mut modelWords = List<u32>.make()
+    run modelWords.appendRepeated(0, capacity * MODEL_WORDS)
+    let mut materialWords = List<u32>.make()
+    run materialWords.appendRepeated(0, capacity * MATERIAL_WORDS)
+    let mut instKind = List<u32>.make()
+    run instKind.appendRepeated(0, capacity)
+    let mut instVariant = List<u32>.make()
+    run instVariant.appendRepeated(0, capacity)
+    let mut viewGroups = List<u32>.make()
+    run viewGroups.appendRepeated(NO_GROUP, capacity * VIEWS)
+    let mut idBits = List<u32>.make()
+    run idBits.appendRepeated(0, capacity)
+    let mut visibleIds = List<u32>.make()
+    run visibleIds.appendRepeated(0, capacity * VIEWS)
+    let mut lightFloats = List<f32>.make()
+    run lightFloats.appendRepeated(0.0, MAX_CLUSTER_LIGHTS * 16)
+
+    return InstancedPhysicalRenderer {
+      shadowRes: shRes,
+      surfaceFormat: surfaceFormat,
+      clusterLayout: move clusterLayout,
+      clusterPipeLayout: move clusterPipeLayout,
+      clusterPipeline: Option<ComputePipeline>.none(),
+      clusterParamsBuf: move clusterParamsBuf,
+      lightsBuf: move lightsBuf,
+      clusterGridBuf: move clusterGridBuf,
+      clusterIndicesBuf: move clusterIndicesBuf,
+      clusterBg: move clusterBg,
+      capacity: capacity,
+      reserved: 0,
+      modelBuf: move storage.modelBuf,
+      materialBuf: move storage.materialBuf,
+      visibleBuf: move storage.visibleBuf,
+      csmLayout: move csmLayout,
+      csmPipeLayout: move csmPipeLayout,
+      csmMod: move csmMod,
+      csmTex: move csmTex,
+      csmAtlasView: move csmAtlasView,
+      csmCascadeBufs: move csmCascadeBufs,
+      csmBgs: move csmBgs,
+      frameLayout: move frameLayout,
+      physPipeLayout: move physPipeLayout,
+      frameUniformBuf: move frameUniformBuf,
+      envSampler: move envSampler,
+      cmpSampler: move cmpSampler,
+      frameBgs: List<BindGroup>.make(),
+      moduleKeys: List<u32>.make(),
+      modules: List<ShaderModule>.make(),
+      pipelineKeys: List<u32>.make(),
+      pipelines: List<RenderPipeline>.make(),
+      modelWords: move modelWords,
+      materialWords: move materialWords,
+      transforms: List<f32>.make(),
+      instKind: move instKind,
+      instVariant: move instVariant,
+      viewGroups: move viewGroups,
+      idBits: move idBits,
+      visibleIds: move visibleIds,
+      groupFirst: [0; 608],
+      groupCount: [0; 608],
+      lastMaterialInstCount: 0,
+      materialsDirty: true,
+      lightFloats: move lightFloats,
+      plan: FramePlan {
+        instCount: 0,
+        shadows: false,
+        clustered: false,
+        lightMode: 0,
+        mainPipes: [0; 32],
+        csmSolid: 0,
+        csmDoubleSided: 0,
+      },
+    }
+  }
+
+  /// Adds a frame bind group lit by the environment cube `envView`. Environments are numbered in
+  /// the order they are added; `ensureCapacity` expects them back in that order.
+  pub effect fn addEnvironment(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    envView: &TextureView,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let fBg = move run createFrameBindGroup(
+      gfx, &self.frameLayout, &self.frameUniformBuf, &self.modelBuf, &self.lightsBuf, &self.clusterGridBuf,
+      &self.clusterIndicesBuf, &self.csmAtlasView, &self.cmpSampler, envView, &self.envSampler,
+      &self.materialBuf, &self.visibleBuf,
+    )
+    run self.frameBgs.append(move fBg)
+  }
+
+  /// Slots a host has reserved for retained instances; they keep their contents between frames.
+  pub fn reservedCount(self: &Self) -> usize {
+    return self.reserved
+  }
+
+  /// Records that a host owns the first `count` slots. `ensureCapacity` must have made room.
+  pub fn setReserved(self: &mut Self, count: usize) -> () {
+    if count > self.reserved {
+      self.reserved = count
+    }
+  }
+
+  /// Grows instance storage to hold `count` instances, keeping what the slots already contain.
+  pub effect fn ensureCapacity(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    envCubes: &[EnvCube],
+    count: usize,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    if count <= self.capacity {
+      return ()
+    }
+    let mut capacity = self.capacity * 2
+    if capacity < count {
+      capacity = count
+    }
+    let extra = capacity - self.capacity
+    run self.modelWords.appendRepeated(0, extra * MODEL_WORDS)
+    run self.materialWords.appendRepeated(0, extra * MATERIAL_WORDS)
+    if self.transforms.length() > 0 {
+      run self.transforms.appendRepeated(0.0, extra * TRS_FLOATS)
+    }
+    run self.instKind.appendRepeated(0, extra)
+    run self.instVariant.appendRepeated(0, extra)
+    run self.viewGroups.appendRepeated(NO_GROUP, extra * VIEWS)
+    run self.idBits.appendRepeated(0, extra)
+    run self.visibleIds.appendRepeated(0, extra * VIEWS)
+
+    let storage = move run createInstanceStorage(gfx, capacity)
+    self.csmBgs.clear()
+    let cascadeBufs = self.csmCascadeBufs.asSlice()
+    let mut ci: usize = 0
+    while ci < cascadeBufs.length {
+      let cBg = move run createCsmBindGroup(gfx, &self.csmLayout, &cascadeBufs[ci], &storage.modelBuf, &storage.visibleBuf)
+      run self.csmBgs.append(move cBg)
+      ci = ci + 1
+    }
+    self.frameBgs.clear()
+    let mut mi: usize = 0
+    while mi < envCubes.length {
+      let fBg = move run createFrameBindGroup(
+        gfx, &self.frameLayout, &self.frameUniformBuf, &storage.modelBuf, &self.lightsBuf, &self.clusterGridBuf,
+        &self.clusterIndicesBuf, &self.csmAtlasView, &self.cmpSampler, &envCubes[mi].view, &self.envSampler,
+        &storage.materialBuf, &storage.visibleBuf,
+      )
+      run self.frameBgs.append(move fBg)
+      mi = mi + 1
+    }
+    self.modelBuf = move storage.modelBuf
+    self.materialBuf = move storage.materialBuf
+    self.visibleBuf = move storage.visibleBuf
+    self.capacity = capacity
+    self.materialsDirty = true
+  }
+
+  pub fn modelWordsMut(self: &mut Self) -> &mut [u32] {
+    return self.modelWords.asMutSlice()
+  }
+
+  pub fn materialWordsMut(self: &mut Self) -> &mut [u32] {
+    return self.materialWords.asMutSlice()
+  }
+
+  pub fn markMaterialsDirty(self: &mut Self) -> () {
+    self.materialsDirty = true
+  }
+
+  pub fn lastMatCount(self: &Self) -> u32 {
+    return self.lastMaterialInstCount
+  }
+
+  /// Records which mesh slot `slot` draws and derives its material variant from the packed material.
+  pub fn setInstanceKind(self: &mut Self, slot: usize, kind: u32) -> () {
+    let mat = self.materialWords.asSlice()
+    let b = slot * MATERIAL_WORDS
+    let mut variant: u32 = 0
+    if f32.fromBits(mat[b + 10]) > 0.001 {
+      variant = variant | KEY_CLEARCOAT
+    }
+    if f32.max(f32.fromBits(mat[b + 12]), f32.max(f32.fromBits(mat[b + 13]), f32.fromBits(mat[b + 14]))) > 0.001 {
+      variant = variant | KEY_SHEEN
+    }
+    if f32.fromBits(mat[b + 16]) > 0.0001 {
+      variant = variant | KEY_TRANSMISSION
+    }
+    if f32.fromBits(mat[b + 7]) > 0.0 {
+      variant = variant | KEY_CUTOUT
+    }
+    self.instKind.set(slot, kind)
+    self.instVariant.set(slot, variant)
+  }
+
+  pub fn packAlignedMeshSlot(
+    self: &mut Self,
+    slot: usize,
+    words: &[u32],
+    w: usize,
+    anyAlphaCutoff: &mut bool,
+  ) -> bool {
+    if w + 43 > words.length {
+      return false
+    }
+    let expMask: u32 = 0x7F800000
+    let expInc: u32 = 0x00800000
+    let oneBits: u32 = f32.toBits(1.0)
+
+    let m0w = words[w + 4]
+    let m1w = words[w + 5]
+    let m2w = words[w + 6]
+    let m3w = words[w + 7]
+    let m4w = words[w + 8]
+    let m5w = words[w + 9]
+    let m6w = words[w + 10]
+    let m7w = words[w + 11]
+    let m8w = words[w + 12]
+    let m9w = words[w + 13]
+    let m10w = words[w + 14]
+    let m11w = words[w + 15]
+    let m12w = words[w + 16]
+    let m13w = words[w + 17]
+    let m14w = words[w + 18]
+    let m15w = words[w + 19]
+
+    let badBits: u32 = ((m0w & expMask) + expInc)
+      | ((m1w & expMask) + expInc)
+      | ((m2w & expMask) + expInc)
+      | ((m3w & expMask) + expInc)
+      | ((m4w & expMask) + expInc)
+      | ((m5w & expMask) + expInc)
+      | ((m6w & expMask) + expInc)
+      | ((m7w & expMask) + expInc)
+      | ((m8w & expMask) + expInc)
+      | ((m9w & expMask) + expInc)
+      | ((m10w & expMask) + expInc)
+      | ((m11w & expMask) + expInc)
+      | ((m12w & expMask) + expInc)
+      | ((m13w & expMask) + expInc)
+      | ((m14w & expMask) + expInc)
+      | ((m15w & expMask) + expInc)
+
+    if !writeAlignedModel16(
+      self.modelWords.asMutSlice(), slot * MODEL_WORDS,
+      m0w, m1w, m2w, m3w, m4w, m5w, m6w, m7w,
+      m8w, m9w, m10w, m11w, m12w, m13w, m14w, m15w,
+    ) {
+      return false
+    }
+
+    let flagW: u32 = if (words[w + 2] & 1) != 0 { oneBits } else { 0 }
+
+    let mut dirty = false
+    let matOk = packAlignedMaterialSlot(
+      self.materialWords.asMutSlice(),
+      slot * MATERIAL_WORDS,
+      words,
+      w,
+      badBits,
+      flagW,
+      &mut anyAlphaCutoff,
+      &mut dirty,
+    )
+    if dirty {
+      self.materialsDirty = true
+    }
+    return matOk
+  }
+
+  /// Writes the model matrix and material of `slot`.
+  pub fn writeInstanceSlot(
+    self: &mut Self,
+    slot: usize,
+    model: &[f32; 16],
+    baseColor: [f32; 4],
+    emissiveCutoff: [f32; 4],
+    mrClearcoat: [f32; 4],
+    sheenTrans: [f32; 4],
+    transmissionParams: [f32; 4],
+    attenFlags: [f32; 4],
+  ) -> () {
+    let mut mDst = self.modelWords.asMutSlice()
+    writeMat4Words(&mut mDst, slot * MODEL_WORDS, model)
+    self.writeMaterialSlot(slot, baseColor, emissiveCutoff, mrClearcoat, sheenTrans, transmissionParams, attenFlags)
+  }
+
+  /// Writes the material of `slot`; `attenFlags[3]` is `1.0` for an unlit instance and `0.0` otherwise.
+  pub fn writeMaterialSlot(
+    self: &mut Self,
+    slot: usize,
+    baseColor: [f32; 4],
+    emissiveCutoff: [f32; 4],
+    mrClearcoat: [f32; 4],
+    sheenTrans: [f32; 4],
+    transmissionParams: [f32; 4],
+    attenFlags: [f32; 4],
+  ) -> () {
+    let words: [u32; 24] = [
+      f32.toBits(baseColor[0]), f32.toBits(baseColor[1]), f32.toBits(baseColor[2]), f32.toBits(baseColor[3]),
+      f32.toBits(emissiveCutoff[0]), f32.toBits(emissiveCutoff[1]), f32.toBits(emissiveCutoff[2]), f32.toBits(emissiveCutoff[3]),
+      f32.toBits(mrClearcoat[0]), f32.toBits(mrClearcoat[1]), f32.toBits(mrClearcoat[2]), f32.toBits(mrClearcoat[3]),
+      f32.toBits(sheenTrans[0]), f32.toBits(sheenTrans[1]), f32.toBits(sheenTrans[2]), f32.toBits(sheenTrans[3]),
+      f32.toBits(transmissionParams[0]), f32.toBits(transmissionParams[1]), f32.toBits(transmissionParams[2]), f32.toBits(transmissionParams[3]),
+      f32.toBits(attenFlags[0]), f32.toBits(attenFlags[1]), f32.toBits(attenFlags[2]), f32.toBits(attenFlags[3]),
+    ]
+    if writeMaterialDiff24(self.materialWords.asMutSlice(), slot * MATERIAL_WORDS, &words) {
+      self.materialsDirty = true
+    }
+  }
+
+  /// Address in linear memory of the transform array: `TRS_FLOATS` floats per slot holding
+  /// position, rotation (radians, applied Y then X then Z) and scale. Allocates it on first use;
+  /// like the model matrices it moves whenever `ensureCapacity` grows the storage.
+  pub effect fn transformsAddress(self: &mut Self) -> usize ! OutOfMemoryError ? &mut Allocator {
+    if self.transforms.length() == 0 {
+      run self.transforms.appendRepeated(0.0, self.capacity * TRS_FLOATS)
+    }
+    return Pointer.address(Pointer.fromRef(&self.transforms.asSlice()[0]))
+  }
+
+  /// Builds the model matrices of the first `count` slots from the transform array.
+  pub fn composeFromTransforms(self: &mut Self, count: usize) -> () {
+    if self.transforms.length() >= count * TRS_FLOATS {
+      composeTransforms(self.transforms.asSlice(), self.modelWords.asMutSlice(), count)
+      settleComposedOnce(self.transforms.asMutSlice(), count)
+    }
+  }
+
+  /// Address in linear memory of the model matrices: 16 `f32` per slot, column-major. A host may
+  /// write them in place; the address changes whenever `ensureCapacity` grows the storage.
+  pub fn modelWordsAddress(self: &Self) -> usize {
+    return Pointer.address(Pointer.fromRef(&self.modelWords.asSlice()[0]))
+  }
+
+  effect fn ensureModule(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    key: u32,
+  ) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let keys = self.moduleKeys.asSlice()
+    let mut i: usize = 0
+    while i < keys.length {
+      if keys[i] == key {
+        return i
+      }
+      i = i + 1
+    }
+    let wgsl = move run buildVariantWgsl(key)
+    let module = run compileShaderModule(gfx, b"iphys_pbr", Bytes.asSlice(&wgsl))
+    run self.modules.append(move module)
+    run self.moduleKeys.append(key)
+    return self.moduleKeys.length() - 1
+  }
+
+  /// Index of the pipeline for `key`, compiling its shader module and pipeline on first use.
+  effect fn ensurePipeline(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    key: u32,
+  ) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let keys = self.pipelineKeys.asSlice()
+    let mut i: usize = 0
+    while i < keys.length {
+      if keys[i] == key {
+        return i
+      }
+      i = i + 1
+    }
+    let cull = if (key & KEY_DOUBLE_SIDED) != 0 { sys.WGPUCullMode_None } else { sys.WGPUCullMode_Back }
+    if (key & KEY_CSM) != 0 {
+      let pipe = run createCsmPipelineVariant(gfx, &self.csmPipeLayout, &self.csmMod, cull, b"iphys-csm-pipe")
+      run self.pipelines.append(move pipe)
+    } else {
+      let mi = run self.ensureModule(gfx, key & ~KEY_DOUBLE_SIDED)
+      let format = if (key & KEY_DIRECT) != 0 { self.surfaceFormat } else { sys.WGPUTextureFormat_RGBA16Float }
+      let pipe = run createPhysPipelineVariant(
+        gfx, &self.physPipeLayout, &self.modules.asSlice()[mi], b"vs", b"fs", format, cull, b"iphys-pbr-pipe",
+      )
+      run self.pipelines.append(move pipe)
+    }
+    run self.pipelineKeys.append(key)
+    return self.pipelineKeys.length() - 1
+  }
+
+  /// Culls and groups the slots `[0, instanceCount)` and `[extraBase, extraBase + extraCount)`,
+  /// compiles the pipelines the frame needs, and uploads instance data, lights and frame
+  /// uniforms. Call once before encoding the frame.
+  pub effect fn prepareFrame(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    mega: &PrimitiveMegaMesh,
+    params: PhysicalSceneParams,
+    vpMat: &[f32; 16],
+    csm: CsmConfig,
+    instanceCount: u32,
+    extraBase: u32,
+    extraCount: u32,
+    lights: &[ClusterLight],
+    shadowsEnabled: bool,
+    directOut: bool,
+    exposure: f32,
+    agxOn: bool,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.prepareFrameFull(
+      gfx,
+      mega,
+      params,
+      vpMat,
+      csm,
+      instanceCount,
+      extraBase,
+      extraCount,
+      lights,
+      shadowsEnabled,
+      false,
+      directOut,
+      exposure,
+      agxOn,
+    )
+  }
+
+  /// Like `prepareFrame`, allowing external sparse custom-mesh shadow casters even when `instanceCount == 0`.
+  pub effect fn prepareFrameFull(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    mega: &PrimitiveMegaMesh,
+    params: PhysicalSceneParams,
+    vpMat: &[f32; 16],
+    csm: CsmConfig,
+    instanceCount: u32,
+    extraBase: u32,
+    extraCount: u32,
+    lights: &[ClusterLight],
+    shadowsEnabled: bool,
+    hasExtraShadowCasters: bool,
+    directOut: bool,
+    exposure: f32,
+    agxOn: bool,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let instCount = u32.toUsize(instanceCount)
+    let extraStart = u32.toUsize(extraBase)
+    let extraLen = u32.toUsize(extraCount)
+    let drawn = instCount + extraLen
+    let shadows = shadowsEnabled && (drawn > 0 || hasExtraShadowCasters)
+
+    let activeLights = if lights.length > MAX_CLUSTER_LIGHTS { MAX_CLUSTER_LIGHTS } else { lights.length }
+    let mut allPoint = true
+    let mut li: usize = 0
+    while li < activeLights {
+      let kind = lights[li].spotKind[1]
+      if kind < 0.5 || kind > 1.5 {
+        allPoint = false
+      }
+      li = li + 1
+    }
+    let fastLights = allPoint && activeLights <= 8
+    let clustered = !fastLights && activeLights > 16
+
+    let mut viewMat = mat4Identity()
+    if shadows || clustered {
+      viewMat = lookAtRh(params.camera.eye, params.camera.target, params.camera.up)
+    }
+
+    let mut s0: f32 = 4.5
+    let mut s1: f32 = 14.0
+    let mut s2: f32 = 42.0
+    let mut cascadeVps: [[f32; 16]; 3] = [mat4Identity(), mat4Identity(), mat4Identity()]
+    if shadows {
+      s0 = f32.max(params.camera.near + 0.1, csm.splits[0])
+      s1 = f32.max(s0 + 0.5, csm.splits[1])
+      s2 = f32.max(s1 + 1.0, csm.splits[2])
+      cascadeVps[0] = computeCascadeViewProj(params.camera, params.sunDirToLight, params.camera.near, s0, self.shadowRes)
+      cascadeVps[1] = computeCascadeViewProj(params.camera, params.sunDirToLight, s0 * 0.9, s1, self.shadowRes)
+      cascadeVps[2] = computeCascadeViewProj(params.camera, params.sunDirToLight, s1 * 0.9, s2, self.shadowRes)
+      let cascadeBufSlice = self.csmCascadeBufs.asSlice()
+      let mut ci: usize = 0
+      while ci < 3 {
+        gfx.queue.writeBuffer(&cascadeBufSlice[ci], 0, Slice.asBytes<f32>(&cascadeVps[ci]))
+        ci = ci + 1
+      }
+    }
+
+    // Draw list: visible slot numbers per draw group.
+    let visibleCount = compileDrawList(
+      self.modelWords.asSlice(),
+      self.instKind.asSlice(),
+      self.instVariant.asSlice(),
+      self.viewGroups.asMutSlice(),
+      self.idBits.asMutSlice(),
+      self.visibleIds.asMutSlice(),
+      &mut self.groupFirst,
+      &mut self.groupCount,
+      &mega.lodError,
+      instCount,
+      extraStart,
+      extraLen,
+      vpMat,
+      u32.toF32(params.height),
+      shadows,
+      &cascadeVps,
+      u32.toF32(self.shadowRes),
+    )
+
+    // Pipelines for the material variants in view, and for the shadow pass.
+    let mut baseKey: u32 = 0
+    if directOut {
+      baseKey = baseKey | KEY_DIRECT
+    }
+    if shadows {
+      baseKey = baseKey | KEY_SHADOWS
+    }
+    if clustered {
+      baseKey = baseKey | KEY_LIGHT_CLUSTERED
+    } else if !fastLights {
+      baseKey = baseKey | KEY_LIGHT_LIST
+    }
+    let mut plan = FramePlan {
+      instCount: drawn,
+      shadows: shadows,
+      clustered: clustered,
+      lightMode: if clustered { 2 } else if !fastLights { 1 } else { 0 },
+      mainPipes: [0; 32],
+      csmSolid: 0,
+      csmDoubleSided: 0,
+    }
+    let mut variant: usize = 0
+    while variant < MATERIAL_VARIANTS {
+      let mut anySolid = false
+      let mut anyDouble = false
+      let mut slot: usize = 0
+      while slot < MESH_SLOTS {
+        if self.groupCount[variant * MESH_SLOTS + slot] > 0 {
+          if slotIsDoubleSided(slot) {
+            anyDouble = true
+          } else {
+            anySolid = true
+          }
+        }
+        slot = slot + 1
+      }
+      let variantKey = baseKey | usize.toU32(variant)
+      if anySolid {
+        plan.mainPipes[variant * 2] = run self.ensurePipeline(gfx, variantKey)
+      }
+      if anyDouble {
+        plan.mainPipes[variant * 2 + 1] = run self.ensurePipeline(gfx, variantKey | KEY_DOUBLE_SIDED)
+      }
+      variant = variant + 1
+    }
+    if clustered && self.clusterPipeline.isNone() {
+      let clusterMod = run compileShaderModule(gfx, b"iphys_cluster_cull", clusterCull())
+      let clusterCs = ComputeState.default().withModule(&clusterMod).withEntryPoint(b"cs_main")
+      let clusterDesc = ComputePipelineDescriptor.default().withLabel(b"iphys-cluster-pipe").withLayout(&self.clusterPipeLayout).withCompute(clusterCs)
+      let pipe = run createComputePipeline(gfx, &clusterDesc)
+      self.clusterPipeline = Option<ComputePipeline>.some(move pipe)
+    }
+    if shadows {
+      plan.csmSolid = run self.ensurePipeline(gfx, KEY_CSM)
+      plan.csmDoubleSided = run self.ensurePipeline(gfx, KEY_CSM | KEY_DOUBLE_SIDED)
+    }
+    self.plan = plan
+
+    // Uploads.
+    if drawn > 0 {
+      // Models: the main range, then the extra range when it does not follow it directly.
+      let mainEnd = if extraStart == instCount { instCount + extraLen } else { instCount }
+      if mainEnd > 0 {
+        let usedM = Slice.view<u32>(self.modelWords.asSlice(), 0, mainEnd * MODEL_WORDS)
+        gfx.queue.writeBuffer(&self.modelBuf, 0, Slice.asBytes<u32>(usedM))
+      }
+      if extraStart != instCount && extraLen > 0 {
+        let extraM = Slice.view<u32>(self.modelWords.asSlice(), extraStart * MODEL_WORDS, extraLen * MODEL_WORDS)
+        gfx.queue.writeBuffer(&self.modelBuf, u32.toU64(usize.toU32(extraStart * MODEL_BYTES)), Slice.asBytes<u32>(extraM))
+      }
+      let extent = if extraLen > 0 { extraStart + extraLen } else { instCount }
+      let extentU32 = usize.toU32(extent)
+      if self.materialsDirty || extentU32 != self.lastMaterialInstCount {
+        let usedMat = Slice.view<u32>(self.materialWords.asSlice(), 0, extent * MATERIAL_WORDS)
+        gfx.queue.writeBuffer(&self.materialBuf, 0, Slice.asBytes<u32>(usedMat))
+        self.materialsDirty = false
+        self.lastMaterialInstCount = extentU32
+      }
+      if visibleCount > 0 {
+        let usedIds = Slice.view<u32>(self.visibleIds.asSlice(), 0, visibleCount)
+        gfx.queue.writeBuffer(&self.visibleBuf, 0, Slice.asBytes<u32>(usedIds))
+      }
+    }
+
+    let mut ff: [f32; 176] = [0.0; 176]
+    writeMat4Floats(&mut ff, 0, vpMat)
+    if shadows || clustered {
+      writeMat4Floats(&mut ff, 16, &viewMat)
+      writeMat4Floats(&mut ff, 32, &cascadeVps[0])
+      writeMat4Floats(&mut ff, 48, &cascadeVps[1])
+      writeMat4Floats(&mut ff, 64, &cascadeVps[2])
+    }
+
+    if fastLights {
+      li = 0
+      while li < activeLights {
+        let l = lights[li]
+        let rad = f32.max(l.posRadius[3], 0.05)
+        let invR2 = 1.0 / (rad * rad)
+        let inten = l.colorIntensity[3]
+        writeVec4Floats(&mut ff, 80 + li * 8, l.posRadius[0], l.posRadius[1], l.posRadius[2], invR2)
+        writeVec4Floats(&mut ff, 84 + li * 8, l.colorIntensity[0] * inten, l.colorIntensity[1] * inten, l.colorIntensity[2] * inten, inten)
+        li = li + 1
+      }
+    } else if activeLights > 0 {
+      let mut lightDst = self.lightFloats.asMutSlice()
+      li = 0
+      while li < activeLights {
+        let l = lights[li]
+        let b = li * 16
+        let rad = f32.max(l.posRadius[3], 0.05)
+        let invR2 = 1.0 / (rad * rad)
+        let inten = l.colorIntensity[3]
+        writeVec4Floats(&mut lightDst, b + 0, l.posRadius[0], l.posRadius[1], l.posRadius[2], rad)
+        writeVec4Floats(&mut lightDst, b + 4, l.colorIntensity[0] * inten, l.colorIntensity[1] * inten, l.colorIntensity[2] * inten, inten)
+        writeVec4Floats(&mut lightDst, b + 8, l.dirInner[0], l.dirInner[1], l.dirInner[2], l.dirInner[3])
+        writeVec4Floats(&mut lightDst, b + 12, l.spotKind[0], l.spotKind[1], invR2, l.spotKind[3])
+        li = li + 1
+      }
+      let lightView = Slice.view<f32>(self.lightFloats.asSlice(), 0, activeLights * 16)
+      gfx.queue.writeBuffer(&self.lightsBuf, 0, Slice.asBytes<f32>(lightView))
+
+      if clustered {
+        let aspect = f32.max(0.001, params.camera.aspect)
+        let projMat = if params.camera.ortho {
+          let hh = params.camera.orthoHalfH
+          let hw = hh * aspect
+          orthographicRhZo(-hw, hw, -hh, hh, params.camera.near, params.camera.far)
+        } else {
+          perspectiveRhZo(params.camera.fovYRad, aspect, params.camera.near, params.camera.far)
+        }
+        let invProj = match mat4Inverse(projMat) {
+          Option<[f32; 16]>.Some { value } => value
+          Option<[f32; 16]>.None => mat4Identity()
+        }
+        let mut cpFloats: [f32; 36] = [0.0; 36]
+        writeMat4Floats(&mut cpFloats, 0, &invProj)
+        writeMat4Floats(&mut cpFloats, 16, &viewMat)
+        writeVec4Floats(
+          &mut cpFloats,
+          32,
+          params.camera.near,
+          params.camera.far,
+          u32.toF32(usize.toU32(activeLights)),
+          u32.toF32(usize.toU32(CLUSTER_TOTAL)),
+        )
+        gfx.queue.writeBuffer(&self.clusterParamsBuf, 0, Slice.asBytes<f32>(&cpFloats))
+      }
+    }
+
+    writeVec4Floats(&mut ff, 144, s0, s1, s2, csm.lightWorldSize)
+    writeVec4Floats(&mut ff, 148, params.camera.eye.x, params.camera.eye.y, params.camera.eye.z, params.timeSec)
+    writeVec4Floats(&mut ff, 152, params.sunDirToLight.x, params.sunDirToLight.y, params.sunDirToLight.z, params.sunIntensity)
+    writeVec4Floats(&mut ff, 156, params.sunColor[0], params.sunColor[1], params.sunColor[2], params.ambientStrength)
+    writeVec4Floats(&mut ff, 160, 8.0, 4.0, 8.0, params.camera.near)
+    let invW = 1.0 / f32.max(1.0, u32.toF32(params.width))
+    let invH = 1.0 / f32.max(1.0, u32.toF32(params.height))
+    writeVec4Floats(&mut ff, 164, invW, invH, params.camera.far, params.envStrength)
+    writeVec4Floats(
+      &mut ff,
+      168,
+      if shadows { 1.0 } else { 0.0 },
+      u32.toF32(usize.toU32(activeLights)),
+      if clustered { 1.0 } else { 0.0 },
+      0.0,
+    )
+    writeVec4Floats(&mut ff, 172, exposure, if agxOn { 1.0 } else { 0.0 }, 0.0, 0.0)
+    gfx.queue.writeBuffer(&self.frameUniformBuf, 0, Slice.asBytes<f32>(&ff))
+  }
+
+  /// Draws the 32 mesh groups starting at `groupBase` whose sidedness matches `doubleSided`.
+  /// Primitive meshes need the mega mesh bound; a text mesh binds its own buffers.
+  effect fn drawGroups(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    pass: &mut gpu.RenderPassEncoder<'_>,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+    groupBase: usize,
+    doubleSided: bool,
+    megaBound: &mut bool,
+  ) -> () ! GfxError {
+    let mut slot: usize = 0
+    while slot < MESH_SLOTS {
+      let count = self.groupCount[groupBase + slot]
+      if count > 0 && slotIsDoubleSided(slot) == doubleSided {
+        let first = self.groupFirst[groupBase + slot]
+        if slot < TEXT_SLOT_BASE {
+          if !megaBound.* {
+            pass.setVertexBuffer(0, &mega.vertexBuffer, 0, WGPU_WHOLE_SIZE)
+            pass.setIndexBuffer(&mega.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE)
+            megaBound.* = true
+          }
+          let sl = mega.slices[slot]
+          pass.drawIndexed(sl.indexCount, count, sl.firstIndex, sl.baseVertex, first)
+        } else {
+          let mesh = run resources.getMesh(gfx, textMeshes[slot - TEXT_SLOT_BASE])
+          pass.setVertexBuffer(0, &mesh.vertexBuffer, 0, WGPU_WHOLE_SIZE)
+          pass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE)
+          megaBound.* = false
+          pass.drawIndexed(mesh.indexCount, count, 0, 0, first)
+        }
+      }
+      slot = slot + 1
+    }
+  }
+
+  /// Whether any of the 32 mesh groups from `groupBase` with that sidedness has instances.
+  fn anyGroup(self: &Self, groupBase: usize, doubleSided: bool) -> bool {
+    let mut slot: usize = 0
+    while slot < MESH_SLOTS {
+      if self.groupCount[groupBase + slot] > 0 && slotIsDoubleSided(slot) == doubleSided {
+        return true
+      }
+      slot = slot + 1
+    }
+    return false
+  }
+
+  /// Draws every material variant's groups for the camera view into an open render pass.
+  effect fn drawMainView(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    pass: &mut gpu.RenderPassEncoder<'_>,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+    frameBg: &BindGroup,
+  ) -> () ! GfxError {
+    let pipes = self.pipelines.asSlice()
+    let mut megaBound = false
+    let mut bgBound = false
+    let mut variant: usize = 0
+    while variant < MATERIAL_VARIANTS {
+      let groupBase = variant * MESH_SLOTS
+      let mut side: usize = 0
+      while side < 2 {
+        let doubleSided = side == 1
+        if self.anyGroup(groupBase, doubleSided) {
+          pass.setPipeline(&pipes[self.plan.mainPipes[variant * 2 + side]])
+          if !bgBound {
+            pass.setBindGroup(0, frameBg, &[])
+            bgBound = true
+          }
+          run self.drawGroups(gfx, resources, &mut pass, mega, textMeshes, groupBase, doubleSided, &mut megaBound)
+        }
+        side = side + 1
+      }
+      variant = variant + 1
+    }
+  }
+
+  pub fn frameLayoutRef(self: &Self) -> &BindGroupLayout {
+    return &self.frameLayout
+  }
+
+  pub fn frameBgAt(self: &Self, moodSlot: usize) -> &BindGroup {
+    return &self.frameBgs.asSlice()[moodSlot]
+  }
+
+  pub fn csmAtlasViewRef(self: &Self) -> &TextureView {
+    return &self.csmAtlasView
+  }
+
+  pub fn csmCascadeBufAt(self: &Self, cascade: usize) -> &Buffer {
+    return &self.csmCascadeBufs.asSlice()[cascade]
+  }
+
+  pub fn shadowsActive(self: &Self) -> bool {
+    return self.plan.shadows
+  }
+
+  pub fn lightModeCode(self: &Self) -> u32 {
+    return self.plan.lightMode
+  }
+
+  /// Encodes the cluster-cull compute pass and the shadow atlas pass that the plan asks for.
+  pub effect fn encodePrePasses(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    encoder: &mut gpu.CommandEncoder,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+  ) -> () ! GfxError {
+    if self.plan.clustered {
+      let mut cPass = run unwrapGpu<gpu.ComputePassEncoder>(
+        move run Effect.result(encoder.beginComputePass(&ComputePassDescriptor.default())),
+      )
+      match &self.clusterPipeline {
+        Option<ComputePipeline>.Some { value } => {
+          cPass.setPipeline(&value)
+          cPass.setBindGroup(0, &self.clusterBg, &[])
+          cPass.dispatchWorkgroups(4, 1, 1)
+        }
+        Option<ComputePipeline>.None => {}
+      }
+      cPass.end()
+    }
+
+    if self.plan.shadows {
+      let pipes = self.pipelines.asSlice()
+      let cascadeBgSlice = self.csmBgs.asSlice()
+      let mut shDa = RenderPassDepthStencilAttachment.default().withView(&self.csmAtlasView)
+      shDa.setDepthLoadOp(sys.WGPULoadOp_Clear)
+      shDa.setDepthStoreOp(sys.WGPUStoreOp_Store)
+      shDa.setDepthClearValue(1.0)
+      let emptyColors: [RenderPassColorAttachment<'static>; 0] = []
+      let shRpDesc = RenderPassDescriptor.default().withColorAttachments(&emptyColors).withDepthStencilAttachment(&shDa)
+      let mut shPass = run unwrapGpu<gpu.RenderPassEncoder>(move run Effect.result(encoder.beginRenderPass(&shRpDesc)))
+      let tileSize = u32.toF32(self.shadowRes)
+      let mut megaBound = false
+      let mut ci: usize = 0
+      while ci < 3 {
+        let groupBase = MAIN_GROUPS + ci * MESH_SLOTS
+        let anySolid = self.anyGroup(groupBase, false)
+        let anyDouble = self.anyGroup(groupBase, true)
+        if anySolid || anyDouble {
+          let tileX = usize.toU32(ci) * self.shadowRes
+          shPass.setViewport(u32.toF32(tileX), 0.0, tileSize, tileSize, 0.0, 1.0)
+          shPass.setScissorRect(tileX, 0, self.shadowRes, self.shadowRes)
+          shPass.setBindGroup(0, &cascadeBgSlice[ci], &[])
+          if anySolid {
+            shPass.setPipeline(&pipes[self.plan.csmSolid])
+            run self.drawGroups(gfx, resources, &mut shPass, mega, textMeshes, groupBase, false, &mut megaBound)
+          }
+          if anyDouble {
+            shPass.setPipeline(&pipes[self.plan.csmDoubleSided])
+            run self.drawGroups(gfx, resources, &mut shPass, mega, textMeshes, groupBase, true, &mut megaBound)
+          }
+        }
+        ci = ci + 1
+      }
+      shPass.end()
+    }
+  }
+
+  /// Encodes HDR Physical PBR + Sky Dome + optional ShaderGraph Orb into `encoder` (without pre-passes).
+  /// Caller must invoke `encodePrePasses` first.
+  pub effect fn encodeHdrMainPassOnly(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    encoder: &mut gpu.CommandEncoder,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+    clearColor: [f32; 4],
+    moodId: usize,
+    hdrOut: TextureHandle,
+    depthOut: TextureHandle,
+    skyPipeline: &RenderPipeline,
+    skyBg: &BindGroup,
+    skyIndexBuf: &Buffer,
+    skyIndexCount: u32,
+    orbEnabled: bool,
+    orbPipeline: &RenderPipeline,
+    orbBg: &BindGroup,
+  ) -> () ! GfxError {
+    let hdrTexRec = run resources.getTexture(gfx, hdrOut)
+    let depthTexRec = run resources.getTexture(gfx, depthOut)
+    let mut clearC = Color.default()
+    clearC.setR(f32.toF64(clearColor[0]))
+    clearC.setG(f32.toF64(clearColor[1]))
+    clearC.setB(f32.toF64(clearColor[2]))
+    clearC.setA(f32.toF64(clearColor[3]))
+    let mut ca = RenderPassColorAttachment.default().withView(&hdrTexRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(clearC)
+    let colors = [ca]
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&depthTexRec.view)
+    da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    da.setDepthClearValue(1.0)
+    let mut pPass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da))),
+    )
+    if self.plan.instCount > 0 {
+      run self.drawMainView(gfx, resources, &mut pPass, mega, textMeshes, &self.frameBgs.asSlice()[moodId])
+    }
+
+    pPass.setPipeline(skyPipeline)
+    pPass.setBindGroup(0, skyBg, &[])
+    pPass.setIndexBuffer(skyIndexBuf, sys.WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE)
+    pPass.drawIndexed(skyIndexCount, 1, 0, 0, 0)
+
+    if orbEnabled {
+      // The orb is the finest unit sphere.
+      let sphere = mega.slices[0]
+      pPass.setPipeline(orbPipeline)
+      pPass.setBindGroup(0, orbBg, &[])
+      pPass.setVertexBuffer(0, &mega.vertexBuffer, 0, WGPU_WHOLE_SIZE)
+      pPass.setIndexBuffer(&mega.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE)
+      pPass.drawIndexed(sphere.indexCount, 1, sphere.firstIndex, sphere.baseVertex, 0)
+    }
+
+    pPass.end()
+  }
+
+  /// Encodes pre-passes + HDR Physical PBR + Sky Dome + optional ShaderGraph Orb into `encoder`.
+  /// `prepareFrame` must have run for this frame with `directOut = false`.
+  pub effect fn encodeFramePasses(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    encoder: &mut gpu.CommandEncoder,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+    clearColor: [f32; 4],
+    moodId: usize,
+    hdrOut: TextureHandle,
+    depthOut: TextureHandle,
+    skyPipeline: &RenderPipeline,
+    skyBg: &BindGroup,
+    skyIndexBuf: &Buffer,
+    skyIndexCount: u32,
+    orbEnabled: bool,
+    orbPipeline: &RenderPipeline,
+    orbBg: &BindGroup,
+  ) -> () ! GfxError {
+    run self.encodePrePasses(gfx, resources, &mut encoder, mega, textMeshes)
+    run self.encodeHdrMainPassOnly(
+      gfx,
+      resources,
+      &mut encoder,
+      mega,
+      textMeshes,
+      clearColor,
+      moodId,
+      hdrOut,
+      depthOut,
+      skyPipeline,
+      skyBg,
+      skyIndexBuf,
+      skyIndexCount,
+      orbEnabled,
+      orbPipeline,
+      orbBg,
+    )
+  }
+
+  /// Encodes fast Swapchain-Direct PBR + Sky Dome directly into `surfView` (`depthStoreOp = Discard`).
+  /// `prepareFrame` must have run for this frame with `directOut = true`.
+  pub effect fn encodeDirectSwapchainPasses(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    encoder: &mut gpu.CommandEncoder,
+    mega: &PrimitiveMegaMesh,
+    textMeshes: &[MeshHandle; 8],
+    moodId: usize,
+    surfView: &TextureView,
+    depthOut: TextureHandle,
+    skyDirectPipeline: &RenderPipeline,
+    skyBg: &BindGroup,
+    skyIndexBuf: &Buffer,
+    skyIndexCount: u32,
+  ) -> () ! GfxError {
+    run self.encodePrePasses(gfx, resources, &mut encoder, mega, textMeshes)
+
+    let depthTexRec = run resources.getTexture(gfx, depthOut)
+    let mut ca = RenderPassColorAttachment.default().withView(surfView)
+    ca.setLoadOp(sys.WGPULoadOp_Clear)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    ca.setClearValue(Color.default())
+    let colors = [ca]
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&depthTexRec.view)
+    da.setDepthLoadOp(sys.WGPULoadOp_Clear)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Discard)
+    da.setDepthClearValue(1.0)
+    let mut pPass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(encoder.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors).withDepthStencilAttachment(&da))),
+    )
+    if self.plan.instCount > 0 {
+      run self.drawMainView(gfx, resources, &mut pPass, mega, textMeshes, &self.frameBgs.asSlice()[moodId])
+    }
+
+    pPass.setPipeline(skyDirectPipeline)
+    pPass.setBindGroup(0, skyBg, &[])
+    pPass.setIndexBuffer(skyIndexBuf, sys.WGPUIndexFormat_Uint16, 0, WGPU_WHOLE_SIZE)
+    pPass.drawIndexed(skyIndexCount, 1, 0, 0, 0)
+    pPass.end()
+  }
+}

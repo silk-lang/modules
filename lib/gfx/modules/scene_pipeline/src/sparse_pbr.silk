@@ -1,0 +1,829 @@
+//! Target-neutral sparse custom-mesh & textured PBR renderer sharing `InstancedPhysicalRenderer`
+//! frame lighting/IBL/CSM uniforms while adding per-draw albedo textures (with premul-alpha
+//! un-premultiply), alpha-cutout CSM shadow casting, and sorted premul-linear transparency.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createRenderPipeline }
+import gfx_gpu.staging { createBufferWithBytes }
+import gfx_math.vec4 { Vec3 }
+import gfx_render.resources { GpuMesh, MeshHandle, ResourceStore, TextureHandle }
+import instanced_physical { InstancedPhysicalRenderer }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BlendComponent,
+  BlendState,
+  BufferBindingLayout,
+  ColorTargetState,
+  DepthStencilState,
+  Extent3D,
+  FragmentState,
+  MultisampleState,
+  Origin3D,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TexelCopyBufferLayout,
+  TexelCopyTextureInfo,
+  TextureBindingLayout,
+  TextureDescriptor,
+  TextureViewDescriptor,
+  VertexAttribute,
+  VertexBufferLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  CommandEncoder,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  Texture,
+  TextureView,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+const MAX_SPARSE_DRAWS: usize = 128
+const SPARSE_UNIFORM_STRIDE: usize = 256
+const SPARSE_UNIFORM_BYTES: u64 = 160
+const WGPU_WHOLE_SIZE: u64 = 0xFFFFFFFFFFFFFFFF
+
+const KEY_ALBEDO_TEX: u32 = 1
+const KEY_CUTOUT: u32 = 2
+const KEY_TRANSPARENT: u32 = 4
+const KEY_DOUBLE_SIDED: u32 = 8
+const KEY_SHADOWS: u32 = 16
+const KEY_LIGHT_LIST: u32 = 32
+const KEY_LIGHT_CLUSTERED: u32 = 64
+const KEY_CSM: u32 = 128
+
+const CSM_SPARSE_WGSL: &[u8] = b"@group(0) @binding(0) var<uniform> uCascade: mat4x4<f32>;\nstruct SparseDrawUniforms {\n  model: mat4x4<f32>,\n  baseColor: vec4<f32>,\n  emissiveAndCutoff: vec4<f32>,\n  mrClearcoat: vec4<f32>,\n  sheenTrans: vec4<f32>,\n  transmissionParams: vec4<f32>,\n  attenuationAndFlags: vec4<f32>,\n};\n@group(1) @binding(0) var<uniform> draw: SparseDrawUniforms;\n@group(1) @binding(1) var albedoTex: texture_2d<f32>;\n@group(1) @binding(2) var albedoSamp: sampler;\n\nstruct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n  @location(0) uv: vec2<f32>,\n};\n\n@vertex\nfn vs(@location(0) pos: vec3<f32>, @location(2) uv: vec2<f32>) -> VsOut {\n  var out: VsOut;\n  out.clipPos = uCascade * (draw.model * vec4<f32>(pos, 1.0));\n  out.uv = uv;\n  return out;\n}\n\n@fragment\nfn fs(input: VsOut) {\n  var alpha = draw.baseColor.a;\n  if (HAS_ALBEDO_TEX) {\n    let tex = textureSample(albedoTex, albedoSamp, input.uv);\n    alpha = alpha * tex.a;\n  }\n  if (HAS_CUTOUT && draw.emissiveAndCutoff.w > 0.0 && alpha < draw.emissiveAndCutoff.w) {\n    discard;\n  }\n}\n"
+
+const SPARSE_PBR_WGSL: &[u8] = b"struct ClusterLight {\n  posRadius: vec4<f32>,\n  colorIntensity: vec4<f32>,\n  dirInner: vec4<f32>,\n  spotKind: vec4<f32>,\n}\n\nstruct InstancedFrameUniforms {\n  viewProj: mat4x4<f32>,\n  view: mat4x4<f32>,\n  cascadeVp0: mat4x4<f32>,\n  cascadeVp1: mat4x4<f32>,\n  cascadeVp2: mat4x4<f32>,\n  fastLights: array<vec4<f32>, 16>,\n  cascadeSplits: vec4<f32>,\n  cameraPos: vec4<f32>,\n  sunDirIntensity: vec4<f32>,\n  sunColorAmbient: vec4<f32>,\n  clusterNearParams: vec4<f32>,\n  viewportFarEnv: vec4<f32>,\n  extraFlags: vec4<f32>,\n  toneParams: vec4<f32>,\n}\n\nstruct SparseDrawUniforms {\n  model: mat4x4<f32>,\n  baseColor: vec4<f32>,\n  emissiveAndCutoff: vec4<f32>,\n  mrClearcoat: vec4<f32>,\n  sheenTrans: vec4<f32>,\n  transmissionParams: vec4<f32>,\n  attenuationAndFlags: vec4<f32>,\n}\n\n@group(0) @binding(0) var<uniform> frame: InstancedFrameUniforms;\n@group(0) @binding(2) var<storage, read> lights: array<ClusterLight>;\n@group(0) @binding(3) var<storage, read> clusterGrid: array<vec4<u32>>;\n@group(0) @binding(4) var<storage, read> clusterIndices: array<u32>;\n@group(0) @binding(5) var csmAtlas: texture_depth_2d;\n@group(0) @binding(6) var csmCompareSamp: sampler_comparison;\n@group(0) @binding(7) var envMap: texture_cube<f32>;\n@group(0) @binding(8) var envSamp: sampler;\n\n@group(1) @binding(0) var<uniform> draw: SparseDrawUniforms;\n@group(1) @binding(1) var albedoTex: texture_2d<f32>;\n@group(1) @binding(2) var albedoSamp: sampler;\n\nstruct VsIn {\n  @location(0) pos: vec3<f32>,\n  @location(1) normal: vec3<f32>,\n  @location(2) uv: vec2<f32>,\n}\n\nstruct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n  @location(0) worldPosViewZ: vec4<f32>,\n  @location(1) worldNormal: vec3<f32>,\n  @location(3) uv: vec2<f32>,\n}\n\nstruct PixelBrdf {\n  diffuseColor: vec3<f32>,\n  f0: vec3<f32>,\n  ndv: f32,\n  a2VisVOverPi: f32,\n  a2m1: f32,\n  k: f32,\n  oneMinusK: f32,\n  clearcoat: f32,\n  coatA2VisVOverPi: f32,\n  coatA2m1: f32,\n  coatK: f32,\n  coatOneMinusK: f32,\n  sheenColor: vec3<f32>,\n  sheenHalfInvR: f32,\n  sheenNorm: f32,\n  sheenAtten: f32,\n}\n\nconst INV_PI: f32 = 0.31830989;\nconst DENOM_FLOOR: f32 = 3.2e-6;\n\nconst PCF_OFFSETS_4: array<vec2<f32>, 4> = array<vec2<f32>, 4>(\n  vec2<f32>(-0.326212, -0.405805),\n  vec2<f32>( 0.840144,  0.073580),\n  vec2<f32>(-0.695914,  0.657137),\n  vec2<f32>( 0.473434, -0.580026),\n);\n\n@vertex\nfn vs(input: VsIn) -> VsOut {\n  var out: VsOut;\n  let m = draw.model;\n  let wp = m * vec4<f32>(input.pos, 1.0);\n  out.clipPos = frame.viewProj * wp;\n  var viewZ: f32 = 0.0;\n  if (SHADOWS || LIGHT_MODE == 2u) {\n    viewZ = -(frame.view * wp).z;\n  }\n  out.worldPosViewZ = vec4<f32>(wp.xyz, viewZ);\n  let c0 = m[0].xyz;\n  let c1 = m[1].xyz;\n  let c2 = m[2].xyz;\n  let cof0 = cross(c1, c2);\n  let cof1 = cross(c2, c0);\n  let cof2 = cross(c0, c1);\n  let detSign = select(-1.0, 1.0, dot(c0, cof0) >= 0.0);\n  let wn = (cof0 * input.normal.x + cof1 * input.normal.y + cof2 * input.normal.z) * detSign;\n  let wnLenSq = dot(wn, wn);\n  out.worldNormal = select(vec3<f32>(0.0, 1.0, 0.0), wn * inverseSqrt(wnLenSq), wnLenSq > 1e-30);\n  out.uv = input.uv;\n  return out;\n}\n\nfn charlieV(ndv: f32, ndl: f32) -> f32 {\n  return 1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 0.1);\n}\n\nfn csmTap(uv: vec2<f32>, tile: f32, cmpDepth: f32) -> f32 {\n  let c = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));\n  return textureSampleCompareLevel(csmAtlas, csmCompareSamp, vec2<f32>((c.x + tile) * (1.0 / 3.0), c.y), cmpDepth);\n}\n\nfn sampleCsmPcf5(worldPos: vec3<f32>, viewZ: f32, ndl: f32) -> f32 {\n  var tile: f32 = 2.0;\n  var sc = frame.cascadeVp2 * vec4<f32>(worldPos, 1.0);\n  if (viewZ <= frame.cascadeSplits.x) {\n    tile = 0.0;\n    sc = frame.cascadeVp0 * vec4<f32>(worldPos, 1.0);\n  } else if (viewZ <= frame.cascadeSplits.y) {\n    tile = 1.0;\n    sc = frame.cascadeVp1 * vec4<f32>(worldPos, 1.0);\n  }\n  let ndc = sc.xyz / max(abs(sc.w), 1e-6);\n  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);\n  let depthRef = ndc.z;\n  let inBounds = uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99 && depthRef >= 0.0 && depthRef <= 1.0;\n  let tileTexels = max(f32(textureDimensions(csmAtlas).y), 1.0);\n  let texelStep = vec2<f32>(1.0 / tileTexels) * max(frame.cascadeSplits.w * 0.55, 1.25);\n  let bias = max(0.004 * (1.0 - ndl), 0.0012);\n  let cmpDepth = depthRef - bias;\n  var litSum = csmTap(uv, tile, cmpDepth);\n  for (var pi: u32 = 0u; pi < 4u; pi = pi + 1u) {\n    litSum = litSum + csmTap(uv + PCF_OFFSETS_4[pi] * texelStep, tile, cmpDepth);\n  }\n  return select(1.0, litSum * 0.2, inBounds);\n}\n\nfn evalLightBrdf(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, ndl: f32, lightCol: vec3<f32>, b: PixelBrdf) -> vec3<f32> {\n  let H = normalize(V + L);\n  let ndh = max(dot(N, H), 0.0);\n  let vdh = max(dot(V, H), 0.0);\n  let m = clamp(1.0 - vdh, 0.0, 1.0);\n  let m2 = m * m;\n  let m5 = m2 * m2 * m;\n  let Fr = b.f0 + (vec3<f32>(1.0) - b.f0) * m5;\n  let dd = ndh * ndh * b.a2m1 + 1.0;\n  let specNdl = Fr * ((b.a2VisVOverPi * ndl) / (max(dd * dd, DENOM_FLOOR) * (ndl * b.oneMinusK + b.k)));\n  let kD = vec3<f32>(1.0) - Fr;\n  var out = (kD * b.diffuseColor * ndl + specNdl) * lightCol;\n  if (b.clearcoat > 0.0) {\n    let fc = (0.04 + 0.96 * m5) * b.clearcoat;\n    let cdc = ndh * ndh * b.coatA2m1 + 1.0;\n    let coatNdl = fc * ((b.coatA2VisVOverPi * ndl) / (max(cdc * cdc, DENOM_FLOOR) * (ndl * b.coatOneMinusK + b.coatK)));\n    out = out * (1.0 - fc) + coatNdl * lightCol;\n  }\n  if (b.sheenAtten < 0.9999) {\n    let sin2 = max(1.0 - ndh * ndh, 1e-4);\n    let Ds = b.sheenNorm * exp2(log2(sin2) * b.sheenHalfInvR);\n    let Vs = charlieV(b.ndv, ndl);\n    let sheenBrdf = b.sheenColor * (Ds * Vs);\n    out = out * b.sheenAtten + sheenBrdf * (lightCol * ndl);\n  }\n  return out;\n}\n\nfn evalPointLightFast(posInvR2: vec4<f32>, colPremul: vec3<f32>, worldPos: vec3<f32>, Nw: vec3<f32>, V: vec3<f32>, b: PixelBrdf) -> vec3<f32> {\n  let toL = posInvR2.xyz - worldPos;\n  let distSq = dot(toL, toL);\n  let ratioSq = distSq * posInvR2.w;\n  if (ratioSq >= 1.0) { return vec3<f32>(0.0); }\n  let nDotToL = dot(Nw, toL);\n  if (nDotToL <= 0.0) { return vec3<f32>(0.0); }\n  let invDist = inverseSqrt(max(distSq, 1e-8));\n  let L = toL * invDist;\n  let ndl = nDotToL * invDist;\n  let falloff = 1.0 - ratioSq * ratioSq;\n  let atten = (falloff * falloff) / (distSq + 0.25);\n  return evalLightBrdf(Nw, V, L, ndl, colPremul * atten, b);\n}\n\nfn evalListLight(l: ClusterLight, worldPos: vec3<f32>, Nw: vec3<f32>, V: vec3<f32>, b: PixelBrdf) -> vec3<f32> {\n  let kind = l.spotKind.y;\n  var L = vec3<f32>(0.0, 1.0, 0.0);\n  var ndl: f32 = 0.0;\n  var atten: f32 = 1.0;\n  if (kind < 0.5) {\n    L = normalize(-l.dirInner.xyz);\n    ndl = max(dot(Nw, L), 0.0);\n    if (ndl <= 0.0) { return vec3<f32>(0.0); }\n  } else {\n    let toL = l.posRadius.xyz - worldPos;\n    let distSq = dot(toL, toL);\n    let ratioSq = distSq * l.spotKind.z;\n    if (ratioSq >= 1.0) { return vec3<f32>(0.0); }\n    let nDotToL = dot(Nw, toL);\n    if (nDotToL <= 0.0) { return vec3<f32>(0.0); }\n    let invDist = inverseSqrt(max(distSq, 1e-8));\n    L = toL * invDist;\n    ndl = nDotToL * invDist;\n    let falloff = 1.0 - ratioSq * ratioSq;\n    atten = (falloff * falloff) / (distSq + 0.25);\n    if (kind > 1.5) {\n      let theta = dot(-L, normalize(l.dirInner.xyz));\n      let spot = smoothstep(l.spotKind.x, max(l.dirInner.w, l.spotKind.x + 0.001), theta);\n      atten = atten * spot;\n    }\n  }\n  return evalLightBrdf(Nw, V, L, ndl, l.colorIntensity.rgb * atten, b);\n}\n\nfn shadePixel(input: VsOut, base: vec3<f32>, frontFacing: bool) -> vec3<f32> {\n  let emissive = draw.emissiveAndCutoff.rgb;\n  let worldPos = input.worldPosViewZ.xyz;\n  let viewZ = input.worldPosViewZ.w;\n  let rawNw = normalize(input.worldNormal);\n  let Nw = select(-rawNw, rawNw, frontFacing);\n  let Vw = normalize(frame.cameraPos.xyz - worldPos);\n  let ndv = max(dot(Nw, Vw), 1e-3);\n  let om = clamp(1.0 - ndv, 0.0, 1.0);\n  let om2 = om * om;\n  let mrCc = draw.mrClearcoat;\n  let shTr = draw.sheenTrans;\n  let trPar = draw.transmissionParams;\n  let metallic = clamp(mrCc.x, 0.0, 1.0);\n  let roughness = clamp(mrCc.y, 0.045, 1.0);\n  let clearcoat = clamp(mrCc.z, 0.0, 1.0);\n  let sheenColor = shTr.rgb;\n  let transmission = clamp(trPar.x, 0.0, 1.0);\n  let ior = max(trPar.y, 1.01);\n  let iorRatio = (ior - 1.0) / (ior + 1.0);\n  let iorF0 = vec3<f32>(iorRatio * iorRatio);\n  let f0 = mix(iorF0, base, metallic);\n  let kDScale = (1.0 - metallic) * (1.0 - transmission);\n  let sheenMax = max(sheenColor.r, max(sheenColor.g, sheenColor.b));\n  let roughA = roughness * roughness;\n  let roughA2 = roughA * roughA;\n  let rp1 = roughness + 1.0;\n  let rK = (rp1 * rp1) * 0.125;\n  let rOneMinusK = 1.0 - rK;\n  var pb: PixelBrdf;\n  pb.diffuseColor = base * (kDScale * INV_PI);\n  pb.f0 = f0;\n  pb.ndv = ndv;\n  pb.a2VisVOverPi = (roughA2 * INV_PI) * (0.25 / max(ndv * rOneMinusK + rK, 1e-5));\n  pb.a2m1 = roughA2 - 1.0;\n  pb.k = rK;\n  pb.oneMinusK = rOneMinusK;\n  let clearcoatRough = clamp(mrCc.w, 0.045, 1.0);\n  let coatA = clearcoatRough * clearcoatRough;\n  let coatA2 = coatA * coatA;\n  let crp1 = clearcoatRough + 1.0;\n  let cK = (crp1 * crp1) * 0.125;\n  let cOneMinusK = 1.0 - cK;\n  pb.clearcoat = clearcoat;\n  pb.coatA2VisVOverPi = (coatA2 * INV_PI) * (0.25 / max(ndv * cOneMinusK + cK, 1e-5));\n  pb.coatA2m1 = coatA2 - 1.0;\n  pb.coatK = cK;\n  pb.coatOneMinusK = cOneMinusK;\n  let sheenRough = clamp(shTr.w, 0.08, 1.0);\n  let shInvR = 1.0 / max(sheenRough * sheenRough, 1e-3);\n  pb.sheenColor = sheenColor;\n  pb.sheenHalfInvR = shInvR * 0.5;\n  pb.sheenNorm = (2.0 + shInvR) * (0.5 * INV_PI);\n  pb.sheenAtten = clamp(1.0 - sheenMax * max(om2 * om, 0.15), 0.0, 1.0);\n\n  let sunDirW = frame.sunDirIntensity.xyz;\n  let sunColorW = frame.sunColorAmbient.rgb * frame.sunDirIntensity.w;\n  let sunNdlW = max(dot(Nw, sunDirW), 0.0);\n  var directLit = vec3<f32>(0.0);\n  if (sunNdlW > 0.0) {\n    var shadow: f32 = 1.0;\n    if (SHADOWS) {\n      shadow = sampleCsmPcf5(worldPos, viewZ, sunNdlW);\n    }\n    directLit = evalLightBrdf(Nw, Vw, sunDirW, sunNdlW, sunColorW * shadow, pb);\n  }\n  let lightCnt = u32(max(frame.extraFlags.y, 0.0));\n  if (LIGHT_MODE == 0u) {\n    let fastCnt = min(lightCnt, 8u);\n    for (var li: u32 = 0u; li < fastCnt; li = li + 1u) {\n      directLit = directLit + evalPointLightFast(frame.fastLights[li * 2u], frame.fastLights[li * 2u + 1u].rgb, worldPos, Nw, Vw, pb);\n    }\n  } else if (LIGHT_MODE == 2u) {\n    let cxMax = u32(max(frame.clusterNearParams.x, 1.0));\n    let cyMax = u32(max(frame.clusterNearParams.y, 1.0));\n    let czMax = u32(max(frame.clusterNearParams.z, 1.0));\n    let zNear = max(frame.clusterNearParams.w, 0.01);\n    let zFar = max(frame.viewportFarEnv.z, zNear + 0.1);\n    let fx = clamp(u32((input.clipPos.x * frame.viewportFarEnv.x) * f32(cxMax)), 0u, cxMax - 1u);\n    let fy = clamp(u32((input.clipPos.y * frame.viewportFarEnv.y) * f32(cyMax)), 0u, cyMax - 1u);\n    let sliceRatio = clamp(log(max(viewZ, zNear) / zNear) / max(log(zFar / zNear), 1e-4), 0.0, 0.9999);\n    let fz = clamp(u32(sliceRatio * f32(czMax)), 0u, czMax - 1u);\n    let cid = fx + fy * cxMax + fz * cxMax * cyMax;\n    let gridEntry = clusterGrid[cid];\n    let cOff = gridEntry.x;\n    let cCnt = min(gridEntry.y, 32u);\n    for (var ci: u32 = 0u; ci < cCnt; ci = ci + 1u) {\n      let li = clusterIndices[cOff + ci];\n      directLit = directLit + evalListLight(lights[li], worldPos, Nw, Vw, pb);\n    }\n  } else {\n    for (var li: u32 = 0u; li < lightCnt; li = li + 1u) {\n      directLit = directLit + evalListLight(lights[li], worldPos, Nw, Vw, pb);\n    }\n  }\n  let Rw = reflect(-Vw, Nw);\n  let envScale = frame.viewportFarEnv.w;\n  let envCol = textureSampleLevel(envMap, envSamp, Rw, roughness * 4.0).rgb * envScale;\n  var transmitted = vec3<f32>(0.0);\n  if (transmission > 0.001) {\n    let thickness = max(trPar.z, 0.0);\n    let attenDist = max(trPar.w, 0.005);\n    let attenColor = clamp(draw.attenuationAndFlags.rgb, vec3<f32>(0.01), vec3<f32>(1.0));\n    let refrDir = refract(-Vw, Nw, 1.0 / ior);\n    let refrEnv = textureSampleLevel(envMap, envSamp, select(-Vw, normalize(refrDir), dot(refrDir, refrDir) > 1e-4), roughness * 2.0).rgb * envScale;\n    let beerCoeff = (vec3<f32>(1.0) - attenColor) / attenDist;\n    let beerAtten = exp(-beerCoeff * thickness);\n    transmitted = (refrEnv * base + sunColorW * 0.15 * base) * beerAtten * transmission;\n  }\n  let om4 = om2 * om2;\n  let om5 = om4 * om;\n  let fEnv = f0 + (vec3<f32>(1.0) - f0) * om5;\n  let ambient = frame.sunColorAmbient;\n  let ambientDiff = base * kDScale * ambient.w * ambient.rgb;\n  var iblLit = ambientDiff + envCol * fEnv + transmitted;\n  if (clearcoat > 0.0) {\n    let coatEnv = textureSampleLevel(envMap, envSamp, Rw, clearcoatRough * 4.0).rgb * envScale;\n    let fCoatEnv = (0.04 + 0.96 * om5) * clearcoat;\n    iblLit = iblLit * (1.0 - fCoatEnv) + coatEnv * fCoatEnv;\n  }\n  let sheenAmbient = sheenColor * (om4 * 0.55) * ambient.w;\n  return directLit + iblLit + sheenAmbient + emissive;\n}\n\n@fragment\nfn fs(input: VsOut, @builtin(front_facing) frontFacing: bool) -> @location(0) vec4<f32> {\n  var base = draw.baseColor.rgb;\n  var alpha = draw.baseColor.a;\n  if (HAS_ALBEDO_TEX) {\n    let tex = textureSample(albedoTex, albedoSamp, input.uv);\n    let flags = u32(round(max(draw.attenuationAndFlags.w, 0.0)));\n    var texRgb = tex.rgb;\n    if ((flags & 2u) != 0u) {\n      texRgb = select(vec3<f32>(0.0), tex.rgb / max(tex.a, 1e-5), tex.a > 1e-5);\n    }\n    base = base * texRgb;\n    alpha = alpha * tex.a;\n  }\n  if (HAS_CUTOUT && draw.emissiveAndCutoff.w > 0.0 && alpha < draw.emissiveAndCutoff.w) {\n    discard;\n  }\n  let flags = u32(round(max(draw.attenuationAndFlags.w, 0.0)));\n  let unlit = (flags & 1u) != 0u;\n  let shadedRgb = select(shadePixel(input, base, frontFacing), base + draw.emissiveAndCutoff.rgb, unlit);\n  if (IS_TRANSPARENT) {\n    return vec4<f32>(shadedRgb * alpha, alpha);\n  }\n  return vec4<f32>(shadedRgb, alpha);\n}\n"
+
+/// Resolved sparse custom-mesh / textured-PBR draw command submitted per frame.
+pub struct SparseMeshDrawData {
+  pub mesh: MeshHandle,
+  pub albedoTexture: TextureHandle,
+  pub premultipliedAlbedo: bool,
+  pub model: [f32; 16],
+  pub baseColor: [f32; 4],
+  pub emissiveAndCutoff: [f32; 4],
+  pub mrClearcoat: [f32; 4],
+  pub sheenTrans: [f32; 4],
+  pub transmissionParams: [f32; 4],
+  pub attenuationAndFlags: [f32; 4],
+  pub doubleSided: bool,
+  pub castShadows: bool,
+  pub transparent: bool,
+}
+
+impl Copy for SparseMeshDrawData {}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn appendBoolConst(out: &mut Bytes, name: &[u8], on: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  run Bytes.append(&mut out, b"const ")
+  run Bytes.append(&mut out, name)
+  if on {
+    run Bytes.append(&mut out, b": bool = true;\n")
+  } else {
+    run Bytes.append(&mut out, b": bool = false;\n")
+  }
+}
+
+effect fn buildSparseWgsl(key: u32) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  run appendBoolConst(&mut out, b"HAS_ALBEDO_TEX", (key & KEY_ALBEDO_TEX) != 0)
+  run appendBoolConst(&mut out, b"HAS_CUTOUT", (key & KEY_CUTOUT) != 0)
+  if (key & KEY_CSM) != 0 {
+    run Bytes.append(&mut out, CSM_SPARSE_WGSL)
+    return move out
+  }
+  run appendBoolConst(&mut out, b"IS_TRANSPARENT", (key & KEY_TRANSPARENT) != 0)
+  run appendBoolConst(&mut out, b"SHADOWS", (key & KEY_SHADOWS) != 0)
+  if (key & KEY_LIGHT_CLUSTERED) != 0 {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 2u;\n")
+  } else if (key & KEY_LIGHT_LIST) != 0 {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 1u;\n")
+  } else {
+    run Bytes.append(&mut out, b"const LIGHT_MODE: u32 = 0u;\n")
+  }
+  run Bytes.append(&mut out, SPARSE_PBR_WGSL)
+  return move out
+}
+
+fn createSparseVertAttrs() -> [VertexAttribute; 3] {
+  let mut a0 = VertexAttribute.default()
+  a0.setFormat(sys.WGPUVertexFormat_Float32x3)
+  a0.setOffset(0)
+  a0.setShaderLocation(0)
+  let mut a1 = VertexAttribute.default()
+  a1.setFormat(sys.WGPUVertexFormat_Float32x3)
+  a1.setOffset(12)
+  a1.setShaderLocation(1)
+  let mut a2 = VertexAttribute.default()
+  a2.setFormat(sys.WGPUVertexFormat_Float32x2)
+  a2.setOffset(24)
+  a2.setShaderLocation(2)
+  return [a0, a1, a2]
+}
+
+fn buildMainBaseKey(phys: &InstancedPhysicalRenderer, d: &SparseMeshDrawData) -> u32 {
+  let mut key: u32 = 0
+  if d.albedoTexture.handle.isValid() {
+    key = key | KEY_ALBEDO_TEX
+  }
+  let cutoff = d.emissiveAndCutoff[3]
+  if f32.isFinite(cutoff) && cutoff > 0.0 {
+    key = key | KEY_CUTOUT
+  }
+  if d.transparent {
+    key = key | KEY_TRANSPARENT
+  }
+  if d.doubleSided {
+    key = key | KEY_DOUBLE_SIDED
+  }
+  if phys.shadowsActive() {
+    key = key | KEY_SHADOWS
+  }
+  let lm = phys.lightModeCode()
+  if lm == 2 {
+    key = key | KEY_LIGHT_CLUSTERED
+  } else if lm == 1 {
+    key = key | KEY_LIGHT_LIST
+  }
+  return key
+}
+
+fn buildShadowKey(d: &SparseMeshDrawData) -> u32 {
+  let mut key: u32 = KEY_CSM
+  let cutoff = d.emissiveAndCutoff[3]
+  if f32.isFinite(cutoff) && cutoff > 0.0 {
+    key = key | KEY_CUTOUT
+  }
+  if d.albedoTexture.handle.isValid() {
+    key = key | KEY_ALBEDO_TEX
+  }
+  if d.doubleSided {
+    key = key | KEY_DOUBLE_SIDED
+  }
+  return key
+}
+
+/// Target-neutral sparse PBR pass sharing `InstancedPhysicalRenderer` frame lighting and CSM atlas.
+pub struct SparsePbrPass {
+  drawLayout: Option<BindGroupLayout>,
+  mainPipeLayout: Option<PipelineLayout>,
+  csmCascadeLayout: Option<BindGroupLayout>,
+  csmPipeLayout: Option<PipelineLayout>,
+  csmCascadeBgs: List<BindGroup>,
+  uniformBuf: Option<Buffer>,
+  sampler: Option<Sampler>,
+  whiteTex: Option<Texture>,
+  whiteView: Option<TextureView>,
+  pipelineKeys: List<u32>,
+  pipelines: List<RenderPipeline>,
+  drawBgs: List<BindGroup>,
+}
+
+impl SparsePbrPass {
+  /// Constructs an uninitialized pass holding zero GPU allocations until sparse draws arrive.
+  pub fn make() -> SparsePbrPass {
+    return SparsePbrPass {
+      drawLayout: Option<BindGroupLayout>.none(),
+      mainPipeLayout: Option<PipelineLayout>.none(),
+      csmCascadeLayout: Option<BindGroupLayout>.none(),
+      csmPipeLayout: Option<PipelineLayout>.none(),
+      csmCascadeBgs: List<BindGroup>.make(),
+      uniformBuf: Option<Buffer>.none(),
+      sampler: Option<Sampler>.none(),
+      whiteTex: Option<Texture>.none(),
+      whiteView: Option<TextureView>.none(),
+      pipelineKeys: List<u32>.make(),
+      pipelines: List<RenderPipeline>.make(),
+      drawBgs: List<BindGroup>.make(),
+    }
+  }
+
+  pub fn isInitialized(self: &Self) -> bool {
+    return self.mainPipeLayout.isSome() && self.drawLayout.isSome() && self.uniformBuf.isSome()
+  }
+
+  /// Lazily allocates layouts, 1x1 white fallback albedo texture, sampler, and dynamic uniform buffer.
+  pub effect fn ensureInit(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    frameLayout: &BindGroupLayout,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    if self.isInitialized() {
+      return ()
+    }
+
+    let mut bl = BufferBindingLayout.default()
+    bl.setType(sys.WGPUBufferBindingType_Uniform)
+    bl.setHasDynamicOffset(true)
+    bl.setMinBindingSize(SPARSE_UNIFORM_BYTES)
+    let mut d0 = BindGroupLayoutEntry.default()
+    d0.setBinding(0)
+    d0.setVisibility(sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment)
+    d0.setBuffer(bl)
+
+    let mut tb = TextureBindingLayout.default()
+    tb.setSampleType(sys.WGPUTextureSampleType_Float)
+    tb.setViewDimension(sys.WGPUTextureViewDimension_2D)
+    let mut d1 = BindGroupLayoutEntry.default()
+    d1.setBinding(1)
+    d1.setVisibility(sys.WGPUShaderStage_Fragment)
+    d1.setTexture(tb)
+
+    let mut sb = SamplerBindingLayout.default()
+    sb.setType(sys.WGPUSamplerBindingType_Filtering)
+    let mut d2 = BindGroupLayoutEntry.default()
+    d2.setBinding(2)
+    d2.setVisibility(sys.WGPUShaderStage_Fragment)
+    d2.setSampler(sb)
+
+    let drawEntries = [d0, d1, d2]
+    let drawLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(
+          &gfx.device,
+          &BindGroupLayoutDescriptor.default().withLabel(b"s3d-sparse-draw-bgl").withEntries(&drawEntries),
+        ),
+      ),
+    )
+
+    let mainPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(
+          &gfx.device,
+          &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[
+            frameLayout.reference(),
+            drawLayout.reference(),
+          ]),
+        ),
+      ),
+    )
+
+    let mut cBl = BufferBindingLayout.default()
+    cBl.setType(sys.WGPUBufferBindingType_Uniform)
+    cBl.setMinBindingSize(64)
+    let mut c0 = BindGroupLayoutEntry.default()
+    c0.setBinding(0)
+    c0.setVisibility(sys.WGPUShaderStage_Vertex)
+    c0.setBuffer(cBl)
+    let csmCascadeLayout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(
+          &gfx.device,
+          &BindGroupLayoutDescriptor.default().withLabel(b"s3d-sparse-csm-bgl").withEntries(&[c0]),
+        ),
+      ),
+    )
+    let csmPipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(
+          &gfx.device,
+          &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[
+            csmCascadeLayout.reference(),
+            drawLayout.reference(),
+          ]),
+        ),
+      ),
+    )
+
+    let mut zeros = List<u8>.make()
+    run zeros.appendRepeated(0, MAX_SPARSE_DRAWS * SPARSE_UNIFORM_STRIDE)
+    let uniformBuf = run createBufferWithBytes(
+      gfx,
+      b"s3d-sparse-u",
+      sys.WGPUBufferUsage_Uniform,
+      zeros.asSlice(),
+    )
+
+    let mut sDesc = SamplerDescriptor.default().withLabel(b"s3d-sparse-samp")
+    sDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    sDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    sDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    sDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    sDesc.setMipmapFilter(sys.WGPUMipmapFilterMode_Linear)
+    sDesc.setMaxAnisotropy(4)
+    let sampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &sDesc)))
+
+    let mut ext = Extent3D.default()
+    ext.setWidth(1)
+    ext.setHeight(1)
+    ext.setDepthOrArrayLayers(1)
+    let mut tDesc = TextureDescriptor.default().withLabel(b"s3d-sparse-white")
+    tDesc.setSize(ext)
+    tDesc.setFormat(sys.WGPUTextureFormat_RGBA8Unorm)
+    tDesc.setDimension(sys.WGPUTextureDimension_2D)
+    tDesc.setMipLevelCount(1)
+    tDesc.setSampleCount(1)
+    tDesc.setUsage(sys.WGPUTextureUsage_TextureBinding | sys.WGPUTextureUsage_CopyDst)
+    let whiteTex = run unwrapGpu<Texture>(move run Effect.result(gpu.createTexture(&gfx.device, &tDesc)))
+    let whitePx: [u8; 4] = [255, 255, 255, 255]
+    let mut copyDst = TexelCopyTextureInfo.default().withTexture(&whiteTex)
+    copyDst.setMipLevel(0)
+    copyDst.setOrigin(Origin3D.default())
+    let mut copyLay = TexelCopyBufferLayout.default()
+    copyLay.setOffset(0)
+    copyLay.setBytesPerRow(4)
+    copyLay.setRowsPerImage(1)
+    gfx.queue.writeTexture(&copyDst, &whitePx, &copyLay, &ext)
+    let whiteView = run unwrapGpu<TextureView>(
+      move run Effect.result(whiteTex.createView(&TextureViewDescriptor.default())),
+    )
+
+    self.drawLayout = Option<BindGroupLayout>.some(move drawLayout)
+    self.mainPipeLayout = Option<PipelineLayout>.some(move mainPipeLayout)
+    self.csmCascadeLayout = Option<BindGroupLayout>.some(move csmCascadeLayout)
+    self.csmPipeLayout = Option<PipelineLayout>.some(move csmPipeLayout)
+    self.uniformBuf = Option<Buffer>.some(move uniformBuf)
+    self.sampler = Option<Sampler>.some(move sampler)
+    self.whiteTex = Option<Texture>.some(move whiteTex)
+    self.whiteView = Option<TextureView>.some(move whiteView)
+  }
+
+  effect fn ensurePipeline(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    key: u32,
+  ) -> usize ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let keys = self.pipelineKeys.asSlice()
+    let mut i: usize = 0
+    while i < keys.length {
+      if keys[i] == key {
+        return i
+      }
+      i = i + 1
+    }
+
+    let wgsl = move run buildSparseWgsl(key)
+    let mod = run compileShaderModule(gfx, b"s3d_sparse_pbr", Bytes.asSlice(&wgsl))
+    let cull = if (key & KEY_DOUBLE_SIDED) != 0 { sys.WGPUCullMode_None } else { sys.WGPUCullMode_Back }
+
+    let pipe = if (key & KEY_CSM) != 0 {
+      let csmLayout = match &self.csmPipeLayout {
+        Option<PipelineLayout>.Some { value } => &value
+        Option<PipelineLayout>.None => { fail GfxError.InvalidHandle }
+      }
+      let attrs = createSparseVertAttrs()
+      let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+      vbl.setArrayStride(48)
+      let vbls = [vbl]
+      let vs = VertexState.default().withModule(&mod).withEntryPoint(b"vs").withBuffers(&vbls)
+      let mut depth = DepthStencilState.default()
+      depth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+      depth.setDepthWriteEnabled(sys.WGPUOptionalBool_True)
+      depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+      depth.setDepthBias(2)
+      depth.setDepthBiasSlopeScale(1.5)
+      let mut prim = PrimitiveState.default()
+      prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+      prim.setFrontFace(sys.WGPUFrontFace_CCW)
+      prim.setCullMode(cull)
+      let mut ms = MultisampleState.default()
+      ms.setCount(1)
+      ms.setMask(0xFFFFFFFF)
+      let needFrag = (key & KEY_CUTOUT) != 0
+      if needFrag {
+        let emptyCts: [ColorTargetState<'static>; 0] = []
+        let fs = FragmentState.default().withModule(&mod).withEntryPoint(b"fs").withTargets(&emptyCts)
+        let mut desc = RenderPipelineDescriptor.default()
+          .withLabel(b"s3d-sparse-csm-cutout")
+          .withLayout(csmLayout)
+          .withVertex(vs)
+          .withFragment(&fs)
+          .withDepthStencil(&depth)
+        desc.setPrimitive(prim)
+        desc.setMultisample(ms)
+        move run createRenderPipeline(gfx, &desc)
+      } else {
+        let mut desc = RenderPipelineDescriptor.default()
+          .withLabel(b"s3d-sparse-csm")
+          .withLayout(csmLayout)
+          .withVertex(vs)
+          .withDepthStencil(&depth)
+        desc.setPrimitive(prim)
+        desc.setMultisample(ms)
+        move run createRenderPipeline(gfx, &desc)
+      }
+    } else {
+      let mainLayout = match &self.mainPipeLayout {
+        Option<PipelineLayout>.Some { value } => &value
+        Option<PipelineLayout>.None => { fail GfxError.InvalidHandle }
+      }
+      let attrs = createSparseVertAttrs()
+      let mut vbl = VertexBufferLayout.default().withAttributes(&attrs)
+      vbl.setArrayStride(48)
+      let vbls = [vbl]
+      let vs = VertexState.default().withModule(&mod).withEntryPoint(b"vs").withBuffers(&vbls)
+      let isTrans = (key & KEY_TRANSPARENT) != 0
+      let mut ct = ColorTargetState.default()
+      ct.setFormat(sys.WGPUTextureFormat_RGBA16Float)
+      ct.setWriteMask(sys.WGPUColorWriteMask_All)
+      let mut bs = BlendState.default()
+      if isTrans {
+        let mut bc = BlendComponent.default()
+        bc.setOperation(sys.WGPUBlendOperation_Add)
+        bc.setSrcFactor(sys.WGPUBlendFactor_One)
+        bc.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+        let mut ba = BlendComponent.default()
+        ba.setOperation(sys.WGPUBlendOperation_Add)
+        ba.setSrcFactor(sys.WGPUBlendFactor_One)
+        ba.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+        bs.setColor(bc)
+        bs.setAlpha(ba)
+        ct = ct.withBlend(&bs)
+      }
+      let cts = [ct]
+      let fs = FragmentState.default().withModule(&mod).withEntryPoint(b"fs").withTargets(&cts)
+      let mut depth = DepthStencilState.default()
+      depth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+      depth.setDepthWriteEnabled(if isTrans { sys.WGPUOptionalBool_False } else { sys.WGPUOptionalBool_True })
+      depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+      let mut prim = PrimitiveState.default()
+      prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+      prim.setFrontFace(sys.WGPUFrontFace_CCW)
+      prim.setCullMode(cull)
+      let mut ms = MultisampleState.default()
+      ms.setCount(1)
+      ms.setMask(0xFFFFFFFF)
+      let mut desc = RenderPipelineDescriptor.default()
+        .withLabel(b"s3d-sparse-pbr-pipe")
+        .withLayout(mainLayout)
+        .withVertex(vs)
+        .withFragment(&fs)
+        .withDepthStencil(&depth)
+      desc.setPrimitive(prim)
+      desc.setMultisample(ms)
+      move run createRenderPipeline(gfx, &desc)
+    }
+
+    run self.pipelines.append(move pipe)
+    run self.pipelineKeys.append(key)
+    return self.pipelineKeys.length() - 1
+  }
+
+  effect fn uploadAndBindDraws(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    draws: &[SparseMeshDrawData],
+    count: usize,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let drawLayout = match &self.drawLayout {
+      Option<BindGroupLayout>.Some { value } => &value
+      Option<BindGroupLayout>.None => { fail GfxError.InvalidHandle }
+    }
+    let uniformBuf = match &self.uniformBuf {
+      Option<Buffer>.Some { value } => &value
+      Option<Buffer>.None => { fail GfxError.InvalidHandle }
+    }
+    let sampler = match &self.sampler {
+      Option<Sampler>.Some { value } => &value
+      Option<Sampler>.None => { fail GfxError.InvalidHandle }
+    }
+    let whiteView = match &self.whiteView {
+      Option<TextureView>.Some { value } => &value
+      Option<TextureView>.None => { fail GfxError.InvalidHandle }
+    }
+
+    let mut i: usize = 0
+    while i < count {
+      let d = draws[i]
+      let baseFlags: u32 = if d.attenuationAndFlags[3] > 0.5 { 1 } else { 0 }
+      let premulBit: u32 = if d.premultipliedAlbedo { 2 } else { 0 }
+      let packedFlags = u32.toF32(baseFlags | premulBit)
+      let floats: [f32; 40] = [
+        d.model[0], d.model[1], d.model[2], d.model[3],
+        d.model[4], d.model[5], d.model[6], d.model[7],
+        d.model[8], d.model[9], d.model[10], d.model[11],
+        d.model[12], d.model[13], d.model[14], d.model[15],
+        d.baseColor[0], d.baseColor[1], d.baseColor[2], d.baseColor[3],
+        d.emissiveAndCutoff[0], d.emissiveAndCutoff[1], d.emissiveAndCutoff[2], d.emissiveAndCutoff[3],
+        d.mrClearcoat[0], d.mrClearcoat[1], d.mrClearcoat[2], d.mrClearcoat[3],
+        d.sheenTrans[0], d.sheenTrans[1], d.sheenTrans[2], d.sheenTrans[3],
+        d.transmissionParams[0], d.transmissionParams[1], d.transmissionParams[2], d.transmissionParams[3],
+        d.attenuationAndFlags[0], d.attenuationAndFlags[1], d.attenuationAndFlags[2], packedFlags,
+      ]
+      gfx.queue.writeBuffer(uniformBuf, usize.toU64(i * SPARSE_UNIFORM_STRIDE), Slice.asBytes<f32>(&floats))
+
+      let texView: &TextureView = if d.albedoTexture.handle.isValid() {
+        &((run resources.getTexture(gfx, d.albedoTexture)).view)
+      } else {
+        whiteView
+      }
+      let mut b0 = BindGroupEntry.default().withBuffer(uniformBuf)
+      b0.setBinding(0)
+      b0.setSize(SPARSE_UNIFORM_BYTES)
+      let mut b1 = BindGroupEntry.default().withTextureView(texView)
+      b1.setBinding(1)
+      let mut b2 = BindGroupEntry.default().withSampler(sampler)
+      b2.setBinding(2)
+      let bg = run unwrapGpu<BindGroup>(
+        move run Effect.result(
+          gpu.createBindGroup(
+            &gfx.device,
+            &BindGroupDescriptor.default().withLayout(drawLayout).withEntries(&[b0, b1, b2]),
+          ),
+        ),
+      )
+      run self.drawBgs.append(move bg)
+      i = i + 1
+    }
+  }
+
+  /// Ensures shadow cascade bind groups, uploads draw uniforms, and prepares per-draw `@group(1)` bindings.
+  pub effect fn prepareDraws(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    phys: &InstancedPhysicalRenderer,
+    draws: &[SparseMeshDrawData],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    self.drawBgs.clear()
+    let count = if draws.length > MAX_SPARSE_DRAWS { MAX_SPARSE_DRAWS } else { draws.length }
+    if count == 0 {
+      return ()
+    }
+    run self.ensureInit(gfx, phys.frameLayoutRef())
+
+    if self.csmCascadeBgs.length() == 0 {
+      let csmLayout = match &self.csmCascadeLayout {
+        Option<BindGroupLayout>.Some { value } => &value
+        Option<BindGroupLayout>.None => { fail GfxError.InvalidHandle }
+      }
+      let mut ci: usize = 0
+      while ci < 3 {
+        let mut e0 = BindGroupEntry.default().withBuffer(phys.csmCascadeBufAt(ci))
+        e0.setBinding(0)
+        e0.setSize(64)
+        let bg = run unwrapGpu<BindGroup>(
+          move run Effect.result(
+            gpu.createBindGroup(
+              &gfx.device,
+              &BindGroupDescriptor.default().withLayout(csmLayout).withEntries(&[e0]),
+            ),
+          ),
+        )
+        run self.csmCascadeBgs.append(move bg)
+        ci = ci + 1
+      }
+    }
+
+    run self.uploadAndBindDraws(gfx, resources, draws, count)
+
+    // Pre-compile needed pipelines once shared field borrows end.
+    let mut pi: usize = 0
+    while pi < count {
+      let d = draws[pi]
+      drop run self.ensurePipeline(gfx, buildMainBaseKey(phys, &d))
+      if d.castShadows && phys.shadowsActive() {
+        drop run self.ensurePipeline(gfx, buildShadowKey(&d))
+      }
+      pi = pi + 1
+    }
+  }
+
+  /// Renders shadow-casting sparse custom meshes into the CSM depth atlas (`WGPULoadOp_Load`).
+  pub effect fn encodeShadows(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    phys: &InstancedPhysicalRenderer,
+    enc: &mut CommandEncoder,
+    draws: &[SparseMeshDrawData],
+  ) -> () ! GfxError {
+    if !phys.shadowsActive() {
+      return ()
+    }
+    let count = if draws.length > MAX_SPARSE_DRAWS { MAX_SPARSE_DRAWS } else { draws.length }
+    let mut anyCasters = false
+    let mut i: usize = 0
+    while i < count {
+      if draws[i].castShadows {
+        anyCasters = true
+        break
+      }
+      i = i + 1
+    }
+    if !anyCasters {
+      return ()
+    }
+
+    let mut shDa = RenderPassDepthStencilAttachment.default().withView(phys.csmAtlasViewRef())
+    shDa.setDepthLoadOp(sys.WGPULoadOp_Load)
+    shDa.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    let emptyColors: [RenderPassColorAttachment<'static>; 0] = []
+    let shRpDesc = RenderPassDescriptor.default()
+      .withColorAttachments(&emptyColors)
+      .withDepthStencilAttachment(&shDa)
+    let mut shPass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(enc.beginRenderPass(&shRpDesc)),
+    )
+    let tileSize = u32.toF32(phys.shadowRes)
+    let keys = self.pipelineKeys.asSlice()
+    let pipes = self.pipelines.asSlice()
+    let csmBgs = self.csmCascadeBgs.asSlice()
+    let drawBgs = self.drawBgs.asSlice()
+
+    let mut ci: usize = 0
+    while ci < 3 {
+      let tileX = usize.toU32(ci) * phys.shadowRes
+      shPass.setViewport(u32.toF32(tileX), 0.0, tileSize, tileSize, 0.0, 1.0)
+      shPass.setScissorRect(tileX, 0, phys.shadowRes, phys.shadowRes)
+      shPass.setBindGroup(0, &csmBgs[ci], &[])
+      i = 0
+      while i < count {
+        let d = draws[i]
+        if d.castShadows {
+          let skey = buildShadowKey(&d)
+          let mut pIdx: usize = 0
+          let mut k: usize = 0
+          while k < keys.length {
+            if keys[k] == skey {
+              pIdx = k
+              break
+            }
+            k = k + 1
+          }
+          let mesh: &GpuMesh = run resources.getMesh(gfx, d.mesh)
+          shPass.setPipeline(&pipes[pIdx])
+          let dynOff: [u32; 1] = [usize.toU32(i * SPARSE_UNIFORM_STRIDE)]
+          shPass.setBindGroup(1, &drawBgs[i], &dynOff)
+          shPass.setVertexBuffer(0, &mesh.vertexBuffer, 0, WGPU_WHOLE_SIZE)
+          shPass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE)
+          shPass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+        }
+        i = i + 1
+      }
+      ci = ci + 1
+    }
+    shPass.end()
+  }
+
+  effect fn encodeSubset(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    phys: &InstancedPhysicalRenderer,
+    enc: &mut CommandEncoder,
+    moodSlot: usize,
+    hdrTarget: TextureHandle,
+    depthTarget: TextureHandle,
+    draws: &[SparseMeshDrawData],
+    orderedIndices: &[usize],
+  ) -> () ! GfxError {
+    if orderedIndices.length == 0 {
+      return ()
+    }
+    let hdrRec = run resources.getTexture(gfx, hdrTarget)
+    let depthRec = run resources.getTexture(gfx, depthTarget)
+    let mut ca = RenderPassColorAttachment.default().withView(&hdrRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Load)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&depthRec.view)
+    da.setDepthLoadOp(sys.WGPULoadOp_Load)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    let colors = [ca]
+    let desc = RenderPassDescriptor.default()
+      .withColorAttachments(&colors)
+      .withDepthStencilAttachment(&da)
+    let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(enc.beginRenderPass(&desc)),
+    )
+    pass.setBindGroup(0, phys.frameBgAt(moodSlot), &[])
+    let keys = self.pipelineKeys.asSlice()
+    let pipes = self.pipelines.asSlice()
+    let drawBgs = self.drawBgs.asSlice()
+
+    let mut oi: usize = 0
+    while oi < orderedIndices.length {
+      let idx = orderedIndices[oi]
+      let d = draws[idx]
+      let pKey = buildMainBaseKey(phys, &d)
+      let mut pIdx: usize = 0
+      let mut k: usize = 0
+      while k < keys.length {
+        if keys[k] == pKey {
+          pIdx = k
+          break
+        }
+        k = k + 1
+      }
+      let mesh: &GpuMesh = run resources.getMesh(gfx, d.mesh)
+      pass.setPipeline(&pipes[pIdx])
+      let dynOff: [u32; 1] = [usize.toU32(idx * SPARSE_UNIFORM_STRIDE)]
+      pass.setBindGroup(1, &drawBgs[idx], &dynOff)
+      pass.setVertexBuffer(0, &mesh.vertexBuffer, 0, WGPU_WHOLE_SIZE)
+      pass.setIndexBuffer(&mesh.indexBuffer, sys.WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE)
+      pass.drawIndexed(mesh.indexCount, 1, 0, 0, 0)
+      oi = oi + 1
+    }
+    pass.end()
+  }
+
+  /// Renders opaque & alpha-cutout sparse draws (`!d.transparent`) into `hdrTarget` before GTAO/DoF.
+  pub effect fn encodeOpaque(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    phys: &InstancedPhysicalRenderer,
+    enc: &mut CommandEncoder,
+    moodSlot: usize,
+    hdrTarget: TextureHandle,
+    depthTarget: TextureHandle,
+    draws: &[SparseMeshDrawData],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let count = if draws.length > MAX_SPARSE_DRAWS { MAX_SPARSE_DRAWS } else { draws.length }
+    let mut indices = List<usize>.make()
+    let mut i: usize = 0
+    while i < count {
+      if !draws[i].transparent {
+        run indices.append(i)
+      }
+      i = i + 1
+    }
+    run self.encodeSubset(gfx, resources, phys, &mut enc, moodSlot, hdrTarget, depthTarget, draws, indices.asSlice())
+  }
+
+  /// Renders transparent sparse draws (`d.transparent`) sorted back-to-front after GTAO/DoF.
+  pub effect fn encodeTransparent(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    phys: &InstancedPhysicalRenderer,
+    enc: &mut CommandEncoder,
+    moodSlot: usize,
+    hdrTarget: TextureHandle,
+    depthTarget: TextureHandle,
+    camPos: Vec3,
+    draws: &[SparseMeshDrawData],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    let count = if draws.length > MAX_SPARSE_DRAWS { MAX_SPARSE_DRAWS } else { draws.length }
+    let mut indices = List<usize>.make()
+    let mut dists = List<f32>.make()
+    let mut i: usize = 0
+    while i < count {
+      if draws[i].transparent {
+        let m = draws[i].model
+        let dx = m[12] - camPos.x
+        let dy = m[13] - camPos.y
+        let dz = m[14] - camPos.z
+        run indices.append(i)
+        run dists.append(dx * dx + dy * dy + dz * dz)
+      }
+      i = i + 1
+    }
+    let oSlice = indices.asMutSlice()
+    let dSlice = dists.asMutSlice()
+    let n = oSlice.length
+    let mut a: usize = 1
+    while a < n {
+      let keyIdx = oSlice[a]
+      let keyDist = dSlice[a]
+      let mut b = a
+      while b > 0 && dSlice[b - 1] < keyDist {
+        oSlice[b] = oSlice[b - 1]
+        dSlice[b] = dSlice[b - 1]
+        b = b - 1
+      }
+      oSlice[b] = keyIdx
+      dSlice[b] = keyDist
+      a = a + 1
+    }
+    run self.encodeSubset(gfx, resources, phys, &mut enc, moodSlot, hdrTarget, depthTarget, draws, indices.asSlice())
+  }
+}

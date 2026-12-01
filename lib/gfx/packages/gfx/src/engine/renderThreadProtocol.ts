@@ -1,5 +1,29 @@
 import * as FramePacket from '../core/FramePacket.ts'
 import type * as Material from '../core/Material.ts'
+import type { EngineProfile } from './defaultWasmUrl.ts'
+import type {
+  Vec3 as BindgenVec3,
+  CustomMeshHandle,
+  FontAxisSetting,
+  ShapedTextExtrudeOptions,
+  SparseMeshDraw,
+  SurfaceHandle,
+  SvgExtrudeOptions,
+  SvgSecurityMode,
+  UiHitMirrorEntry,
+  UiSurfaceExtrudeOptions,
+  WorldPlaneConfig,
+} from '../generated/_core.ts'
+
+export const surfaceKey = (surface: SurfaceHandle): string =>
+  `${surface.slot}:${surface.generation}:${surface.engineId}:${surface.deviceGeneration}`
+
+export const sameSurface = (a: SurfaceHandle, b: SurfaceHandle): boolean =>
+  a.slot === b.slot &&
+  a.generation === b.generation &&
+  a.engineId === b.engineId &&
+  a.deviceGeneration === b.deviceGeneration
+import type * as SceneFrame from '../core/SceneFrame.ts'
 
 /** Floats each instance occupies in a transform array. */
 export const TRANSFORM_FLOATS = 12
@@ -16,11 +40,13 @@ export const CTL_FLUSH = 3
 export const CTL_DONE = 4
 export const CTL_COMMANDS_APPLIED = 5
 export const CTL_BUSY_MICROS = 6
+export const CTL_HIT_SNAPSHOT_REV = 7
 export const CTL_WORDS = 16
 
 export const SLOT_COUNT = 0
 export const SLOT_PACKET_BYTES = 1
 export const SLOT_COMMAND_END = 2
+export const SLOT_RESOURCE_SEQ = 3
 export const SLOT_HEADER_WORDS = 4
 export const PACKET_WORDS =
   (FramePacket.HEADER_BYTES + FramePacket.MAX_LIGHTS * FramePacket.LIGHT_STRIDE) >>> 2
@@ -56,10 +82,33 @@ export const makeRing = (buffer: SharedArrayBuffer, capacity: number, frames: nu
 export const allocateRing = (capacity: number, frames: number): Ring =>
   makeRing(new SharedArrayBuffer(slotWords(capacity) * frames * 4), capacity, frames)
 
+export interface WorkerEndpoint<In, Out> {
+  readonly postMessage: (message: Out, transfer: Array<Transferable>) => void
+  readonly addEventListener: (
+    type: 'message',
+    listener: (event: MessageEvent<In>) => void,
+  ) => void
+  readonly removeEventListener: (
+    type: 'message',
+    listener: (event: MessageEvent<In>) => void,
+  ) => void
+}
+
+export interface WorkerSurfaceHitSnapshot {
+  readonly surface: SurfaceHandle
+  readonly kind: 'ui' | 'svg'
+  readonly width: number
+  readonly height: number
+  readonly overlay: boolean
+  readonly entries: readonly UiHitMirrorEntry[]
+}
+
 export interface InitMessage {
   readonly type: 'init'
   readonly canvas: OffscreenCanvas
+  readonly profile?: EngineProfile | undefined
   readonly wasmUrl?: string | undefined
+  readonly initialFonts?: readonly Uint8Array[] | undefined
   readonly width: number
   readonly height: number
   readonly control: SharedArrayBuffer
@@ -82,11 +131,164 @@ export interface ResizeMessage {
   readonly height: number
 }
 
-export type ToWorker = InitMessage | ReserveMessage | ResizeMessage | { readonly type: 'dispose' }
+export type ResourceRpcOp =
+  | { readonly kind: 'loadFont'; readonly bytes: Uint8Array }
+  | { readonly kind: 'registerFont'; readonly bytes: Uint8Array }
+  | {
+      readonly kind: 'setText'
+      readonly slot: number
+      readonly text: string
+      readonly options: SceneFrame.TextExtrudeOptions
+    }
+  | { readonly kind: 'clearText'; readonly slot: number }
+  | { readonly kind: 'createUiSurface'; readonly width: number; readonly height: number }
+  | { readonly kind: 'uiApplyMutations'; readonly surface: SurfaceHandle; readonly wire: Uint8Array }
+  | { readonly kind: 'uiFocusSurface'; readonly surface: SurfaceHandle }
+  | {
+      readonly kind: 'createSvgSurface'
+      readonly markup: string | Uint8Array
+      readonly mode?: SvgSecurityMode | undefined
+      readonly width: number
+      readonly height: number
+    }
+  | {
+      readonly kind: 'registerSvgAsset'
+      readonly url: string | Uint8Array
+      readonly bytes: string | Uint8Array
+      readonly mediaType?: string | Uint8Array | undefined
+    }
+  | { readonly kind: 'removeSvgAsset'; readonly url: string | Uint8Array }
+  | {
+      readonly kind: 'resizeSurface'
+      readonly surface: SurfaceHandle
+      readonly width: number
+      readonly height: number
+    }
+  | {
+      readonly kind: 'setSurfaceScale'
+      readonly surface: SurfaceHandle
+      readonly scale: number
+    }
+  | { readonly kind: 'destroySurface'; readonly surface: SurfaceHandle }
+  | { readonly kind: 'setOverlaySurfaces'; readonly surfaces: readonly SurfaceHandle[] }
+  | {
+      readonly kind: 'connectSurfaces'
+      readonly producer: SurfaceHandle
+      readonly consumer: SurfaceHandle
+    }
+  | {
+      readonly kind: 'disconnectSurfaces'
+      readonly producer: SurfaceHandle
+      readonly consumer: SurfaceHandle
+    }
+  | { readonly kind: 'setWorldPlanes'; readonly planes: readonly WorldPlaneConfig[] }
+  | {
+      readonly kind: 'setMode2Root'
+      readonly root: SurfaceHandle | undefined
+      readonly canvasSurfaceId?: number | undefined
+    }
+  | {
+      readonly kind: 'createCustomMesh'
+      readonly vertices: Float32Array | readonly number[]
+      readonly indices: Uint32Array | readonly number[]
+    }
+  | { readonly kind: 'destroyCustomMesh'; readonly mesh: CustomMeshHandle }
+  | { readonly kind: 'setSparseDraws'; readonly draws: readonly SparseMeshDraw[] }
+  | {
+      readonly kind: 'extrudeShapedText'
+      readonly text: string
+      readonly options: ShapedTextExtrudeOptions
+    }
+  | {
+      readonly kind: 'extrudeUiSurface'
+      readonly surface: SurfaceHandle
+      readonly options: UiSurfaceExtrudeOptions
+    }
+  | {
+      readonly kind: 'extrudeSvg'
+      readonly markup: string | Uint8Array
+      readonly options: SvgExtrudeOptions
+    }
+  | {
+      readonly kind: 'svgHitTest'
+      readonly surface: SurfaceHandle
+      readonly x: number
+      readonly y: number
+    }
+  | {
+      readonly kind: 'uiHitTest'
+      readonly surface: SurfaceHandle
+      readonly x: number
+      readonly y: number
+      readonly timeSec: number
+    }
+  | {
+      readonly kind: 'uiHitSnapshot'
+      readonly surface: SurfaceHandle
+      readonly timeSec: number
+    }
+  | {
+      readonly kind: 'raycastWorldPlanes'
+      readonly origin: BindgenVec3
+      readonly dir: BindgenVec3
+    }
+  | {
+      readonly kind: 'resolveHit'
+      readonly x: number
+      readonly y: number
+      readonly surface?: SurfaceHandle | undefined
+      readonly timeSec: number
+    }
+  | {
+      readonly kind: 'updateShaderGraph'
+      readonly spec: {
+        readonly mood: 'cyber' | 'solar' | 'aurora' | 'forge'
+        readonly fresnelPower: number
+        readonly pulseSpeed: number
+        readonly waveScale?: number | undefined
+        readonly rimBoost?: number | undefined
+        readonly coreFloor?: number | undefined
+        readonly baseColor?: BindgenVec3 | undefined
+        readonly rimColor?: BindgenVec3 | undefined
+        readonly coreColor?: BindgenVec3 | undefined
+        readonly metallic?: number | undefined
+        readonly roughness?: number | undefined
+        readonly customWgsl?: string | undefined
+      }
+    }
+  | { readonly kind: 'requestHitSnapshot' }
+
+export type { FontAxisSetting }
+
+export interface ResourceRpcMessage {
+  readonly type: 'rpc'
+  readonly seq: number
+  readonly op: ResourceRpcOp
+}
+
+export type ToWorker =
+  | InitMessage
+  | ReserveMessage
+  | ResizeMessage
+  | ResourceRpcMessage
+  | { readonly type: 'dispose' }
 
 export type FromWorker =
   | { readonly type: 'ready' }
   | { readonly type: 'reserved' }
+  | { readonly type: 'rpcResult'; readonly seq: number; readonly ok: true; readonly value: unknown }
+  | {
+      readonly type: 'rpcResult'
+      readonly seq: number
+      readonly ok: false
+      readonly message: string
+      readonly tag?: string | undefined
+    }
+  | {
+      readonly type: 'hitSnapshot'
+      readonly rev: number
+      readonly entries: readonly WorkerSurfaceHitSnapshot[]
+    }
   | { readonly type: 'error'; readonly message: string }
 
 export const writeMaterial = (

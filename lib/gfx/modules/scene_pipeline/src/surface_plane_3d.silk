@@ -1,0 +1,635 @@
+//! Mode 3 linearized-mipmapped UI/SVG 3D world-plane pass, mip preparer, and quad raycaster.
+//!
+//! `LinearMipPreparer` converts premultiplied-sRGB UI/SVG `RGBA8Unorm` textures into premultiplied
+//! linear `RGBA16Float` mip 0 (`ui_linearize.wgsl`) followed by a full 2x2 premultiplied-linear
+//! mip chain on a dedicated `CommandEncoder` submit. `SurfacePlane3DPass` renders depth-tested,
+//! back-to-front sorted 3D textured quads directly inside the offscreen `RGBA16Float` HDR pass so
+//! foreground 3D meshes occlude UI planes cleanly.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createRenderPipeline }
+import gfx_gpu.staging { createBufferWithBytes }
+import gfx_math.projection { mat4Inverse, mat4Mul, mat4MulVec4 }
+import gfx_math.vec4 { Vec3, Vec4 }
+import gfx_render.generated_shaders { uiLinearize }
+import gfx_render.resources { ResourceStore, TextureHandle, createMipLevelView }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u32
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BlendComponent,
+  BlendState,
+  BufferBindingLayout,
+  Color as ClearColor,
+  ColorTargetState,
+  DepthStencilState,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDepthStencilAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  CommandEncoder,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  TextureView,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+const MAX_WORLD_PLANES: usize = 64
+const PLANE_UNIFORM_STRIDE: usize = 256
+
+const DOWNSAMPLE_WGSL: &'static [u8] = b"@group(0) @binding(0) var srcTex: texture_2d<f32>;\nstruct VsOut { @builtin(position) pos: vec4<f32>, };\n@vertex fn vs(@builtin(vertex_index) vid: u32) -> VsOut {\n  var out: VsOut;\n  let x = f32((vid & 1u) << 2u) - 1.0;\n  let y = f32((vid & 2u) << 1u) - 1.0;\n  out.pos = vec4<f32>(x, y, 0.0, 1.0);\n  return out;\n}\n@fragment fn fs(input: VsOut) -> @location(0) vec4<f32> {\n  let dims = vec2<i32>(textureDimensions(srcTex, 0));\n  let dstCoord = vec2<i32>(input.pos.xy);\n  let base = dstCoord * 2;\n  let c00 = clamp(base, vec2<i32>(0), dims - vec2<i32>(1));\n  let c10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), dims - vec2<i32>(1));\n  let c01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), dims - vec2<i32>(1));\n  let c11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), dims - vec2<i32>(1));\n  return 0.25 * (textureLoad(srcTex, c00, 0) + textureLoad(srcTex, c10, 0) + textureLoad(srcTex, c01, 0) + textureLoad(srcTex, c11, 0));\n}\n"
+
+const PLANE_3D_WGSL: &'static [u8] = b"struct PlaneUniforms { mvp: mat4x4<f32>, params: vec4<f32>, };\n@group(0) @binding(0) var<uniform> u: PlaneUniforms;\n@group(0) @binding(1) var planeTex: texture_2d<f32>;\n@group(0) @binding(2) var planeSamp: sampler;\nstruct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };\n@vertex fn vs(@builtin(vertex_index) vid: u32) -> VsOut {\n  var sx: f32 = -1.0; var sy: f32 = -1.0; var tu: f32 = 0.0; var tv: f32 = 1.0;\n  if (vid == 1u) { sx = 1.0; sy = -1.0; tu = 1.0; tv = 1.0; }\n  else if (vid == 2u || vid == 4u) { sx = 1.0; sy = 1.0; tu = 1.0; tv = 0.0; }\n  else if (vid == 5u) { sx = -1.0; sy = 1.0; tu = 0.0; tv = 0.0; }\n  var out: VsOut;\n  let local = vec4<f32>(sx * u.params.x, sy * u.params.y, 0.0, 1.0);\n  out.pos = u.mvp * local;\n  out.uv = vec2<f32>(tu, tv);\n  return out;\n}\n@fragment fn fs(input: VsOut) -> @location(0) vec4<f32> {\n  return textureSample(planeTex, planeSamp, input.uv) * u.params.z;\n}\n"
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+effect fn buildFullscreenRgba16fPipe(
+  gfx: &GfxDevice,
+  layout: &BindGroupLayout,
+  label: &[u8],
+  wgsl: &[u8],
+) -> RenderPipeline ! GfxError {
+  let mod = run compileShaderModule(gfx, label, wgsl)
+  let pipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(
+      gpu.createPipelineLayout(
+        &gfx.device,
+        &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[layout.reference()]),
+      ),
+    ),
+  )
+  let vs = VertexState.default().withModule(&mod).withEntryPoint(b"vs")
+  let mut ct = ColorTargetState.default()
+  ct.setFormat(sys.WGPUTextureFormat_RGBA16Float)
+  ct.setWriteMask(sys.WGPUColorWriteMask_All)
+  let cts = [ct]
+  let fs = FragmentState.default().withModule(&mod).withEntryPoint(b"fs").withTargets(&cts)
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(label)
+    .withLayout(&pipeLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+  desc.setPrimitive(prim)
+  desc.setMultisample(ms)
+  return move run createRenderPipeline(gfx, &desc)
+}
+
+effect fn encodeFullscreenTexPass(
+  gfx: &GfxDevice,
+  enc: &mut CommandEncoder,
+  layout: &BindGroupLayout,
+  pipe: &RenderPipeline,
+  srcView: &TextureView,
+  dstView: &TextureView,
+) -> () ! GfxError {
+  let mut e0 = BindGroupEntry.default().withTextureView(srcView)
+  e0.setBinding(0)
+  let bg = run unwrapGpu<BindGroup>(
+    move run Effect.result(
+      gpu.createBindGroup(
+        &gfx.device,
+        &BindGroupDescriptor.default().withLayout(layout).withEntries(&[e0]),
+      ),
+    ),
+  )
+  let mut ca = RenderPassColorAttachment.default().withView(dstView)
+  ca.setLoadOp(sys.WGPULoadOp_Clear)
+  ca.setStoreOp(sys.WGPUStoreOp_Store)
+  ca.setClearValue(ClearColor.default())
+  let colors = [ca]
+  let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+    move run Effect.result(enc.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+  )
+  pass.setPipeline(pipe)
+  pass.setBindGroup(0, &bg, &[])
+  pass.draw(3, 1, 0, 0)
+  pass.end()
+}
+
+/// Converts premul-sRGB UI/SVG textures into linearized `RGBA16Float` full mip chains.
+pub struct LinearMipPreparer {
+  texLayout: Option<BindGroupLayout>,
+  linearizePipe: Option<RenderPipeline>,
+  downsamplePipe: Option<RenderPipeline>,
+}
+
+impl LinearMipPreparer {
+  /// Constructs a lazy preparer with zero initial GPU allocations.
+  pub fn make() -> LinearMipPreparer {
+    return LinearMipPreparer {
+      texLayout: Option<BindGroupLayout>.none(),
+      linearizePipe: Option<RenderPipeline>.none(),
+      downsamplePipe: Option<RenderPipeline>.none(),
+    }
+  }
+
+  pub fn isInitialized(self: &Self) -> bool {
+    return self.linearizePipe.isSome() && self.downsamplePipe.isSome()
+  }
+
+  effect fn ensureInit(self: &mut Self, gfx: &GfxDevice) -> () ! GfxError {
+    if self.isInitialized() {
+      return ()
+    }
+    let mut tb = TextureBindingLayout.default()
+    tb.setSampleType(sys.WGPUTextureSampleType_UnfilterableFloat)
+    tb.setViewDimension(sys.WGPUTextureViewDimension_2D)
+    let mut e0 = BindGroupLayoutEntry.default()
+    e0.setBinding(0)
+    e0.setVisibility(sys.WGPUShaderStage_Fragment)
+    e0.setTexture(tb)
+    let entries = [e0]
+    let layout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(
+          &gfx.device,
+          &BindGroupLayoutDescriptor.default().withLabel(b"s3d-lin-bgl").withEntries(&entries),
+        ),
+      ),
+    )
+    let linPipe = run buildFullscreenRgba16fPipe(gfx, &layout, b"s3d-ui-lin", uiLinearize())
+    let downPipe = run buildFullscreenRgba16fPipe(gfx, &layout, b"s3d-ui-down", DOWNSAMPLE_WGSL)
+    self.texLayout = Option<BindGroupLayout>.some(move layout)
+    self.linearizePipe = Option<RenderPipeline>.some(move linPipe)
+    self.downsamplePipe = Option<RenderPipeline>.some(move downPipe)
+  }
+
+  /// Linearizes mip 0 of `srcHandle` into mip 0 of `dstMipHandle` and downsamples all remaining mips.
+  pub effect fn prepare(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    srcHandle: TextureHandle,
+    dstMipHandle: TextureHandle,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    run self.ensureInit(gfx)
+    let srcRec = run resources.getTexture(gfx, srcHandle)
+    let dstRec = run resources.getTexture(gfx, dstMipHandle)
+    if dstRec.format != sys.WGPUTextureFormat_RGBA16Float || dstRec.mipLevels == 0 {
+      fail GfxError.UnsupportedFormat { format: dstRec.format }
+    }
+
+    let srcMip0 = run createMipLevelView(&srcRec.texture, srcRec.format, 0)
+    let mut dstViews = List<TextureView>.make()
+    let mut level: u32 = 0
+    while level < dstRec.mipLevels {
+      run dstViews.append(move run createMipLevelView(&dstRec.texture, dstRec.format, level))
+      level = level + 1
+    }
+
+    let layout = match &self.texLayout {
+      Option<BindGroupLayout>.Some { value } => &value
+      Option<BindGroupLayout>.None => { fail GfxError.InvalidHandle }
+    }
+    let linPipe = match &self.linearizePipe {
+      Option<RenderPipeline>.Some { value } => &value
+      Option<RenderPipeline>.None => { fail GfxError.InvalidHandle }
+    }
+    let downPipe = match &self.downsamplePipe {
+      Option<RenderPipeline>.Some { value } => &value
+      Option<RenderPipeline>.None => { fail GfxError.InvalidHandle }
+    }
+
+    let mut enc = run unwrapGpu<CommandEncoder>(
+      move run Effect.result(gpu.createCommandEncoder(&gfx.device, b"s3d-ui-mip")),
+    )
+    let dstSlice = dstViews.asSlice()
+    run encodeFullscreenTexPass(gfx, &mut enc, layout, linPipe, &srcMip0, &dstSlice[0])
+
+    let mut k: usize = 1
+    while k < dstSlice.length {
+      run encodeFullscreenTexPass(gfx, &mut enc, layout, downPipe, &dstSlice[k - 1], &dstSlice[k])
+      k = k + 1
+    }
+
+    let cmd = run unwrapGpu<gpu.CommandBuffer>(move run Effect.result(enc.finish(b"s3d-ui-mip")))
+    gfx.queue.submit(&[cmd.reference()])
+  }
+}
+
+/// Draw descriptor for one UI/SVG world plane rendered inside the offscreen 3D HDR pass.
+pub struct SurfacePlaneDraw {
+  pub surfaceId: u32,
+  pub model: [f32; 16],
+  pub halfWidth: f32,
+  pub halfHeight: f32,
+  pub opacity: f32,
+  pub doubleSided: bool,
+  pub linearMipTexture: TextureHandle,
+}
+
+impl Copy for SurfacePlaneDraw {}
+
+/// Result returned by [`raycastPlanes`].
+pub struct PlaneRaycastHit {
+  pub hit: bool,
+  pub surfaceId: u32,
+  pub u: f32,
+  pub v: f32,
+  pub distance: f32,
+}
+
+impl Copy for PlaneRaycastHit {}
+
+impl PlaneRaycastHit {
+  pub fn miss() -> PlaneRaycastHit {
+    return PlaneRaycastHit {
+      hit: false,
+      surfaceId: 0,
+      u: 0.0,
+      v: 0.0,
+      distance: 0.0,
+    }
+  }
+}
+
+fn transformVec3Point(m: [f32; 16], p: Vec3) -> Vec3 {
+  let v = mat4MulVec4(m, Vec4.new(p.x, p.y, p.z, 1.0))
+  let eps: f32 = 1e-6
+  let one: f32 = 1.0
+  let w: f32 = if f32.abs(v.w) > eps { v.w } else { one }
+  return Vec3.new(v.x / w, v.y / w, v.z / w)
+}
+
+fn transformVec3Dir(m: [f32; 16], d: Vec3) -> Vec3 {
+  let v = mat4MulVec4(m, Vec4.new(d.x, d.y, d.z, 0.0))
+  return Vec3.new(v.x, v.y, v.z)
+}
+
+/// Raycasts normalized/world ray `(rayOrigin, rayDir)` against `planes` in local quad space.
+pub fn raycastPlanes(
+  rayOrigin: Vec3,
+  rayDir: Vec3,
+  planes: &[SurfacePlaneDraw],
+) -> PlaneRaycastHit {
+  let eps: f32 = 1e-6
+  let zero: f32 = 0.0
+  let two: f32 = 2.0
+  let mut best = PlaneRaycastHit.miss()
+  let mut i: usize = 0
+  while i < planes.length {
+    let p = planes[i]
+    if p.halfWidth > zero && p.halfHeight > zero {
+      if let Option<[f32; 16]>.Some { value: invM } = mat4Inverse(p.model) {
+        let localO = transformVec3Point(invM, rayOrigin)
+        let localD = transformVec3Dir(invM, rayDir)
+        let dz = localD.z
+        if f32.abs(dz) > eps {
+          if p.doubleSided || dz < zero {
+            let t = -localO.z / dz
+            if t > zero {
+              let hx = localO.x + localD.x * t
+              let hy = localO.y + localD.y * t
+              if hx >= -p.halfWidth && hx <= p.halfWidth && hy >= -p.halfHeight && hy <= p.halfHeight {
+                if !best.hit || t < best.distance {
+                  let u = (hx + p.halfWidth) / (two * p.halfWidth)
+                  let v = (p.halfHeight - hy) / (two * p.halfHeight)
+                  best = PlaneRaycastHit {
+                    hit: true,
+                    surfaceId: p.surfaceId,
+                    u: u,
+                    v: v,
+                    distance: t,
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  return best
+}
+
+effect fn createPlanePipeline(
+  gfx: &GfxDevice,
+  pipeLayout: &PipelineLayout,
+  mod: &gpu.ShaderModule,
+  doubleSided: bool,
+) -> RenderPipeline ! GfxError {
+  let vs = VertexState.default().withModule(mod).withEntryPoint(b"vs")
+  let mut blendColor = BlendComponent.default()
+  blendColor.setOperation(sys.WGPUBlendOperation_Add)
+  blendColor.setSrcFactor(sys.WGPUBlendFactor_One)
+  blendColor.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+  let mut blendAlpha = BlendComponent.default()
+  blendAlpha.setOperation(sys.WGPUBlendOperation_Add)
+  blendAlpha.setSrcFactor(sys.WGPUBlendFactor_One)
+  blendAlpha.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+  let mut bs = BlendState.default()
+  bs.setColor(blendColor)
+  bs.setAlpha(blendAlpha)
+  let mut ct = ColorTargetState.default().withBlend(&bs)
+  ct.setFormat(sys.WGPUTextureFormat_RGBA16Float)
+  ct.setWriteMask(sys.WGPUColorWriteMask_All)
+  let cts = [ct]
+  let fs = FragmentState.default().withModule(mod).withEntryPoint(b"fs").withTargets(&cts)
+  let mut depth = DepthStencilState.default()
+  depth.setFormat(sys.WGPUTextureFormat_Depth32Float)
+  depth.setDepthWriteEnabled(sys.WGPUOptionalBool_False)
+  depth.setDepthCompare(sys.WGPUCompareFunction_LessEqual)
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  prim.setFrontFace(sys.WGPUFrontFace_CCW)
+  prim.setCullMode(if doubleSided { sys.WGPUCullMode_None } else { sys.WGPUCullMode_Back })
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(if doubleSided { b"s3d-plane-2s" } else { b"s3d-plane-1s" })
+    .withLayout(pipeLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+    .withDepthStencil(&depth)
+  desc.setPrimitive(prim)
+  desc.setMultisample(ms)
+  return move run createRenderPipeline(gfx, &desc)
+}
+
+/// Depth-tested HDR world-plane pass compositing UI/SVG quads into `hdrMain` before tonemapping.
+pub struct SurfacePlane3DPass {
+  layout: Option<BindGroupLayout>,
+  sampler: Option<Sampler>,
+  uniformBuf: Option<Buffer>,
+  singleSidedPipe: Option<RenderPipeline>,
+  doubleSidedPipe: Option<RenderPipeline>,
+}
+
+impl SurfacePlane3DPass {
+  /// Constructs a lazy pass holding zero GPU allocations until a non-empty `planes` draw arrives.
+  pub fn make() -> SurfacePlane3DPass {
+    return SurfacePlane3DPass {
+      layout: Option<BindGroupLayout>.none(),
+      sampler: Option<Sampler>.none(),
+      uniformBuf: Option<Buffer>.none(),
+      singleSidedPipe: Option<RenderPipeline>.none(),
+      doubleSidedPipe: Option<RenderPipeline>.none(),
+    }
+  }
+
+  pub fn isInitialized(self: &Self) -> bool {
+    return self.singleSidedPipe.isSome() && self.doubleSidedPipe.isSome()
+  }
+
+  /// Lazily creates the plane sampler, dynamic-offset uniform buffer, and single/double-sided HDR pipelines.
+  pub effect fn ensureInit(
+    self: &mut Self,
+    gfx: &GfxDevice,
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    if self.isInitialized() {
+      return ()
+    }
+    let mut bl = BufferBindingLayout.default()
+    bl.setType(sys.WGPUBufferBindingType_Uniform)
+    bl.setHasDynamicOffset(true)
+    bl.setMinBindingSize(80)
+    let mut e0 = BindGroupLayoutEntry.default()
+    e0.setBinding(0)
+    e0.setVisibility(sys.WGPUShaderStage_Vertex | sys.WGPUShaderStage_Fragment)
+    e0.setBuffer(bl)
+
+    let mut tb = TextureBindingLayout.default()
+    tb.setSampleType(sys.WGPUTextureSampleType_Float)
+    tb.setViewDimension(sys.WGPUTextureViewDimension_2D)
+    let mut e1 = BindGroupLayoutEntry.default()
+    e1.setBinding(1)
+    e1.setVisibility(sys.WGPUShaderStage_Fragment)
+    e1.setTexture(tb)
+
+    let mut sb = SamplerBindingLayout.default()
+    sb.setType(sys.WGPUSamplerBindingType_Filtering)
+    let mut e2 = BindGroupLayoutEntry.default()
+    e2.setBinding(2)
+    e2.setVisibility(sys.WGPUShaderStage_Fragment)
+    e2.setSampler(sb)
+
+    let entries = [e0, e1, e2]
+    let layout = run unwrapGpu<BindGroupLayout>(
+      move run Effect.result(
+        gpu.createBindGroupLayout(
+          &gfx.device,
+          &BindGroupLayoutDescriptor.default().withLabel(b"s3d-plane-bgl").withEntries(&entries),
+        ),
+      ),
+    )
+
+    let mut sDesc = SamplerDescriptor.default().withLabel(b"s3d-plane-samp")
+    sDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+    sDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+    sDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+    sDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+    sDesc.setMipmapFilter(sys.WGPUMipmapFilterMode_Linear)
+    sDesc.setMaxAnisotropy(4)
+    let sampler = run unwrapGpu<Sampler>(
+      move run Effect.result(gpu.createSampler(&gfx.device, &sDesc)),
+    )
+
+    let mut zeros = List<u8>.make()
+    let totalBytes = MAX_WORLD_PLANES * PLANE_UNIFORM_STRIDE
+    let mut zi: usize = 0
+    while zi < totalBytes {
+      run zeros.append(0)
+      zi = zi + 1
+    }
+    let uniformBuf = run createBufferWithBytes(
+      gfx,
+      b"s3d-plane-u",
+      sys.WGPUBufferUsage_Uniform,
+      zeros.asSlice(),
+    )
+
+    let pipeLayout = run unwrapGpu<PipelineLayout>(
+      move run Effect.result(
+        gpu.createPipelineLayout(
+          &gfx.device,
+          &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[layout.reference()]),
+        ),
+      ),
+    )
+    let mod = run compileShaderModule(gfx, b"s3d-plane-wgsl", PLANE_3D_WGSL)
+    let pipe1s = run createPlanePipeline(gfx, &pipeLayout, &mod, false)
+    let pipe2s = run createPlanePipeline(gfx, &pipeLayout, &mod, true)
+
+    self.layout = Option<BindGroupLayout>.some(move layout)
+    self.sampler = Option<Sampler>.some(move sampler)
+    self.uniformBuf = Option<Buffer>.some(move uniformBuf)
+    self.singleSidedPipe = Option<RenderPipeline>.some(move pipe1s)
+    self.doubleSidedPipe = Option<RenderPipeline>.some(move pipe2s)
+  }
+
+  /// Draws `planes` back-to-front into `hdrTarget` + `depthTarget` with `LoadOp_Load`.
+  pub effect fn encode(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    enc: &mut CommandEncoder,
+    hdrTarget: TextureHandle,
+    depthTarget: TextureHandle,
+    viewProj: &[f32; 16],
+    camPos: Vec3,
+    planes: &[SurfacePlaneDraw],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    if planes.length == 0 {
+      return ()
+    }
+    let layout = match &self.layout {
+      Option<BindGroupLayout>.Some { value } => &value
+      Option<BindGroupLayout>.None => { fail GfxError.InvalidHandle }
+    }
+    let sampler = match &self.sampler {
+      Option<Sampler>.Some { value } => &value
+      Option<Sampler>.None => { fail GfxError.InvalidHandle }
+    }
+    let uniformBuf = match &self.uniformBuf {
+      Option<Buffer>.Some { value } => &value
+      Option<Buffer>.None => { fail GfxError.InvalidHandle }
+    }
+    let pipe1s = match &self.singleSidedPipe {
+      Option<RenderPipeline>.Some { value } => &value
+      Option<RenderPipeline>.None => { fail GfxError.InvalidHandle }
+    }
+    let pipe2s = match &self.doubleSidedPipe {
+      Option<RenderPipeline>.Some { value } => &value
+      Option<RenderPipeline>.None => { fail GfxError.InvalidHandle }
+    }
+
+    let hdrRec = run resources.getTexture(gfx, hdrTarget)
+    let depthRec = run resources.getTexture(gfx, depthTarget)
+
+    let count = if planes.length > MAX_WORLD_PLANES { MAX_WORLD_PLANES } else { planes.length }
+    let mut order = List<usize>.make()
+    let mut dists = List<f32>.make()
+    let mut i: usize = 0
+    while i < count {
+      let m = planes[i].model
+      let dx = m[12] - camPos.x
+      let dy = m[13] - camPos.y
+      let dz = m[14] - camPos.z
+      run order.append(i)
+      run dists.append(dx * dx + dy * dy + dz * dz)
+      i = i + 1
+    }
+
+    let oSlice = order.asMutSlice()
+    let dSlice = dists.asSlice()
+    let mut a: usize = 1
+    while a < count {
+      let keyIdx = oSlice[a]
+      let keyDist = dSlice[keyIdx]
+      let mut b = a
+      while b > 0 && dSlice[oSlice[b - 1]] < keyDist {
+        oSlice[b] = oSlice[b - 1]
+        b = b - 1
+      }
+      oSlice[b] = keyIdx
+      a = a + 1
+    }
+
+    let mut bindGroups = List<BindGroup>.make()
+    let vpArr = [
+      viewProj[0], viewProj[1], viewProj[2], viewProj[3],
+      viewProj[4], viewProj[5], viewProj[6], viewProj[7],
+      viewProj[8], viewProj[9], viewProj[10], viewProj[11],
+      viewProj[12], viewProj[13], viewProj[14], viewProj[15],
+    ]
+
+    let mut k: usize = 0
+    while k < count {
+      let p = planes[oSlice[k]]
+      let mvp = mat4Mul(vpArr, p.model)
+      let mut floats: [f32; 20] = [
+        mvp[0], mvp[1], mvp[2], mvp[3],
+        mvp[4], mvp[5], mvp[6], mvp[7],
+        mvp[8], mvp[9], mvp[10], mvp[11],
+        mvp[12], mvp[13], mvp[14], mvp[15],
+        p.halfWidth, p.halfHeight, p.opacity, 0.0,
+      ]
+      let offsetBytes = usize.toU64(k * PLANE_UNIFORM_STRIDE)
+      gfx.queue.writeBuffer(uniformBuf, offsetBytes, Slice.asBytes<f32>(&floats))
+
+      let texRec = run resources.getTexture(gfx, p.linearMipTexture)
+      let mut b0 = BindGroupEntry.default().withBuffer(uniformBuf)
+      b0.setBinding(0)
+      b0.setSize(80)
+      let mut b1 = BindGroupEntry.default().withTextureView(&texRec.view)
+      b1.setBinding(1)
+      let mut b2 = BindGroupEntry.default().withSampler(sampler)
+      b2.setBinding(2)
+      let bg = run unwrapGpu<BindGroup>(
+        move run Effect.result(
+          gpu.createBindGroup(
+            &gfx.device,
+            &BindGroupDescriptor.default().withLayout(layout).withEntries(&[b0, b1, b2]),
+          ),
+        ),
+      )
+      run bindGroups.append(move bg)
+      k = k + 1
+    }
+
+    let mut ca = RenderPassColorAttachment.default().withView(&hdrRec.view)
+    ca.setLoadOp(sys.WGPULoadOp_Load)
+    ca.setStoreOp(sys.WGPUStoreOp_Store)
+    let mut da = RenderPassDepthStencilAttachment.default().withView(&depthRec.view)
+    da.setDepthLoadOp(sys.WGPULoadOp_Load)
+    da.setDepthStoreOp(sys.WGPUStoreOp_Store)
+    let colors = [ca]
+    let passDesc = RenderPassDescriptor.default()
+      .withColorAttachments(&colors)
+      .withDepthStencilAttachment(&da)
+    let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+      move run Effect.result(enc.beginRenderPass(&passDesc)),
+    )
+
+    k = 0
+    while k < count {
+      let p = planes[oSlice[k]]
+      pass.setPipeline(if p.doubleSided { pipe2s } else { pipe1s })
+      let dynOff: [u32; 1] = [usize.toU32(k * PLANE_UNIFORM_STRIDE)]
+      pass.setBindGroup(0, &bindGroups.asSlice()[k], &dynOff)
+      pass.draw(6, 1, 0, 0)
+      k = k + 1
+    }
+    pass.end()
+  }
+}

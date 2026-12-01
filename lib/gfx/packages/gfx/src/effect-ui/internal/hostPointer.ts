@@ -13,7 +13,7 @@ import {
 import type { PointerEventData, PointerSourceService } from '../PointerSource.ts'
 import * as SceneTree from '../SceneTree.ts'
 import type { GlobalEventsService } from '../Silk3dSubscription.ts'
-import type { CompiledScene, TextSlotState } from './compile.ts'
+import type { CompiledScene, ManagedResourceState, TextSlotState } from './compile.ts'
 import { compileSceneTree } from './compile.ts'
 import { canonicalizeCompiledCamera } from './compiledScene.ts'
 import { pickCandidatesAtNdc, type PickHit } from './raycast.ts'
@@ -43,6 +43,7 @@ export interface HostRuntimeState {
   readonly roots: Set<SceneTree.Silk3dNode>
   readonly bindings: WeakMap<SceneTree.Silk3dNode, NodeEventBinding>
   readonly textSlots: TextSlotState
+  readonly managedResources: ManagedResourceState
   readonly gesture: PointerGestureTracker
   readonly shaderFibers: Set<Fiber.Fiber<void>>
   width: number
@@ -116,6 +117,7 @@ export const ensureCompiled = (state: HostRuntimeState, deps: HostRuntimeDeps): 
       state.textSlots,
       deps.engine,
       state.bindings,
+      state.managedResources,
     )
     refreshCanonicalCamera(state, state.compiled)
   } else if (state.viewportChanged || state.canonicalCamera === undefined) {

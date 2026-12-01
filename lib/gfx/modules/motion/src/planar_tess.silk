@@ -1,0 +1,1533 @@
+//! Winding-aware 2D path planarizer (horizontal-slab scanline decomposition) and watertight
+//! beveled PBR 3D extrusion builder producing 12-float `[pos, normal, uv, tangent]` meshes.
+import extrude_text { ExtrudeConfig, ExtrudedMeshData }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import vector.geometry { Affine, Point }
+import vector.path { ARC, CLOSE, CUBIC, LINE, MOVE, Path, QUAD }
+
+/// 2D polygon fill rule matching SVG and PostScript winding semantics.
+pub enum FillRule2D {
+  NonZero,
+  EvenOdd,
+}
+
+/// 2D point in double precision.
+pub struct PlanarPoint {
+  pub x: f64,
+  pub y: f64,
+}
+
+impl Copy for PlanarPoint {}
+
+/// Triangle indices referencing `PlanarMesh2D.vertices` in counter-clockwise (`+Z`) winding.
+pub struct PlanarTri {
+  pub a: usize,
+  pub b: usize,
+  pub c: usize,
+}
+
+impl Copy for PlanarTri {}
+
+/// Oriented closed boundary contour extracted after planar boolean resolution (`CCW` outer, `CW` hole).
+pub struct PlanarContour {
+  pub pts: List<PlanarPoint>,
+  pub isHole: bool,
+}
+
+/// Non-self-intersecting 2D planarization with canonical CCW cap triangles and boundary rings.
+pub struct PlanarMesh2D {
+  pub vertices: List<PlanarPoint>,
+  pub triangles: List<PlanarTri>,
+  pub boundaryContours: List<PlanarContour>,
+  pub minX: f64,
+  pub maxX: f64,
+  pub minY: f64,
+  pub maxY: f64,
+}
+
+/// UV mapping strategy for extruded front/back caps.
+pub union ExtrudeUvMode {
+  BoundsNormalized,
+  ViewportMapped {
+    pub originX: f64,
+    pub originY: f64,
+    pub width: f64,
+    pub height: f64,
+    pub flipY: bool,
+  },
+}
+
+impl Copy for ExtrudeUvMode {}
+
+struct SlabSeg {
+  x0: f64,
+  y0: f64,
+  x1: f64,
+  y1: f64,
+  minX: f64,
+  maxX: f64,
+  dir: i64,
+}
+
+impl Copy for SlabSeg {}
+
+struct ActiveSeg {
+  xLo: f64,
+  xHi: f64,
+  xMid: f64,
+  dir: i64,
+}
+
+impl Copy for ActiveSeg {}
+
+struct SpanPair {
+  iL: usize,
+  iR: usize,
+}
+
+impl Copy for SpanPair {}
+
+struct DirEdge {
+  from: usize,
+  to: usize,
+  cancelled: bool,
+  used: bool,
+}
+
+impl Copy for DirEdge {}
+
+struct QuantEntry {
+  qx: i64,
+  qy: i64,
+  vertIdx: usize,
+}
+
+impl Copy for QuantEntry {}
+
+const QUANT_EMPTY: usize = 0xFFFFFFFF
+
+struct QuantVertTable {
+  scale: f64,
+  verts: List<PlanarPoint>,
+  entries: List<QuantEntry>,
+  buckets: List<usize>,
+  mask: usize,
+}
+
+impl QuantVertTable {
+  effect fn make(scale: f64) -> QuantVertTable ! OutOfMemoryError ? &mut Allocator {
+    let cap: usize = 256
+    let mut buckets = List<usize>.make()
+    run buckets.appendRepeated(QUANT_EMPTY, cap)
+    return QuantVertTable {
+      scale: scale,
+      verts: List<PlanarPoint>.make(),
+      entries: List<QuantEntry>.make(),
+      buckets: move buckets,
+      mask: cap - 1,
+    }
+  }
+
+  fn hashCoords(qx: i64, qy: i64) -> u64 {
+    let ux = u64.wrappingMultiply(i64.wrappingToU64(qx), 0x9E3779B185EBCA87)
+    let uy = u64.wrappingMultiply(i64.wrappingToU64(qy), 0xC2B2AE3D27D4EB4F)
+    let h = ux ^ (u64.shiftRight(uy, 17)) ^ (u64.shiftLeft(uy, 13))
+    return h ^ (u64.shiftRight(h, 31))
+  }
+
+  fn quantize(scale: f64, v: f64) -> i64 {
+    let scaled = v * scale
+    if !f64.isFinite(scaled) {
+      return 0
+    }
+    let clamped = if scaled > 1e14 {
+      1e14
+    } else if scaled < -1e14 {
+      -1e14
+    } else {
+      scaled
+    }
+    let shifted = if clamped >= 0.0 { clamped + 0.5 } else { clamped - 0.5 }
+    return match f64.checkedToI64(shifted) {
+      Option<i64>.Some { value } => value
+      Option<i64>.None => 0
+    }
+  }
+
+  effect fn rehash(self: &mut Self, newCap: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut nextBuckets = List<usize>.make()
+    run nextBuckets.appendRepeated(QUANT_EMPTY, newCap)
+    let nextMask = newCap - 1
+    let eSlice = self.entries.asSlice()
+    let bMut = nextBuckets.asMutSlice()
+    let mut i: usize = 0
+    while i < eSlice.length {
+      let mut slot = u64.wrappingToUsize(QuantVertTable.hashCoords(eSlice[i].qx, eSlice[i].qy)) & nextMask
+      while bMut[slot] != QUANT_EMPTY {
+        slot = (slot + 1) & nextMask
+      }
+      bMut[slot] = i
+      i = i + 1
+    }
+    self.buckets = move nextBuckets
+    self.mask = nextMask
+  }
+
+  effect fn intern(self: &mut Self, x: f64, y: f64) -> usize ! OutOfMemoryError ? &mut Allocator {
+    let qx = QuantVertTable.quantize(self.scale, x)
+    let qy = QuantVertTable.quantize(self.scale, y)
+    if (self.entries.length() + 1) * 2 >= self.buckets.length() {
+      let nextCap = self.buckets.length() * 2
+      run self.rehash(nextCap)
+    }
+    let mask = self.mask
+    let mut slot = u64.wrappingToUsize(QuantVertTable.hashCoords(qx, qy)) & mask
+    let bSlice = self.buckets.asSlice()
+    let eSlice = self.entries.asSlice()
+    while bSlice[slot] != QUANT_EMPTY {
+      let ei = bSlice[slot]
+      if eSlice[ei].qx == qx && eSlice[ei].qy == qy {
+        return eSlice[ei].vertIdx
+      }
+      slot = (slot + 1) & mask
+    }
+    let vid = self.verts.length()
+    let sx = i64.toF64(qx) / self.scale
+    let sy = i64.toF64(qy) / self.scale
+    run self.verts.append(PlanarPoint { x: sx, y: sy })
+    let ei = self.entries.length()
+    run self.entries.append(QuantEntry { qx: qx, qy: qy, vertIdx: vid })
+    self.buckets.set(slot, ei)
+    return vid
+  }
+}
+
+fn crossPts(a: PlanarPoint, b: PlanarPoint, c: PlanarPoint) -> f64 {
+  return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn distPts(a: PlanarPoint, b: PlanarPoint) -> f64 {
+  let dx = b.x - a.x
+  let dy = b.y - a.y
+  return f64.sqrt(dx * dx + dy * dy)
+}
+
+fn signedAreaPlanar(pts: &[PlanarPoint]) -> f64 {
+  if pts.length < 3 {
+    return 0.0
+  }
+  let mut area2: f64 = 0.0
+  let mut i: usize = 0
+  while i < pts.length {
+    let j = (i + 1) % pts.length
+    area2 = area2 + (pts[i].x * pts[j].y - pts[j].x * pts[i].y)
+    i = i + 1
+  }
+  return area2 * 0.5
+}
+
+fn ptSegDist(p: PlanarPoint, a: PlanarPoint, b: PlanarPoint) -> f64 {
+  let dx = b.x - a.x
+  let dy = b.y - a.y
+  let l2 = dx * dx + dy * dy
+  if l2 <= 1e-18 {
+    return distPts(p, a)
+  }
+  return f64.abs((p.x - a.x) * dy - (p.y - a.y) * dx) / f64.sqrt(l2)
+}
+
+effect fn flattenQuad(
+  out: &mut List<PlanarPoint>,
+  p0: PlanarPoint,
+  p1: PlanarPoint,
+  p2: PlanarPoint,
+  tol: f64,
+  depth: u32,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  if depth >= 7 || ptSegDist(p1, p0, p2) <= tol {
+    run out.append(p2)
+    return ()
+  }
+  let m01 = PlanarPoint { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+  let m12 = PlanarPoint { x: 0.5 * (p1.x + p2.x), y: 0.5 * (p1.y + p2.y) }
+  let mid = PlanarPoint { x: 0.5 * (m01.x + m12.x), y: 0.5 * (m01.y + m12.y) }
+  run flattenQuad(&mut out, p0, m01, mid, tol, depth + 1)
+  run flattenQuad(&mut out, mid, m12, p2, tol, depth + 1)
+}
+
+effect fn flattenCubic(
+  out: &mut List<PlanarPoint>,
+  p0: PlanarPoint,
+  p1: PlanarPoint,
+  p2: PlanarPoint,
+  p3: PlanarPoint,
+  tol: f64,
+  depth: u32,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let d1 = ptSegDist(p1, p0, p3)
+  let d2 = ptSegDist(p2, p0, p3)
+  if depth >= 7 || (d1 <= tol && d2 <= tol) {
+    run out.append(p3)
+    return ()
+  }
+  let m01 = PlanarPoint { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+  let m12 = PlanarPoint { x: 0.5 * (p1.x + p2.x), y: 0.5 * (p1.y + p2.y) }
+  let m23 = PlanarPoint { x: 0.5 * (p2.x + p3.x), y: 0.5 * (p2.y + p3.y) }
+  let q0 = PlanarPoint { x: 0.5 * (m01.x + m12.x), y: 0.5 * (m01.y + m12.y) }
+  let q1 = PlanarPoint { x: 0.5 * (m12.x + m23.x), y: 0.5 * (m12.y + m23.y) }
+  let mid = PlanarPoint { x: 0.5 * (q0.x + q1.x), y: 0.5 * (q0.y + q1.y) }
+  run flattenCubic(&mut out, p0, m01, q0, mid, tol, depth + 1)
+  run flattenCubic(&mut out, mid, q1, m23, p3, tol, depth + 1)
+}
+
+fn transformPt(t: &Affine, p: Point, scale: f64, flipY: bool) -> PlanarPoint {
+  let tx = (t.xx * p.x + t.xy * p.y + t.dx) * scale
+  let ty0 = (t.yx * p.x + t.yy * p.y + t.dy) * scale
+  let ty = if flipY { -ty0 } else { ty0 }
+  return PlanarPoint { x: tx, y: ty }
+}
+
+fn sortF64Asc(arr: &mut [f64]) -> () {
+  let n = arr.length
+  let mut i: usize = 1
+  while i < n {
+    let key = arr[i]
+    let mut j = i
+    while j > 0 && arr[j - 1] > key {
+      arr[j] = arr[j - 1]
+      j = j - 1
+    }
+    arr[j] = key
+    i = i + 1
+  }
+}
+
+fn activeLess(a: ActiveSeg, b: ActiveSeg) -> bool {
+  if f64.abs(a.xMid - b.xMid) > 1e-9 {
+    return a.xMid < b.xMid
+  }
+  if f64.abs(a.xLo - b.xLo) > 1e-9 {
+    return a.xLo < b.xLo
+  }
+  return a.xHi < b.xHi
+}
+
+fn sortActiveSegs(arr: &mut [ActiveSeg]) -> () {
+  let n = arr.length
+  let mut i: usize = 1
+  while i < n {
+    let key = arr[i]
+    let mut j = i
+    while j > 0 && activeLess(key, arr[j - 1]) {
+      arr[j] = arr[j - 1]
+      j = j - 1
+    }
+    arr[j] = key
+    i = i + 1
+  }
+}
+
+fn evalXAtY(seg: SlabSeg, y: f64) -> f64 {
+  let dy = seg.y1 - seg.y0
+  if dy <= 1e-12 {
+    return 0.5 * (seg.x0 + seg.x1)
+  }
+  let mut t = (y - seg.y0) / dy
+  if t < 0.0 {
+    t = 0.0
+  } else if t > 1.0 {
+    t = 1.0
+  }
+  return seg.x0 + t * (seg.x1 - seg.x0)
+}
+
+fn isFilledWinding(w: i64, rule: FillRule2D) -> bool {
+  return match rule {
+    FillRule2D.NonZero => w != 0
+    FillRule2D.EvenOdd => (w % 2) != 0
+  }
+}
+
+fn normalizeAngle2Pi(ang: f64) -> f64 {
+  let twoPi = 6.283185307179586
+  let mut a = ang
+  while a < 0.0 {
+    a = a + twoPi
+  }
+  while a >= twoPi {
+    a = a - twoPi
+  }
+  return a
+}
+
+effect fn simplifyContour(pts: &[PlanarPoint], colTol: f64, out: &mut List<PlanarPoint>) -> () ! OutOfMemoryError ? &mut Allocator {
+  out.clear()
+  let mut tmp = List<PlanarPoint>.make()
+  let mut i: usize = 0
+  while i < pts.length {
+    let p = pts[i]
+    if f64.isFinite(p.x) && f64.isFinite(p.y) {
+      if tmp.length() == 0 {
+        run tmp.append(p)
+      } else if distPts(tmp.get(tmp.length() - 1), p) > 1e-7 {
+        run tmp.append(p)
+      }
+    }
+    i = i + 1
+  }
+  while tmp.length() > 2 && distPts(tmp.get(0), tmp.get(tmp.length() - 1)) <= 1e-7 {
+    drop tmp.pop()
+  }
+  if tmp.length() < 3 {
+    return ()
+  }
+  let mut nextPass = List<PlanarPoint>.make()
+  let mut pass: usize = 0
+  while pass < 4 && tmp.length() >= 3 {
+    nextPass.clear()
+    let n = tmp.length()
+    let s = tmp.asSlice()
+    let mut removedAny = false
+    i = 0
+    while i < n {
+      let prev = s[(i + n - 1) % n]
+      let cur = s[i]
+      let next = s[(i + 1) % n]
+      let lenA = distPts(prev, cur)
+      let lenB = distPts(cur, next)
+      let lenC = distPts(prev, next)
+      let keep = if lenA > 1e-8 && lenB > 1e-8 && lenC > 1e-8 {
+        (f64.abs(crossPts(prev, cur, next)) / lenC) > colTol
+      } else {
+        false
+      }
+      if keep {
+        run nextPass.append(cur)
+      } else {
+        removedAny = true
+      }
+      i = i + 1
+    }
+    if nextPass.length() < 3 {
+      break
+    }
+    tmp.clear()
+    let npSlice = nextPass.asSlice()
+    let mut k: usize = 0
+    while k < npSlice.length {
+      run tmp.append(npSlice[k])
+      k = k + 1
+    }
+    if !removedAny {
+      break
+    }
+    pass = pass + 1
+  }
+  let finalSlice = tmp.asSlice()
+  let mut fi: usize = 0
+  while fi < finalSlice.length {
+    run out.append(finalSlice[fi])
+    fi = fi + 1
+  }
+}
+
+/// Flattens a `vector.path.Path` with `transform`, `scale`, and `flipY`, then resolves intersections
+/// under `rule` via horizontal-slab scanline decomposition.
+pub effect fn planarizePath(
+  path: &Path,
+  transform: &Affine,
+  scale: f64,
+  flipY: bool,
+  rule: FillRule2D,
+  flatness: f64,
+) -> PlanarMesh2D ! OutOfMemoryError ? &mut Allocator {
+  let verbs = path.verbList()
+  let points = path.pointList()
+  let baseTol = if flatness > 1e-4 { flatness } else { 0.18 }
+  let effScale = if f64.abs(scale) > 1e-9 { f64.abs(scale) } else { 1.0 }
+  let scaledTol = baseTol * effScale
+  let tol = if scaledTol > 1e-5 { scaledTol } else { 1e-5 }
+  let mut contours = List<PlanarContour>.make()
+  let mut cur = List<PlanarPoint>.make()
+  let mut hasStart = false
+  let mut startLocal = Point.new(0.0, 0.0)
+  let mut curLocal = Point.new(0.0, 0.0)
+
+  let mut vi: usize = 0
+  let mut pi: usize = 0
+  while vi < verbs.length {
+    let v = verbs[vi]
+    if v == MOVE {
+      if hasStart && cur.length() >= 3 {
+        run contours.append(PlanarContour { pts: move cur, isHole: false })
+        cur = List<PlanarPoint>.make()
+      } else {
+        cur.clear()
+      }
+      if pi < points.length {
+        startLocal = points[pi]
+        curLocal = startLocal
+        pi = pi + 1
+        hasStart = true
+        run cur.append(transformPt(transform, startLocal, scale, flipY))
+      }
+    } else if v == LINE {
+      if pi < points.length {
+        let p = points[pi]
+        pi = pi + 1
+        curLocal = p
+        run cur.append(transformPt(transform, p, scale, flipY))
+      }
+    } else if v == QUAD {
+      if pi + 1 < points.length {
+        let p1 = points[pi]
+        let p2 = points[pi + 1]
+        pi = pi + 2
+        let w0 = transformPt(transform, curLocal, scale, flipY)
+        let w1 = transformPt(transform, p1, scale, flipY)
+        let w2 = transformPt(transform, p2, scale, flipY)
+        run flattenQuad(&mut cur, w0, w1, w2, tol, 0)
+        curLocal = p2
+      }
+    } else if v == CUBIC {
+      if pi + 2 < points.length {
+        let p1 = points[pi]
+        let p2 = points[pi + 1]
+        let p3 = points[pi + 2]
+        pi = pi + 3
+        let w0 = transformPt(transform, curLocal, scale, flipY)
+        let w1 = transformPt(transform, p1, scale, flipY)
+        let w2 = transformPt(transform, p2, scale, flipY)
+        let w3 = transformPt(transform, p3, scale, flipY)
+        run flattenCubic(&mut cur, w0, w1, w2, w3, tol, 0)
+        curLocal = p3
+      }
+    } else if v == ARC {
+      if pi + 4 < points.length {
+        let center = points[pi]
+        let ax = points[pi + 1]
+        let ay = points[pi + 2]
+        let ang = points[pi + 3]
+        let endPt = points[pi + 4]
+        pi = pi + 5
+        let mut steps: u32 = 16
+        let approxR = (f64.sqrt(ax.x * ax.x + ax.y * ax.y) + f64.sqrt(ay.x * ay.x + ay.y * ay.y)) * f64.abs(scale)
+        if approxR > tol * 4.0 {
+          let est = approxR / tol
+          if est > 64.0 {
+            steps = 64
+          } else if est > 16.0 {
+            if let Option<i64>.Some { value } = f64.checkedToI64(est) {
+              if value > 16 && value <= 64 {
+                steps = i64.toU32(value)
+              }
+            }
+          }
+        }
+        let mut s: u32 = 1
+        while s < steps {
+          let th = ang.x + ang.y * (u32.toF64(s) / u32.toF64(steps))
+          let c = f64.cos(th)
+          let sn = f64.sin(th)
+          let lp = Point.new(center.x + ax.x * c + ay.x * sn, center.y + ax.y * c + ay.y * sn)
+          run cur.append(transformPt(transform, lp, scale, flipY))
+          s = s + 1
+        }
+        run cur.append(transformPt(transform, endPt, scale, flipY))
+        curLocal = endPt
+      }
+    } else if v == CLOSE {
+      if hasStart && cur.length() >= 3 {
+        run contours.append(PlanarContour { pts: move cur, isHole: false })
+        cur = List<PlanarPoint>.make()
+        hasStart = false
+      } else {
+        cur.clear()
+        hasStart = false
+      }
+    }
+    vi = vi + 1
+  }
+  if hasStart && cur.length() >= 3 {
+    run contours.append(PlanarContour { pts: move cur, isHole: false })
+  }
+  return move run planarizeContours(contours.asSlice(), rule)
+}
+
+/// Resolves overlapping/self-intersecting closed polygons into non-overlapping triangles and boundary contours.
+pub effect fn planarizeContours(
+  contours: &[PlanarContour],
+  rule: FillRule2D,
+) -> PlanarMesh2D ! OutOfMemoryError ? &mut Allocator {
+  let empty = PlanarMesh2D {
+    vertices: List<PlanarPoint>.make(),
+    triangles: List<PlanarTri>.make(),
+    boundaryContours: List<PlanarContour>.make(),
+    minX: 0.0,
+    maxX: 0.0,
+    minY: 0.0,
+    maxY: 0.0,
+  }
+
+  let mut segs = List<SlabSeg>.make()
+  let mut rawEventYs = List<f64>.make()
+  let mut maxAbsCoord: f64 = 1.0
+
+  let mut ci: usize = 0
+  while ci < contours.length {
+    let pts = contours[ci].pts.asSlice()
+    let pn = pts.length
+    if pn >= 3 {
+      let mut i: usize = 0
+      while i < pn {
+        let a = pts[i]
+        let b = pts[(i + 1) % pn]
+        if f64.isFinite(a.x) && f64.isFinite(a.y) && f64.isFinite(b.x) && f64.isFinite(b.y) {
+          let axAbs = f64.abs(a.x)
+          let ayAbs = f64.abs(a.y)
+          if axAbs > maxAbsCoord { maxAbsCoord = axAbs }
+          if ayAbs > maxAbsCoord { maxAbsCoord = ayAbs }
+          let dy = b.y - a.y
+          if f64.abs(dy) > 1e-9 {
+            let mut x0 = a.x
+            let mut y0 = a.y
+            let mut x1 = b.x
+            let mut y1 = b.y
+            let mut dir: i64 = 1
+            if dy < 0.0 {
+              x0 = b.x
+              y0 = b.y
+              x1 = a.x
+              y1 = a.y
+              dir = -1
+            }
+            let minX = if x0 < x1 { x0 } else { x1 }
+            let maxX = if x0 > x1 { x0 } else { x1 }
+            run segs.append(SlabSeg {
+              x0: x0, y0: y0, x1: x1, y1: y1,
+              minX: minX, maxX: maxX, dir: dir,
+            })
+            run rawEventYs.append(y0)
+            run rawEventYs.append(y1)
+          }
+        }
+        i = i + 1
+      }
+    }
+    ci = ci + 1
+  }
+
+  let segSlice = segs.asSlice()
+  if segSlice.length < 2 {
+    return move empty
+  }
+
+  // Find all proper interior segment intersections so slabs stay crossing-free.
+  let nSegs = segSlice.length
+  let mut si: usize = 0
+  while si < nSegs {
+    let s1 = segSlice[si]
+    let dx1 = s1.x1 - s1.x0
+    let dy1 = s1.y1 - s1.y0
+    let mut sj = si + 1
+    while sj < nSegs {
+      let s2 = segSlice[sj]
+      if s1.maxX >= s2.minX - 1e-9 && s1.minX <= s2.maxX + 1e-9
+        && s1.y1 >= s2.y0 - 1e-9 && s1.y0 <= s2.y1 + 1e-9 {
+        let dx2 = s2.x1 - s2.x0
+        let dy2 = s2.y1 - s2.y0
+        let det = dx1 * dy2 - dy1 * dx2
+        if f64.abs(det) > 1e-12 {
+          let rx = s2.x0 - s1.x0
+          let ry = s2.y0 - s1.y0
+          let t = (rx * dy2 - ry * dx2) / det
+          let u = (rx * dy1 - ry * dx1) / det
+          if t > 1e-9 && t < 1.0 - 1e-9 && u > 1e-9 && u < 1.0 - 1e-9 {
+            run rawEventYs.append(s1.y0 + t * dy1)
+          }
+        }
+      }
+      sj = sj + 1
+    }
+    si = si + 1
+  }
+
+  sortF64Asc(rawEventYs.asMutSlice())
+  let mut eventYs = List<f64>.make()
+  let rawEvSlice = rawEventYs.asSlice()
+  let epsY: f64 = 1e-7
+  let mut ei: usize = 0
+  while ei < rawEvSlice.length {
+    let yVal = rawEvSlice[ei]
+    if eventYs.length() == 0 {
+      run eventYs.append(yVal)
+    } else if yVal - eventYs.get(eventYs.length() - 1) > epsY {
+      run eventYs.append(yVal)
+    }
+    ei = ei + 1
+  }
+
+  let evSlice = eventYs.asSlice()
+  if evSlice.length < 2 {
+    return move empty
+  }
+
+  let qScale: f64 = if maxAbsCoord > 1e4 { 1e6 } else { 1e7 }
+  let colTol = if (20.0 / qScale) > 1e-6 { 20.0 / qScale } else { 1e-6 }
+  let mut vertTable = run QuantVertTable.make(qScale)
+  let mut tris = List<PlanarTri>.make()
+  let mut dirEdges = List<DirEdge>.make()
+
+  // Track horizontal top/bottom spans per event scanline Y index for boundary cancellation.
+  let numScan = evSlice.length
+  let mut botSpans = List<List<SpanPair> >.make()
+  let mut topSpans = List<List<SpanPair> >.make()
+  let mut ki: usize = 0
+  while ki < numScan {
+    run botSpans.append(List<SpanPair>.make())
+    run topSpans.append(List<SpanPair>.make())
+    ki = ki + 1
+  }
+
+  let mut active = List<ActiveSeg>.make()
+  let mut mergedLeftXLo = List<f64>.make()
+  let mut mergedLeftXHi = List<f64>.make()
+  let mut mergedRightXLo = List<f64>.make()
+  let mut mergedRightXHi = List<f64>.make()
+
+  let numSlabs = numScan - 1
+  let mut slab: usize = 0
+  while slab < numSlabs {
+    let yLo = evSlice[slab]
+    let yHi = evSlice[slab + 1]
+    let yMid = 0.5 * (yLo + yHi)
+    active.clear()
+    si = 0
+    while si < nSegs {
+      let s = segSlice[si]
+      if s.y0 <= yMid && s.y1 >= yMid {
+        run active.append(ActiveSeg {
+          xLo: evalXAtY(s, yLo),
+          xHi: evalXAtY(s, yHi),
+          xMid: evalXAtY(s, yMid),
+          dir: s.dir,
+        })
+      }
+      si = si + 1
+    }
+
+    if active.length() >= 2 {
+      sortActiveSegs(active.asMutSlice())
+      let aSlice = active.asSlice()
+      mergedLeftXLo.clear()
+      mergedLeftXHi.clear()
+      mergedRightXLo.clear()
+      mergedRightXHi.clear()
+
+      let mut w: i64 = 0
+      let mut ai: usize = 0
+      while ai < aSlice.length {
+        w = w + aSlice[ai].dir
+        if ai + 1 < aSlice.length && isFilledWinding(w, rule) {
+          let leftS = aSlice[ai]
+          let rightS = aSlice[ai + 1]
+          let coincMid = f64.abs(rightS.xMid - leftS.xMid) <= 1e-9
+          let coincLo = f64.abs(rightS.xLo - leftS.xLo) <= 1e-9
+          let coincHi = f64.abs(rightS.xHi - leftS.xHi) <= 1e-9
+          if !(coincMid && coincLo && coincHi) {
+            let mut lLo = leftS.xLo
+            let mut rLo = rightS.xLo
+            if rLo < lLo {
+              let mid = 0.5 * (lLo + rLo)
+              lLo = mid
+              rLo = mid
+            }
+            let mut lHi = leftS.xHi
+            let mut rHi = rightS.xHi
+            if rHi < lHi {
+              let mid = 0.5 * (lHi + rHi)
+              lHi = mid
+              rHi = mid
+            }
+            let mCount = mergedLeftXLo.length()
+            let canMerge = mCount > 0
+              && f64.abs(mergedRightXLo.get(mCount - 1) - lLo) <= 1e-8
+              && f64.abs(mergedRightXHi.get(mCount - 1) - lHi) <= 1e-8
+            if canMerge {
+              mergedRightXLo.set(mCount - 1, rLo)
+              mergedRightXHi.set(mCount - 1, rHi)
+            } else {
+              run mergedLeftXLo.append(lLo)
+              run mergedLeftXHi.append(lHi)
+              run mergedRightXLo.append(rLo)
+              run mergedRightXHi.append(rHi)
+            }
+          }
+        }
+        ai = ai + 1
+      }
+
+      let tCount = mergedLeftXLo.length()
+      let mut ti: usize = 0
+      while ti < tCount {
+        let lLo = mergedLeftXLo.get(ti)
+        let rLo = mergedRightXLo.get(ti)
+        let lHi = mergedLeftXHi.get(ti)
+        let rHi = mergedRightXHi.get(ti)
+        let iBL = run vertTable.intern(lLo, yLo)
+        let iBR = run vertTable.intern(rLo, yLo)
+        let iTR = run vertTable.intern(rHi, yHi)
+        let iTL = run vertTable.intern(lHi, yHi)
+        let vSlice = vertTable.verts.asSlice()
+        if iBL != iBR && iBR != iTR && iTR != iBL {
+          if crossPts(vSlice[iBL], vSlice[iBR], vSlice[iTR]) > 1e-12 {
+            run tris.append(PlanarTri { a: iBL, b: iBR, c: iTR })
+          }
+        }
+        if iBL != iTR && iTR != iTL && iTL != iBL {
+          if crossPts(vSlice[iBL], vSlice[iTR], vSlice[iTL]) > 1e-12 {
+            run tris.append(PlanarTri { a: iBL, b: iTR, c: iTL })
+          }
+        }
+        // Left boundary goes downward TL -> BL; right boundary goes upward BR -> TR.
+        if iTL != iBL {
+          run dirEdges.append(DirEdge { from: iTL, to: iBL, cancelled: false, used: false })
+        }
+        if iBR != iTR {
+          run dirEdges.append(DirEdge { from: iBR, to: iTR, cancelled: false, used: false })
+        }
+        if iBL != iBR {
+          run (&mut botSpans.asMutSlice()[slab]).append(SpanPair { iL: iBL, iR: iBR })
+        }
+        if iTL != iTR {
+          run (&mut topSpans.asMutSlice()[slab + 1]).append(SpanPair { iL: iTL, iR: iTR })
+        }
+        ti = ti + 1
+      }
+    }
+    slab = slab + 1
+  }
+
+  // Reconstruct uncancelled horizontal boundary edges along every scanline.
+  let vertsRo = vertTable.verts.asSlice()
+  let mut lineVids = List<usize>.make()
+  let mut netFlow = List<i64>.make()
+  ki = 0
+  while ki < numScan {
+    let bots = botSpans.asSlice()[ki].asSlice()
+    let tops = topSpans.asSlice()[ki].asSlice()
+    if bots.length > 0 || tops.length > 0 {
+      lineVids.clear()
+      let mut bi: usize = 0
+      while bi < bots.length {
+        run lineVids.append(bots[bi].iL)
+        run lineVids.append(bots[bi].iR)
+        bi = bi + 1
+      }
+      let mut tti: usize = 0
+      while tti < tops.length {
+        run lineVids.append(tops[tti].iL)
+        run lineVids.append(tops[tti].iR)
+        tti = tti + 1
+      }
+      // Sort scanline vertex IDs ascending by X coordinate.
+      let lvMut = lineVids.asMutSlice()
+      let mut iSort: usize = 1
+      while iSort < lvMut.length {
+        let keyVid = lvMut[iSort]
+        let keyX = vertsRo[keyVid].x
+        let mut j = iSort
+        while j > 0 && (vertsRo[lvMut[j - 1]].x > keyX || (vertsRo[lvMut[j - 1]].x == keyX && lvMut[j - 1] > keyVid)) {
+          lvMut[j] = lvMut[j - 1]
+          j = j - 1
+        }
+        lvMut[j] = keyVid
+        iSort = iSort + 1
+      }
+      // Deduplicate identical vertex IDs along this scanline.
+      let mut uniqLen: usize = 0
+      let mut ui: usize = 0
+      while ui < lvMut.length {
+        if uniqLen == 0 || lvMut[ui] != lvMut[uniqLen - 1] {
+          lvMut[uniqLen] = lvMut[ui]
+          uniqLen = uniqLen + 1
+        }
+        ui = ui + 1
+      }
+      if uniqLen >= 2 {
+        netFlow.clear()
+        run netFlow.appendRepeated(0, uniqLen - 1)
+        let nMut = netFlow.asMutSlice()
+        let lvView = Slice.view<usize>(lineVids.asSlice(), 0, uniqLen)
+        bi = 0
+        while bi < bots.length {
+          let sp = bots[bi]
+          let mut pL: usize = 0
+          while pL < uniqLen && lvView[pL] != sp.iL {
+            pL = pL + 1
+          }
+          let mut pR: usize = 0
+          while pR < uniqLen && lvView[pR] != sp.iR {
+            pR = pR + 1
+          }
+          let loP = if pL < pR { pL } else { pR }
+          let hiP = if pL > pR { pL } else { pR }
+          let mut segP = loP
+          while segP < hiP {
+            nMut[segP] = nMut[segP] + 1
+            segP = segP + 1
+          }
+          bi = bi + 1
+        }
+        tti = 0
+        while tti < tops.length {
+          let sp = tops[tti]
+          let mut pL: usize = 0
+          while pL < uniqLen && lvView[pL] != sp.iL {
+            pL = pL + 1
+          }
+          let mut pR: usize = 0
+          while pR < uniqLen && lvView[pR] != sp.iR {
+            pR = pR + 1
+          }
+          let loP = if pL < pR { pL } else { pR }
+          let hiP = if pL > pR { pL } else { pR }
+          let mut segP = loP
+          while segP < hiP {
+            nMut[segP] = nMut[segP] - 1
+            segP = segP + 1
+          }
+          tti = tti + 1
+        }
+        let mut p: usize = 0
+        while p + 1 < uniqLen {
+          let flow = nMut[p]
+          if flow > 0 {
+            let mut rep: i64 = 0
+            while rep < flow {
+              run dirEdges.append(DirEdge { from: lvView[p], to: lvView[p + 1], cancelled: false, used: false })
+              rep = rep + 1
+            }
+          } else if flow < 0 {
+            let mut rep: i64 = 0
+            let cnt = -flow
+            while rep < cnt {
+              run dirEdges.append(DirEdge { from: lvView[p + 1], to: lvView[p], cancelled: false, used: false })
+              rep = rep + 1
+            }
+          }
+          p = p + 1
+        }
+      }
+    }
+    ki = ki + 1
+  }
+
+  let vCount = vertTable.verts.length()
+  let eCount = dirEdges.length()
+  if vCount == 0 || eCount == 0 || tris.length() == 0 {
+    return move empty
+  }
+
+  // Build adjacency lists of outgoing edge indices per vertex and cancel exact opposite edge pairs.
+  let mut outLists = List<List<usize> >.make()
+  let mut vi: usize = 0
+  while vi < vCount {
+    run outLists.append(List<usize>.make())
+    vi = vi + 1
+  }
+  let eRo = dirEdges.asSlice()
+  let outMut = outLists.asMutSlice()
+  let mut edgeI: usize = 0
+  while edgeI < eCount {
+    run outMut[eRo[edgeI].from].append(edgeI)
+    edgeI = edgeI + 1
+  }
+
+  let eMut = dirEdges.asMutSlice()
+  edgeI = 0
+  while edgeI < eCount {
+    if !eMut[edgeI].cancelled {
+      let u = eMut[edgeI].from
+      let v = eMut[edgeI].to
+      let revCand = outMut[v].asSlice()
+      let mut ri: usize = 0
+      while ri < revCand.length {
+        let rej = revCand[ri]
+        if !eMut[rej].cancelled && eMut[rej].to == u {
+          eMut[edgeI].cancelled = true
+          eMut[rej].cancelled = true
+          break
+        }
+        ri = ri + 1
+      }
+    }
+    edgeI = edgeI + 1
+  }
+
+  // Chain surviving directed boundary edges into closed loops, turning clockwise from incoming back-vector
+  // at any degree > 1 pinch vertex so filled interior stays strictly on the left.
+  let mut boundaryContours = List<PlanarContour>.make()
+  let mut rawLoop = List<PlanarPoint>.make()
+  let mut simplified = List<PlanarPoint>.make()
+  edgeI = 0
+  while edgeI < eCount {
+    if !eMut[edgeI].cancelled && !eMut[edgeI].used {
+      rawLoop.clear()
+      let startVert = eMut[edgeI].from
+      let mut curEdge = edgeI
+      let mut steps: usize = 0
+      while steps <= eCount {
+        eMut[curEdge].used = true
+        let u = eMut[curEdge].from
+        let v = eMut[curEdge].to
+        run rawLoop.append(vertsRo[u])
+        if v == startVert {
+          break
+        }
+        // Reverse incoming direction back = u - v.
+        let bx = vertsRo[u].x - vertsRo[v].x
+        let by = vertsRo[u].y - vertsRo[v].y
+        let backAng = f64.atan2(by, bx)
+        let candSlice = outMut[v].asSlice()
+        let mut bestNext: usize = eCount
+        let mut bestCwTurn: f64 = 1e30
+        let mut ci2: usize = 0
+        while ci2 < candSlice.length {
+          let ce = candSlice[ci2]
+          if !eMut[ce].cancelled && !eMut[ce].used {
+            let nxt = eMut[ce].to
+            let fx = vertsRo[nxt].x - vertsRo[v].x
+            let fy = vertsRo[nxt].y - vertsRo[v].y
+            let outAng = f64.atan2(fy, fx)
+            let mut cwTurn = normalizeAngle2Pi(backAng - outAng)
+            if cwTurn <= 1e-9 {
+              cwTurn = 6.283185307179586
+            }
+            if cwTurn < bestCwTurn {
+              bestCwTurn = cwTurn
+              bestNext = ce
+            }
+          }
+          ci2 = ci2 + 1
+        }
+        if bestNext >= eCount {
+          break
+        }
+        curEdge = bestNext
+        steps = steps + 1
+      }
+      if rawLoop.length() >= 3 {
+        run simplifyContour(rawLoop.asSlice(), colTol, &mut simplified)
+        let sSlice = simplified.asSlice()
+        if sSlice.length >= 3 {
+          let area = signedAreaPlanar(sSlice)
+          if f64.abs(area) > 1e-10 {
+            let mut copied = List<PlanarPoint>.make()
+            run copied.reserve(sSlice.length)
+            let mut pi2: usize = 0
+            while pi2 < sSlice.length {
+              run copied.append(sSlice[pi2])
+              pi2 = pi2 + 1
+            }
+            run boundaryContours.append(PlanarContour {
+              pts: move copied,
+              isHole: area < 0.0,
+            })
+          }
+        }
+      }
+    }
+    edgeI = edgeI + 1
+  }
+
+  // Compute global 2D bounds across cap triangles.
+  let mut minX: f64 = 1e30
+  let mut maxX: f64 = -1e30
+  let mut minY: f64 = 1e30
+  let mut maxY: f64 = -1e30
+  let mut anyVert = false
+  let tSlice = tris.asSlice()
+  let mut ti2: usize = 0
+  while ti2 < tSlice.length {
+    let t = tSlice[ti2]
+    let pts3: [PlanarPoint; 3] = [vertsRo[t.a], vertsRo[t.b], vertsRo[t.c]]
+    let mut k3: usize = 0
+    while k3 < 3 {
+      let p = pts3[k3]
+      if p.x < minX { minX = p.x }
+      if p.x > maxX { maxX = p.x }
+      if p.y < minY { minY = p.y }
+      if p.y > maxY { maxY = p.y }
+      anyVert = true
+      k3 = k3 + 1
+    }
+    ti2 = ti2 + 1
+  }
+  if !anyVert {
+    minX = 0.0
+    maxX = 0.0
+    minY = 0.0
+    maxY = 0.0
+  }
+
+  return PlanarMesh2D {
+    vertices: move vertTable.verts,
+    triangles: move tris,
+    boundaryContours: move boundaryContours,
+    minX: minX,
+    maxX: maxX,
+    minY: minY,
+    maxY: maxY,
+  }
+}
+
+effect fn emitVert(
+  verts: &mut List<f32>,
+  px: f32,
+  py: f32,
+  pz: f32,
+  nx: f32,
+  ny: f32,
+  nz: f32,
+  u: f32,
+  v: f32,
+  tx: f32,
+  ty: f32,
+  tz: f32,
+) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let zero: f32 = 0.0
+  let one: f32 = 1.0
+  let idx = usize.toU32(verts.length() / 12)
+  let gx: f32 = if f32.isFinite(px) { px } else { zero }
+  let gy: f32 = if f32.isFinite(py) { py } else { zero }
+  let gz: f32 = if f32.isFinite(pz) { pz } else { zero }
+  let gnx: f32 = if f32.isFinite(nx) { nx } else { zero }
+  let gny: f32 = if f32.isFinite(ny) { ny } else { zero }
+  let gnz: f32 = if f32.isFinite(nz) { nz } else { one }
+  let gu: f32 = if f32.isFinite(u) { u } else { zero }
+  let gv: f32 = if f32.isFinite(v) { v } else { zero }
+  run verts.append(gx)
+  run verts.append(gy)
+  run verts.append(gz)
+  run verts.append(gnx)
+  run verts.append(gny)
+  run verts.append(gnz)
+  run verts.append(gu)
+  run verts.append(gv)
+  run verts.append(tx)
+  run verts.append(ty)
+  run verts.append(tz)
+  run verts.append(one)
+  return idx
+}
+
+fn norm3(x: f64, y: f64, z: f64) -> [f32; 3] {
+  let len = f64.sqrt(x * x + y * y + z * z)
+  if len <= 1e-9 || !f64.isFinite(len) {
+    return [0.0, 0.0, 1.0]
+  }
+  return [f64.toF32(x / len), f64.toF32(y / len), f64.toF32(z / len)]
+}
+
+fn evalPlanarUv(p: PlanarPoint, minX: f64, spanX: f64, minY: f64, spanY: f64, uvMode: ExtrudeUvMode) -> [f32; 2] {
+  return match uvMode {
+    ExtrudeUvMode.BoundsNormalized => [
+      f64.toF32((p.x - minX) / spanX),
+      f64.toF32(1.0 - (p.y - minY) / spanY),
+    ]
+    ExtrudeUvMode.ViewportMapped { originX, originY, width, height, flipY } => {
+      let w = if f64.abs(width) > 1e-9 { width } else { 1.0 }
+      let h = if f64.abs(height) > 1e-9 { height } else { 1.0 }
+      let u = (p.x - originX) / w
+      let vy = (p.y - originY) / h
+      let v = if flipY { 1.0 - vy } else { vy }
+      [f64.toF32(u), f64.toF32(v)]
+    }
+  }
+}
+
+struct MiterVert {
+  pos: PlanarPoint,
+  outDir: PlanarPoint,
+  maxOutset: f64,
+  smooth: bool,
+  smoothNX: f64,
+  smoothNY: f64,
+  outPrevX: f64,
+  outPrevY: f64,
+  outNextX: f64,
+  outNextY: f64,
+}
+
+impl Copy for MiterVert {}
+
+/// Extrudes a 2D `PlanarMesh2D` into a watertight, beveled 12-float/vertex PBR mesh.
+pub effect fn extrudePlanarMesh(
+  planar: &PlanarMesh2D,
+  config: ExtrudeConfig,
+  uvMode: ExtrudeUvMode,
+  centerXY: bool,
+) -> ExtrudedMeshData ! OutOfMemoryError ? &mut Allocator {
+  let mut verts = List<f32>.make()
+  let mut indices = List<u32>.make()
+  let pVerts = planar.vertices.asSlice()
+  let pTris = planar.triangles.asSlice()
+  if pVerts.length == 0 || pTris.length == 0 {
+    return ExtrudedMeshData {
+      vertices: move verts,
+      indices: move indices,
+      triangleCount: 0,
+      minX: 0.0,
+      maxX: 0.0,
+      minY: 0.0,
+      maxY: 0.0,
+      minZ: 0.0,
+      maxZ: 0.0,
+    }
+  }
+
+  let spanX = if planar.maxX - planar.minX > 1e-9 { planar.maxX - planar.minX } else { 1.0 }
+  let spanY = if planar.maxY - planar.minY > 1e-9 { planar.maxY - planar.minY } else { 1.0 }
+  let cx = if centerXY { 0.5 * (planar.minX + planar.maxX) } else { 0.0 }
+  let cy = if centerXY { 0.5 * (planar.minY + planar.maxY) } else { 0.0 }
+
+  let depthF = if config.depth > 0.002 { f32.toF64(config.depth) } else { 0.002 }
+  let halfD = depthF * 0.5
+  let mut bevel = if config.bevelSize > 0.0 { f32.toF64(config.bevelSize) } else { 0.0 }
+  if bevel > halfD * 0.45 {
+    bevel = halfD * 0.45
+  }
+  let bevelSegs: u32 = if bevel > 1e-5 {
+    if config.bevelSegments >= 1 { config.bevelSegments } else { 1 }
+  } else {
+    0
+  }
+  let halfDf = f64.toF32(halfD)
+
+  // 1. Emit front (+Z) and back (-Z) cap vertices and canonical planarized triangles.
+  let frontBase = usize.toU32(verts.length() / 12)
+  let mut vi: usize = 0
+  while vi < pVerts.length {
+    let pt = pVerts[vi]
+    let uv = evalPlanarUv(pt, planar.minX, spanX, planar.minY, spanY, uvMode)
+    drop run emitVert(
+      &mut verts,
+      f64.toF32(pt.x - cx),
+      f64.toF32(pt.y - cy),
+      halfDf,
+      0.0,
+      0.0,
+      1.0,
+      uv[0],
+      uv[1],
+      1.0,
+      0.0,
+      0.0,
+    )
+    vi = vi + 1
+  }
+  let backBase = usize.toU32(verts.length() / 12)
+  vi = 0
+  while vi < pVerts.length {
+    let pt = pVerts[vi]
+    let uv = evalPlanarUv(pt, planar.minX, spanX, planar.minY, spanY, uvMode)
+    drop run emitVert(
+      &mut verts,
+      f64.toF32(pt.x - cx),
+      f64.toF32(pt.y - cy),
+      -halfDf,
+      0.0,
+      0.0,
+      -1.0,
+      uv[0],
+      uv[1],
+      -1.0,
+      0.0,
+      0.0,
+    )
+    vi = vi + 1
+  }
+
+  let mut ti: usize = 0
+  while ti < pTris.length {
+    let tri = pTris[ti]
+    let a = usize.toU32(tri.a)
+    let b = usize.toU32(tri.b)
+    let c = usize.toU32(tri.c)
+    run indices.append(frontBase + a)
+    run indices.append(frontBase + b)
+    run indices.append(frontBase + c)
+    run indices.append(backBase + a)
+    run indices.append(backBase + c)
+    run indices.append(backBase + b)
+    ti = ti + 1
+  }
+
+  // 2. Build bevel / side-wall Z, outward-offset, and analytical profile normals:
+  // z=+halfD (outset=0) -> bevel rings expanding outward -> z=-halfD (outset=0).
+  let mut profZ = List<f64>.make()
+  let mut profOut = List<f64>.make()
+  let mut profNOut = List<f64>.make()
+  let mut profNZ = List<f64>.make()
+  let piHalf: f64 = 1.5707963267948966
+  if bevelSegs > 0 {
+    let mut bi: u32 = 0
+    while bi <= bevelSegs {
+      let ang = (u32.toF64(bi) / u32.toF64(bevelSegs)) * piHalf
+      let c = f64.cos(ang)
+      let s = f64.sin(ang)
+      run profZ.append(halfD - bevel * (1.0 - c))
+      run profOut.append(bevel * s)
+      run profNOut.append(s)
+      run profNZ.append(c)
+      bi = bi + 1
+    }
+    bi = 0
+    while bi <= bevelSegs {
+      let ang = (u32.toF64(bi) / u32.toF64(bevelSegs)) * piHalf
+      let c = f64.cos(ang)
+      let s = f64.sin(ang)
+      run profZ.append(-halfD + bevel - bevel * s)
+      run profOut.append(bevel * c)
+      run profNOut.append(c)
+      run profNZ.append(-s)
+      bi = bi + 1
+    }
+  } else {
+    run profZ.append(halfD)
+    run profOut.append(0.0)
+    run profNOut.append(1.0)
+    run profNZ.append(0.0)
+    run profZ.append(-halfD)
+    run profOut.append(0.0)
+    run profNOut.append(1.0)
+    run profNZ.append(0.0)
+  }
+
+  let pZ = profZ.asSlice()
+  let pOut = profOut.asSlice()
+  let pNOut = profNOut.asSlice()
+  let pNZ = profNZ.asSlice()
+  let stripCount = pZ.length - 1
+  let bContours = planar.boundaryContours.asSlice()
+  let creaseCos: f64 = 0.78
+
+  let mut bci: usize = 0
+  while bci < bContours.length {
+    let pts = bContours[bci].pts.asSlice()
+    let rn = pts.length
+    if rn >= 3 {
+      let mut mVerts = List<MiterVert>.make()
+      run mVerts.reserve(rn)
+      let mut k: usize = 0
+      while k < rn {
+        let prev = pts[(k + rn - 1) % rn]
+        let cur = pts[k]
+        let next = pts[(k + 1) % rn]
+        let lenIn = distPts(prev, cur)
+        let lenOut = distPts(cur, next)
+        let eInX = if lenIn > 1e-9 { (cur.x - prev.x) / lenIn } else { 1.0 }
+        let eInY = if lenIn > 1e-9 { (cur.y - prev.y) / lenIn } else { 0.0 }
+        let eOutX = if lenOut > 1e-9 { (next.x - cur.x) / lenOut } else { 1.0 }
+        let eOutY = if lenOut > 1e-9 { (next.y - cur.y) / lenOut } else { 0.0 }
+        // Right-hand normal (dy, -dx) points outward for both CCW outer shells and CW holes.
+        let out0X = eInY
+        let out0Y = -eInX
+        let out1X = eOutY
+        let out1Y = -eOutX
+        let avgX = out0X + out1X
+        let avgY = out0Y + out1Y
+        let avgLen = f64.sqrt(avgX * avgX + avgY * avgY)
+        let mut dirX = out0X
+        let mut dirY = out0Y
+        let mut miterLen: f64 = 1.0
+        let mut smoothNX = out1X
+        let mut smoothNY = out1Y
+        if avgLen > 1e-6 {
+          let ux = avgX / avgLen
+          let uy = avgY / avgLen
+          smoothNX = ux
+          smoothNY = uy
+          let denom = ux * out0X + uy * out0Y
+          let miter = if denom > 0.55 { 1.0 / denom } else { 1.6 }
+          let clamped = if miter > 1.6 { 1.6 } else { miter }
+          dirX = ux * clamped
+          dirY = uy * clamped
+          miterLen = clamped
+        }
+        let nDot = out0X * out1X + out0Y * out1Y
+        let isSmooth = nDot >= creaseCos && avgLen > 1e-6
+        let edgeMin = if lenIn < lenOut { lenIn } else { lenOut }
+        let turnCross = eInX * eOutY - eInY * eOutX
+        let turnDot = eInX * eOutX + eInY * eOutY
+        let safeMax = if turnCross >= -1e-6 {
+          1e9
+        } else if turnDot > 0.85 {
+          let rawSin2 = 0.5 * (1.0 - turnDot)
+          let halfSin = f64.sqrt(if rawSin2 > 0.0 { rawSin2 } else { 0.0 })
+          let rawCos2 = 0.5 * (1.0 + turnDot)
+          let halfCos = f64.sqrt(if rawCos2 > 1e-9 { rawCos2 } else { 1e-9 })
+          let tanHalf = halfSin / halfCos
+          let avgEdgeLen = 0.5 * (lenIn + lenOut)
+          if tanHalf > 1e-4 { (0.45 * avgEdgeLen) / tanHalf } else { 1e9 }
+        } else {
+          (edgeMin * 0.45) / miterLen
+        }
+        run mVerts.append(MiterVert {
+          pos: cur,
+          outDir: PlanarPoint { x: dirX, y: dirY },
+          maxOutset: safeMax,
+          smooth: isSmooth,
+          smoothNX: smoothNX,
+          smoothNY: smoothNY,
+          outPrevX: out0X,
+          outPrevY: out0Y,
+          outNextX: out1X,
+          outNextY: out1Y,
+        })
+        k = k + 1
+      }
+
+      let rSlice = mVerts.asSlice()
+      let mut ei2: usize = 0
+      while ei2 < rn {
+        let ej = (ei2 + 1) % rn
+        let va = rSlice[ei2]
+        let vb = rSlice[ej]
+        let edgeX = vb.pos.x - va.pos.x
+        let edgeY = vb.pos.y - va.pos.y
+        let edgeLen = f64.sqrt(edgeX * edgeX + edgeY * edgeY)
+        let tanX: f32 = if edgeLen > 1e-9 { f64.toF32(edgeX / edgeLen) } else { 1.0 }
+        let tanY: f32 = if edgeLen > 1e-9 { f64.toF32(edgeY / edgeLen) } else { 0.0 }
+        let edgeOutX = if edgeLen > 1e-9 { edgeY / edgeLen } else { va.outNextX }
+        let edgeOutY = if edgeLen > 1e-9 { -edgeX / edgeLen } else { va.outNextY }
+        let nAX = if va.smooth { va.smoothNX } else { edgeOutX }
+        let nAY = if va.smooth { va.smoothNY } else { edgeOutY }
+        let nBX = if vb.smooth { vb.smoothNX } else { edgeOutX }
+        let nBY = if vb.smooth { vb.smoothNY } else { edgeOutY }
+
+        let mut si2: usize = 0
+        while si2 < stripCount {
+          let z0 = pZ[si2]
+          let z1 = pZ[si2 + 1]
+          let o0 = pOut[si2]
+          let o1 = pOut[si2 + 1]
+          let dA0 = if o0 < va.maxOutset { o0 } else { va.maxOutset }
+          let dB0 = if o0 < vb.maxOutset { o0 } else { vb.maxOutset }
+          let dA1 = if o1 < va.maxOutset { o1 } else { va.maxOutset }
+          let dB1 = if o1 < vb.maxOutset { o1 } else { vb.maxOutset }
+
+          let ax0 = va.pos.x + va.outDir.x * dA0
+          let ay0 = va.pos.y + va.outDir.y * dA0
+          let bx0 = vb.pos.x + vb.outDir.x * dB0
+          let by0 = vb.pos.y + vb.outDir.y * dB0
+          let ax1 = va.pos.x + va.outDir.x * dA1
+          let ay1 = va.pos.y + va.outDir.y * dA1
+          let bx1 = vb.pos.x + vb.outDir.x * dB1
+          let by1 = vb.pos.y + vb.outDir.y * dB1
+
+          let mut n0 = norm3(nAX * pNOut[si2], nAY * pNOut[si2], pNZ[si2])
+          let mut n1 = norm3(nAX * pNOut[si2 + 1], nAY * pNOut[si2 + 1], pNZ[si2 + 1])
+          let mut n2 = norm3(nBX * pNOut[si2 + 1], nBY * pNOut[si2 + 1], pNZ[si2 + 1])
+          let mut n3 = norm3(nBX * pNOut[si2], nBY * pNOut[si2], pNZ[si2])
+          let clampedA = (dA0 < o0 - 1e-7) || (dA1 < o1 - 1e-7)
+          let clampedB = (dB0 < o0 - 1e-7) || (dB1 < o1 - 1e-7)
+          if clampedA {
+            if f64.abs(dA1 - dA0) <= 1e-9 {
+              let flatA = norm3(nAX, nAY, 0.0)
+              n0 = flatA
+              n1 = flatA
+            } else {
+              let u0x = bx0 - ax0
+              let u0y = by0 - ay0
+              let vAx = ax1 - ax0
+              let vAy = ay1 - ay0
+              let vz = z1 - z0
+              let nrmA = norm3(-vz * u0y, vz * u0x, vAx * u0y - vAy * u0x)
+              n0 = nrmA
+              n1 = nrmA
+            }
+          }
+          if clampedB {
+            if f64.abs(dB1 - dB0) <= 1e-9 {
+              let flatB = norm3(nBX, nBY, 0.0)
+              n2 = flatB
+              n3 = flatB
+            } else {
+              let u0x = bx0 - ax0
+              let u0y = by0 - ay0
+              let vBx = bx1 - bx0
+              let vBy = by1 - by0
+              let vz = z1 - z0
+              let nrmB = norm3(-vz * u0y, vz * u0x, vBx * u0y - vBy * u0x)
+              n2 = nrmB
+              n3 = nrmB
+            }
+          }
+
+          let vStart = u32.toF32(usize.toU32(si2)) / u32.toF32(usize.toU32(stripCount))
+          let vEnd = u32.toF32(usize.toU32(si2 + 1)) / u32.toF32(usize.toU32(stripCount))
+          let q0 = run emitVert(&mut verts, f64.toF32(ax0 - cx), f64.toF32(ay0 - cy), f64.toF32(z0), n0[0], n0[1], n0[2], 0.0, vStart, tanX, tanY, 0.0)
+          let q1 = run emitVert(&mut verts, f64.toF32(ax1 - cx), f64.toF32(ay1 - cy), f64.toF32(z1), n1[0], n1[1], n1[2], 0.0, vEnd, tanX, tanY, 0.0)
+          let q2 = run emitVert(&mut verts, f64.toF32(bx1 - cx), f64.toF32(by1 - cy), f64.toF32(z1), n2[0], n2[1], n2[2], 1.0, vEnd, tanX, tanY, 0.0)
+          let q3 = run emitVert(&mut verts, f64.toF32(bx0 - cx), f64.toF32(by0 - cy), f64.toF32(z0), n3[0], n3[1], n3[2], 1.0, vStart, tanX, tanY, 0.0)
+          run indices.append(q0)
+          run indices.append(q1)
+          run indices.append(q2)
+          run indices.append(q0)
+          run indices.append(q2)
+          run indices.append(q3)
+          si2 = si2 + 1
+        }
+        ei2 = ei2 + 1
+      }
+    }
+    bci = bci + 1
+  }
+
+  let vSlice = verts.asSlice()
+  let mut oMinX: f32 = 1e30
+  let mut oMaxX: f32 = -1e30
+  let mut oMinY: f32 = 1e30
+  let mut oMaxY: f32 = -1e30
+  let mut oMinZ: f32 = 1e30
+  let mut oMaxZ: f32 = -1e30
+  let vTotal = vSlice.length / 12
+  let mut vIdx: usize = 0
+  while vIdx < vTotal {
+    let px = vSlice[vIdx * 12]
+    let py = vSlice[vIdx * 12 + 1]
+    let pz = vSlice[vIdx * 12 + 2]
+    if px < oMinX { oMinX = px }
+    if px > oMaxX { oMaxX = px }
+    if py < oMinY { oMinY = py }
+    if py > oMaxY { oMaxY = py }
+    if pz < oMinZ { oMinZ = pz }
+    if pz > oMaxZ { oMaxZ = pz }
+    vIdx = vIdx + 1
+  }
+
+  let triCount = usize.toU32(indices.length() / 3)
+  return ExtrudedMeshData {
+    vertices: move verts,
+    indices: move indices,
+    triangleCount: triCount,
+    minX: oMinX,
+    maxX: oMaxX,
+    minY: oMinY,
+    maxY: oMaxY,
+    minZ: oMinZ,
+    maxZ: oMaxZ,
+  }
+}

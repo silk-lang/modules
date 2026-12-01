@@ -1,6 +1,7 @@
 import * as Err from '../core/Error.ts'
 import {
   type BindgenApiModule,
+  type CustomMeshHandle,
   DeviceLostError,
   DisposedHandleError,
   FontExtrudeFailedError,
@@ -8,16 +9,26 @@ import {
   FontNotLoadedError,
   type GfxScene,
   InvalidScenePacketError,
+  InvalidSurfaceHandleError,
+  InvalidSvgError,
+  InvalidUiWireError,
   OutOfMemoryErrorError,
   ShaderCompileFailedError,
   SilkDisposedInstanceError,
+  SurfaceCycleError,
+  type SurfaceHandle,
+  UiMutationFailedError,
+  UnsupportedProfileError,
+  UnsupportedSvgExtrusionFeatureError,
+  type WasmSource,
   instantiate as instantiateBindgen,
 } from '../generated/index.ts'
 import { type GpuPrewarm, prewarmGpu, WebGPUHost } from './webgpuHost.ts'
 
-export type { GpuPrewarm }
+export type { CustomMeshHandle, GpuPrewarm, SurfaceHandle, WasmSource }
 
 export interface WasmHostHandle {
+  readonly engineId: bigint
   readonly gpuHost: WebGPUHost
   readonly mod: BindgenApiModule
   readonly scene: GfxScene
@@ -27,7 +38,8 @@ export interface WasmHostHandle {
 }
 
 export interface InstantiateWasmHostOptions {
-  readonly wasmBytes: Uint8Array
+  readonly wasm?: WasmSource | undefined
+  readonly wasmBytes?: Uint8Array | undefined
   readonly canvas: HTMLCanvasElement | OffscreenCanvas
   readonly canvasSelector: string
   readonly width: number
@@ -117,6 +129,42 @@ export const mapBindgenError = (
       }),
     )
   }
+  if (err instanceof UnsupportedProfileError) {
+    return Err.gfxError(
+      new Err.UnsupportedProfile({
+        feature: err.data.feature,
+        requiredProfile: err.data.requiredProfile,
+      }),
+    )
+  }
+  if (err instanceof InvalidUiWireError) {
+    return Err.gfxError(new Err.InvalidUiWire({ detail: err.data.detail }))
+  }
+  if (err instanceof InvalidSvgError) {
+    return Err.gfxError(new Err.InvalidSvg({ detail: err.data.detail }))
+  }
+  if (err instanceof InvalidSurfaceHandleError) {
+    return Err.gfxError(new Err.InvalidSurfaceHandle({ detail: err.data.detail }))
+  }
+  if (err instanceof SurfaceCycleError) {
+    return Err.gfxError(new Err.SurfaceCycle({ detail: err.data.detail }))
+  }
+  if (err instanceof UiMutationFailedError) {
+    return Err.gfxError(
+      new Err.UiMutationFailed({
+        mutationIndex: err.data.mutationIndex,
+        detail: err.data.detail,
+      }),
+    )
+  }
+  if (err instanceof UnsupportedSvgExtrusionFeatureError) {
+    return Err.gfxError(
+      new Err.UnsupportedSvgExtrusionFeature({
+        feature: err.data.feature,
+        ...(err.data.detail === undefined ? {} : { detail: err.data.detail }),
+      }),
+    )
+  }
   if (err instanceof DisposedHandleError || err instanceof SilkDisposedInstanceError) {
     return Err.gfxError(new Err.Disposed({ operation }))
   }
@@ -148,11 +196,29 @@ const checkWebGpuAndCanvas = (options: InstantiateWasmHostOptions): GPU => {
 export const prewarm = (gpu: GPU | undefined = globalThis.navigator?.gpu): GpuPrewarm | undefined =>
   gpu === undefined ? undefined : prewarmGpu(gpu)
 
+let nextHostEngineId = 1n
+
+const normalizeWasmSource = (source: WasmSource): WasmSource => {
+  if (ArrayBuffer.isView(source) && !(source.buffer instanceof ArrayBuffer)) {
+    const copy = new Uint8Array(source.byteLength)
+    copy.set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength))
+    return copy
+  }
+  return source
+}
+
 /** Instantiates generated bindgen WASM alongside `WebGPUHost` and creates the scene handle. */
 export const instantiate = async (
   options: InstantiateWasmHostOptions,
 ): Promise<WasmHostHandle> => {
   const gpu = checkWebGpuAndCanvas(options)
+  const rawSource = options.wasm ?? options.wasmBytes
+  if (rawSource === undefined) {
+    throw Err.gfxError(
+      new Err.WasmInstantiateFailed({ cause: new Error('Missing WASM source or bytes') }),
+    )
+  }
+
   const gpuHost = new WebGPUHost({
     gpu,
     onWake: options.onWake,
@@ -162,12 +228,12 @@ export const instantiate = async (
   if (options.prewarm !== undefined) gpuHost.adoptPrewarm(options.prewarm)
   gpuHost.registerCanvas(options.canvasSelector, options.canvas)
 
-  const wasmBuffer = new Uint8Array(options.wasmBytes.byteLength)
-  wasmBuffer.set(options.wasmBytes)
+  const wasmSource = normalizeWasmSource(rawSource)
+  const engineId = nextHostEngineId++
 
   let mod: BindgenApiModule
   try {
-    mod = await instantiateBindgen(wasmBuffer, {
+    mod = await instantiateBindgen(wasmSource, {
       extraImports: {
         webgpu: gpuHost.imports,
         math: mathImports,
@@ -186,6 +252,7 @@ export const instantiate = async (
       Math.max(1, Math.floor(options.width)) >>> 0,
       Math.max(1, Math.floor(options.height)) >>> 0,
       options.canvasSelector,
+      engineId,
     )
   } catch (cause) {
     try {
@@ -198,6 +265,7 @@ export const instantiate = async (
 
   let disposed = false
   return {
+    engineId,
     gpuHost,
     mod,
     scene,

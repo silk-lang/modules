@@ -1,7 +1,7 @@
 // Auto-generated shared WebAssembly core runtime (silk.wasm.bindgen).
 // Do not edit by hand.
 
-export const ABI_HASH = 8323620352686902733n;
+export const ABI_HASH = 15966325055184299639n;
 
 export const UTF8_ENCODER = new TextEncoder();
 export const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
@@ -92,9 +92,21 @@ export interface CanonicalCamera {
   readonly invViewProj: readonly (number)[];
 }
 
+export interface CustomMeshHandle {
+  readonly engineId: bigint;
+  readonly slot: number;
+  readonly generation: number;
+  readonly deviceGeneration: bigint;
+}
+
 export interface DeviceLost {
   readonly reason: string;
   readonly detail?: string | undefined;
+}
+
+export interface FontAxisSetting {
+  readonly tag: string;
+  readonly value: number;
 }
 
 export interface FontExtrudeFailed {
@@ -114,6 +126,18 @@ export interface FontNotLoaded {
 export type GeometryKind = "Sphere" | "Box" | "Plane" | "Torus" | "Cylinder" | "Cone" | "Text3d";
 
 export interface InvalidScenePacket {
+  readonly detail: string;
+}
+
+export interface InvalidSurfaceHandle {
+  readonly detail: string;
+}
+
+export interface InvalidSvg {
+  readonly detail: string;
+}
+
+export interface InvalidUiWire {
   readonly detail: string;
 }
 
@@ -151,6 +175,21 @@ export interface MeshDraw {
 
 export type Mood = "Cyber" | "Solar" | "Aurora" | "Forge";
 
+export interface SurfaceHandle {
+  readonly engineId: bigint;
+  readonly slot: number;
+  readonly generation: number;
+  readonly deviceGeneration: bigint;
+}
+
+export interface PlaneRaycastHit {
+  readonly hit: boolean;
+  readonly surface: SurfaceHandle;
+  readonly u: number;
+  readonly v: number;
+  readonly distance: number;
+}
+
 export interface PointLight {
   readonly position: Vec3;
   readonly color: Vec3;
@@ -183,11 +222,89 @@ export interface ShaderCompileFailed {
   readonly detail?: string | undefined;
 }
 
+export interface ShapedTextExtrudeOptions {
+  readonly family: string;
+  readonly fontSizePx: number;
+  readonly maxWidthPx: number;
+  readonly rtl: boolean;
+  readonly weight: number;
+  readonly depth: number;
+  readonly bevelSize: number;
+  readonly bevelSegments: number;
+  readonly scale: number;
+  readonly variations: readonly (FontAxisSetting)[];
+}
+
+export interface ShapedTextMeshResult {
+  readonly mesh: CustomMeshHandle;
+  readonly triangleCount: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly minZ: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly maxZ: number;
+  readonly glyphCount: number;
+  readonly lineCount: number;
+  readonly nonOutlineGlyphCount: number;
+}
+
+export interface SparseMeshDraw {
+  readonly mesh: CustomMeshHandle;
+  readonly albedoSurface?: SurfaceHandle | undefined;
+  readonly premultipliedAlbedo: boolean;
+  readonly modelMat4: readonly (number)[];
+  readonly material: PhysicalMaterial;
+  readonly doubleSided: boolean;
+  readonly castShadows: boolean;
+  readonly unlit: boolean;
+  readonly transparent: boolean;
+}
+
 export interface SunLight {
   readonly directionToLight: Vec3;
   readonly color: Vec3;
   readonly intensity: number;
   readonly shadows: boolean;
+}
+
+export interface SurfaceCycle {
+  readonly detail: string;
+}
+
+export interface SvgExtrudeMeshResult {
+  readonly mesh: CustomMeshHandle;
+  readonly triangleCount: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly minZ: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly maxZ: number;
+  readonly fellBackToPlane: boolean;
+  readonly unsupportedFeature?: string | undefined;
+}
+
+export type SvgSecurityMode = "SecureStatic" | "SecureAnimated" | "HostAssetsStatic" | "HostAssetsAnimated";
+
+export interface SvgExtrudeOptions {
+  readonly mode: SvgSecurityMode;
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly bevelSize: number;
+  readonly bevelSegments: number;
+  readonly scale: number;
+  readonly fallbackPlane: boolean;
+}
+
+export interface SvgHitResult {
+  readonly hit: boolean;
+  readonly documentId: number;
+  readonly nodeId: number;
+  readonly hasHost: boolean;
+  readonly hostDocumentId: number;
+  readonly hostNodeId: number;
 }
 
 export interface TextExtrudeOptions {
@@ -215,6 +332,47 @@ export interface TypedSceneFrame {
   readonly prismOrb: PrismOrbConfig;
   readonly meshes: readonly (MeshDraw)[];
   readonly lights: readonly (PointLight)[];
+}
+
+export interface UiHitMirrorEntry {
+  readonly nodeId: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly ambiguous: boolean;
+}
+
+export interface UiMutationFailed {
+  readonly mutationIndex: number;
+  readonly detail: string;
+}
+
+export interface UiSurfaceExtrudeOptions {
+  readonly depth: number;
+  readonly bevelSize: number;
+  readonly bevelSegments: number;
+  readonly scale: number;
+  readonly timeSec: number;
+}
+
+export interface UnsupportedProfile {
+  readonly feature: string;
+  readonly requiredProfile: string;
+}
+
+export interface UnsupportedSvgExtrusionFeature {
+  readonly feature: string;
+  readonly detail?: string | undefined;
+}
+
+export interface WorldPlaneConfig {
+  readonly surface: SurfaceHandle;
+  readonly modelMat4: readonly (number)[];
+  readonly halfWidth: number;
+  readonly halfHeight: number;
+  readonly opacity: number;
+  readonly doubleSided: boolean;
 }
 
 // ============================================================================
@@ -498,6 +656,17 @@ export function decode_CanonicalCamera(dec: BinaryReader): CanonicalCamera {
   return { eye: decode_Vec3(dec), target: decode_Vec3(dec), up: decode_Vec3(dec), fovYRad: dec.readF32(), near: dec.readF32(), far: dec.readF32(), aspect: dec.readF32(), viewProj: (() => { const out = new Array<number>(16); for (let i = 0; i < 16; i++) out[i] = dec.readF32(); return out; })(), invViewProj: (() => { const out = new Array<number>(16); for (let i = 0; i < 16; i++) out[i] = dec.readF32(); return out; })() };
 }
 
+export function encode_CustomMeshHandle(enc: BinaryWriter, v: CustomMeshHandle): void {
+  enc.writeU64(v.engineId);
+  enc.writeU32(v.slot);
+  enc.writeU32(v.generation);
+  enc.writeU64(v.deviceGeneration);
+}
+
+export function decode_CustomMeshHandle(dec: BinaryReader): CustomMeshHandle {
+  return { engineId: dec.readU64(), slot: dec.readU32(), generation: dec.readU32(), deviceGeneration: dec.readU64() };
+}
+
 export function encode_DeviceLost(enc: BinaryWriter, v: DeviceLost): void {
   enc.writeStr(v.reason);
   if (v.detail === undefined) { enc.writeU8(0); } else { enc.writeU8(1); enc.writeStr(v.detail); }
@@ -507,6 +676,15 @@ export function decode_DeviceLost(dec: BinaryReader): DeviceLost {
   const f_0 = dec.readStr();
   const f_1 = (dec.readOptionTag() ? dec.readStr() : undefined);
   return { reason: f_0, ...(f_1 !== undefined ? { detail: f_1 } : {}) };
+}
+
+export function encode_FontAxisSetting(enc: BinaryWriter, v: FontAxisSetting): void {
+  enc.writeStr(v.tag);
+  enc.writeF64(v.value);
+}
+
+export function decode_FontAxisSetting(dec: BinaryReader): FontAxisSetting {
+  return { tag: dec.readStr(), value: dec.readF64() };
 }
 
 export function encode_FontExtrudeFailed(enc: BinaryWriter, v: FontExtrudeFailed): void {
@@ -566,6 +744,30 @@ export function encode_InvalidScenePacket(enc: BinaryWriter, v: InvalidScenePack
 }
 
 export function decode_InvalidScenePacket(dec: BinaryReader): InvalidScenePacket {
+  return { detail: dec.readStr() };
+}
+
+export function encode_InvalidSurfaceHandle(enc: BinaryWriter, v: InvalidSurfaceHandle): void {
+  enc.writeStr(v.detail);
+}
+
+export function decode_InvalidSurfaceHandle(dec: BinaryReader): InvalidSurfaceHandle {
+  return { detail: dec.readStr() };
+}
+
+export function encode_InvalidSvg(enc: BinaryWriter, v: InvalidSvg): void {
+  enc.writeStr(v.detail);
+}
+
+export function decode_InvalidSvg(dec: BinaryReader): InvalidSvg {
+  return { detail: dec.readStr() };
+}
+
+export function encode_InvalidUiWire(enc: BinaryWriter, v: InvalidUiWire): void {
+  enc.writeStr(v.detail);
+}
+
+export function decode_InvalidUiWire(dec: BinaryReader): InvalidUiWire {
   return { detail: dec.readStr() };
 }
 
@@ -636,6 +838,29 @@ export function decode_Mood(dec: BinaryReader): Mood {
   return v;
 }
 
+export function encode_SurfaceHandle(enc: BinaryWriter, v: SurfaceHandle): void {
+  enc.writeU64(v.engineId);
+  enc.writeU32(v.slot);
+  enc.writeU32(v.generation);
+  enc.writeU64(v.deviceGeneration);
+}
+
+export function decode_SurfaceHandle(dec: BinaryReader): SurfaceHandle {
+  return { engineId: dec.readU64(), slot: dec.readU32(), generation: dec.readU32(), deviceGeneration: dec.readU64() };
+}
+
+export function encode_PlaneRaycastHit(enc: BinaryWriter, v: PlaneRaycastHit): void {
+  enc.writeBool(v.hit);
+  encode_SurfaceHandle(enc, v.surface);
+  enc.writeF32(v.u);
+  enc.writeF32(v.v);
+  enc.writeF32(v.distance);
+}
+
+export function decode_PlaneRaycastHit(dec: BinaryReader): PlaneRaycastHit {
+  return { hit: dec.readBool(), surface: decode_SurfaceHandle(dec), u: dec.readF32(), v: dec.readF32(), distance: dec.readF32() };
+}
+
 export function encode_PointLight(enc: BinaryWriter, v: PointLight): void {
   encode_Vec3(enc, v.position);
   encode_Vec3(enc, v.color);
@@ -686,6 +911,66 @@ export function decode_ShaderCompileFailed(dec: BinaryReader): ShaderCompileFail
   return { stage: f_0, ...(f_1 !== undefined ? { detail: f_1 } : {}) };
 }
 
+export function encode_ShapedTextExtrudeOptions(enc: BinaryWriter, v: ShapedTextExtrudeOptions): void {
+  enc.writeStr(v.family);
+  enc.writeF32(v.fontSizePx);
+  enc.writeF32(v.maxWidthPx);
+  enc.writeBool(v.rtl);
+  enc.writeF32(v.weight);
+  enc.writeF32(v.depth);
+  enc.writeF32(v.bevelSize);
+  enc.writeU32(v.bevelSegments);
+  enc.writeF32(v.scale);
+  ((arr) => { enc.writeU32(arr.length); for (let i = 0; i < arr.length; i++) { encode_FontAxisSetting(enc, arr[i]!); } })(v.variations);
+}
+
+export function decode_ShapedTextExtrudeOptions(dec: BinaryReader): ShapedTextExtrudeOptions {
+  return { family: dec.readStr(), fontSizePx: dec.readF32(), maxWidthPx: dec.readF32(), rtl: dec.readBool(), weight: dec.readF32(), depth: dec.readF32(), bevelSize: dec.readF32(), bevelSegments: dec.readU32(), scale: dec.readF32(), variations: (() => { const n = dec.readU32(); const out = new Array<FontAxisSetting>(n); for (let i = 0; i < n; i++) out[i] = decode_FontAxisSetting(dec); return out; })() };
+}
+
+export function encode_ShapedTextMeshResult(enc: BinaryWriter, v: ShapedTextMeshResult): void {
+  encode_CustomMeshHandle(enc, v.mesh);
+  enc.writeU32(v.triangleCount);
+  enc.writeF32(v.minX);
+  enc.writeF32(v.minY);
+  enc.writeF32(v.minZ);
+  enc.writeF32(v.maxX);
+  enc.writeF32(v.maxY);
+  enc.writeF32(v.maxZ);
+  enc.writeU32(v.glyphCount);
+  enc.writeU32(v.lineCount);
+  enc.writeU32(v.nonOutlineGlyphCount);
+}
+
+export function decode_ShapedTextMeshResult(dec: BinaryReader): ShapedTextMeshResult {
+  return { mesh: decode_CustomMeshHandle(dec), triangleCount: dec.readU32(), minX: dec.readF32(), minY: dec.readF32(), minZ: dec.readF32(), maxX: dec.readF32(), maxY: dec.readF32(), maxZ: dec.readF32(), glyphCount: dec.readU32(), lineCount: dec.readU32(), nonOutlineGlyphCount: dec.readU32() };
+}
+
+export function encode_SparseMeshDraw(enc: BinaryWriter, v: SparseMeshDraw): void {
+  encode_CustomMeshHandle(enc, v.mesh);
+  if (v.albedoSurface === undefined) { enc.writeU8(0); } else { enc.writeU8(1); encode_SurfaceHandle(enc, v.albedoSurface); }
+  enc.writeBool(v.premultipliedAlbedo);
+  ((arr) => { if (arr.length !== 16) throw new SilkDefectError("expected fixed array of length 16, got " + String(arr.length)); for (let i = 0; i < 16; i++) { enc.writeF32(arr[i]!); } })(v.modelMat4);
+  encode_PhysicalMaterial(enc, v.material);
+  enc.writeBool(v.doubleSided);
+  enc.writeBool(v.castShadows);
+  enc.writeBool(v.unlit);
+  enc.writeBool(v.transparent);
+}
+
+export function decode_SparseMeshDraw(dec: BinaryReader): SparseMeshDraw {
+  const f_0 = decode_CustomMeshHandle(dec);
+  const f_1 = (dec.readOptionTag() ? decode_SurfaceHandle(dec) : undefined);
+  const f_2 = dec.readBool();
+  const f_3 = (() => { const out = new Array<number>(16); for (let i = 0; i < 16; i++) out[i] = dec.readF32(); return out; })();
+  const f_4 = decode_PhysicalMaterial(dec);
+  const f_5 = dec.readBool();
+  const f_6 = dec.readBool();
+  const f_7 = dec.readBool();
+  const f_8 = dec.readBool();
+  return { mesh: f_0, ...(f_1 !== undefined ? { albedoSurface: f_1 } : {}), premultipliedAlbedo: f_2, modelMat4: f_3, material: f_4, doubleSided: f_5, castShadows: f_6, unlit: f_7, transparent: f_8 };
+}
+
 export function encode_SunLight(enc: BinaryWriter, v: SunLight): void {
   encode_Vec3(enc, v.directionToLight);
   encode_Vec3(enc, v.color);
@@ -695,6 +980,87 @@ export function encode_SunLight(enc: BinaryWriter, v: SunLight): void {
 
 export function decode_SunLight(dec: BinaryReader): SunLight {
   return { directionToLight: decode_Vec3(dec), color: decode_Vec3(dec), intensity: dec.readF32(), shadows: dec.readBool() };
+}
+
+export function encode_SurfaceCycle(enc: BinaryWriter, v: SurfaceCycle): void {
+  enc.writeStr(v.detail);
+}
+
+export function decode_SurfaceCycle(dec: BinaryReader): SurfaceCycle {
+  return { detail: dec.readStr() };
+}
+
+export function encode_SvgExtrudeMeshResult(enc: BinaryWriter, v: SvgExtrudeMeshResult): void {
+  encode_CustomMeshHandle(enc, v.mesh);
+  enc.writeU32(v.triangleCount);
+  enc.writeF32(v.minX);
+  enc.writeF32(v.minY);
+  enc.writeF32(v.minZ);
+  enc.writeF32(v.maxX);
+  enc.writeF32(v.maxY);
+  enc.writeF32(v.maxZ);
+  enc.writeBool(v.fellBackToPlane);
+  if (v.unsupportedFeature === undefined) { enc.writeU8(0); } else { enc.writeU8(1); enc.writeStr(v.unsupportedFeature); }
+}
+
+export function decode_SvgExtrudeMeshResult(dec: BinaryReader): SvgExtrudeMeshResult {
+  const f_0 = decode_CustomMeshHandle(dec);
+  const f_1 = dec.readU32();
+  const f_2 = dec.readF32();
+  const f_3 = dec.readF32();
+  const f_4 = dec.readF32();
+  const f_5 = dec.readF32();
+  const f_6 = dec.readF32();
+  const f_7 = dec.readF32();
+  const f_8 = dec.readBool();
+  const f_9 = (dec.readOptionTag() ? dec.readStr() : undefined);
+  return { mesh: f_0, triangleCount: f_1, minX: f_2, minY: f_3, minZ: f_4, maxX: f_5, maxY: f_6, maxZ: f_7, fellBackToPlane: f_8, ...(f_9 !== undefined ? { unsupportedFeature: f_9 } : {}) };
+}
+
+const ENUM_SvgSecurityMode = ["SecureStatic", "SecureAnimated", "HostAssetsStatic", "HostAssetsAnimated"] as const;
+
+export function encode_SvgSecurityMode(enc: BinaryWriter, v: SvgSecurityMode): void {
+  switch (v) {
+    case "SecureStatic": enc.writeU8(0); break;
+    case "SecureAnimated": enc.writeU8(1); break;
+    case "HostAssetsStatic": enc.writeU8(2); break;
+    case "HostAssetsAnimated": enc.writeU8(3); break;
+    default: throw new SilkDefectError("unknown SvgSecurityMode variant: " + String(v));
+  }
+}
+
+export function decode_SvgSecurityMode(dec: BinaryReader): SvgSecurityMode {
+  const v = ENUM_SvgSecurityMode[dec.readU8()];
+  if (v === undefined) throw new SilkDefectError("invalid SvgSecurityMode discriminant");
+  return v;
+}
+
+export function encode_SvgExtrudeOptions(enc: BinaryWriter, v: SvgExtrudeOptions): void {
+  encode_SvgSecurityMode(enc, v.mode);
+  enc.writeU32(v.width);
+  enc.writeU32(v.height);
+  enc.writeF32(v.depth);
+  enc.writeF32(v.bevelSize);
+  enc.writeU32(v.bevelSegments);
+  enc.writeF32(v.scale);
+  enc.writeBool(v.fallbackPlane);
+}
+
+export function decode_SvgExtrudeOptions(dec: BinaryReader): SvgExtrudeOptions {
+  return { mode: decode_SvgSecurityMode(dec), width: dec.readU32(), height: dec.readU32(), depth: dec.readF32(), bevelSize: dec.readF32(), bevelSegments: dec.readU32(), scale: dec.readF32(), fallbackPlane: dec.readBool() };
+}
+
+export function encode_SvgHitResult(enc: BinaryWriter, v: SvgHitResult): void {
+  enc.writeBool(v.hit);
+  enc.writeU32(v.documentId);
+  enc.writeU32(v.nodeId);
+  enc.writeBool(v.hasHost);
+  enc.writeU32(v.hostDocumentId);
+  enc.writeU32(v.hostNodeId);
+}
+
+export function decode_SvgHitResult(dec: BinaryReader): SvgHitResult {
+  return { hit: dec.readBool(), documentId: dec.readU32(), nodeId: dec.readU32(), hasHost: dec.readBool(), hostDocumentId: dec.readU32(), hostNodeId: dec.readU32() };
 }
 
 export function encode_TextExtrudeOptions(enc: BinaryWriter, v: TextExtrudeOptions): void {
@@ -734,6 +1100,73 @@ export function encode_TypedSceneFrame(enc: BinaryWriter, v: TypedSceneFrame): v
 
 export function decode_TypedSceneFrame(dec: BinaryReader): TypedSceneFrame {
   return { mood: decode_Mood(dec), timeSec: dec.readF32(), camera: decode_CanonicalCamera(dec), sun: decode_SunLight(dec), postfx: decode_PostFxConfig(dec), prismOrb: decode_PrismOrbConfig(dec), meshes: (() => { const n = dec.readU32(); const out = new Array<MeshDraw>(n); for (let i = 0; i < n; i++) out[i] = decode_MeshDraw(dec); return out; })(), lights: (() => { const n = dec.readU32(); const out = new Array<PointLight>(n); for (let i = 0; i < n; i++) out[i] = decode_PointLight(dec); return out; })() };
+}
+
+export function encode_UiHitMirrorEntry(enc: BinaryWriter, v: UiHitMirrorEntry): void {
+  enc.writeU32(v.nodeId);
+  enc.writeF32(v.minX);
+  enc.writeF32(v.minY);
+  enc.writeF32(v.maxX);
+  enc.writeF32(v.maxY);
+  enc.writeBool(v.ambiguous);
+}
+
+export function decode_UiHitMirrorEntry(dec: BinaryReader): UiHitMirrorEntry {
+  return { nodeId: dec.readU32(), minX: dec.readF32(), minY: dec.readF32(), maxX: dec.readF32(), maxY: dec.readF32(), ambiguous: dec.readBool() };
+}
+
+export function encode_UiMutationFailed(enc: BinaryWriter, v: UiMutationFailed): void {
+  enc.writeU32(v.mutationIndex);
+  enc.writeStr(v.detail);
+}
+
+export function decode_UiMutationFailed(dec: BinaryReader): UiMutationFailed {
+  return { mutationIndex: dec.readU32(), detail: dec.readStr() };
+}
+
+export function encode_UiSurfaceExtrudeOptions(enc: BinaryWriter, v: UiSurfaceExtrudeOptions): void {
+  enc.writeF32(v.depth);
+  enc.writeF32(v.bevelSize);
+  enc.writeU32(v.bevelSegments);
+  enc.writeF32(v.scale);
+  enc.writeF64(v.timeSec);
+}
+
+export function decode_UiSurfaceExtrudeOptions(dec: BinaryReader): UiSurfaceExtrudeOptions {
+  return { depth: dec.readF32(), bevelSize: dec.readF32(), bevelSegments: dec.readU32(), scale: dec.readF32(), timeSec: dec.readF64() };
+}
+
+export function encode_UnsupportedProfile(enc: BinaryWriter, v: UnsupportedProfile): void {
+  enc.writeStr(v.feature);
+  enc.writeStr(v.requiredProfile);
+}
+
+export function decode_UnsupportedProfile(dec: BinaryReader): UnsupportedProfile {
+  return { feature: dec.readStr(), requiredProfile: dec.readStr() };
+}
+
+export function encode_UnsupportedSvgExtrusionFeature(enc: BinaryWriter, v: UnsupportedSvgExtrusionFeature): void {
+  enc.writeStr(v.feature);
+  if (v.detail === undefined) { enc.writeU8(0); } else { enc.writeU8(1); enc.writeStr(v.detail); }
+}
+
+export function decode_UnsupportedSvgExtrusionFeature(dec: BinaryReader): UnsupportedSvgExtrusionFeature {
+  const f_0 = dec.readStr();
+  const f_1 = (dec.readOptionTag() ? dec.readStr() : undefined);
+  return { feature: f_0, ...(f_1 !== undefined ? { detail: f_1 } : {}) };
+}
+
+export function encode_WorldPlaneConfig(enc: BinaryWriter, v: WorldPlaneConfig): void {
+  encode_SurfaceHandle(enc, v.surface);
+  ((arr) => { if (arr.length !== 16) throw new SilkDefectError("expected fixed array of length 16, got " + String(arr.length)); for (let i = 0; i < 16; i++) { enc.writeF32(arr[i]!); } })(v.modelMat4);
+  enc.writeF32(v.halfWidth);
+  enc.writeF32(v.halfHeight);
+  enc.writeF32(v.opacity);
+  enc.writeBool(v.doubleSided);
+}
+
+export function decode_WorldPlaneConfig(dec: BinaryReader): WorldPlaneConfig {
+  return { surface: decode_SurfaceHandle(dec), modelMat4: (() => { const out = new Array<number>(16); for (let i = 0; i < 16; i++) out[i] = dec.readF32(); return out; })(), halfWidth: dec.readF32(), halfHeight: dec.readF32(), opacity: dec.readF32(), doubleSided: dec.readBool() };
 }
 
 // ============================================================================
@@ -1011,7 +1444,7 @@ export class WasmRuntime {
   }
 
 
-  call_GfxScene_create(p0: number, p1: number, p2: string): { readonly ok: true; readonly value: RawHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+  call_GfxScene_create(p0: number, p1: number, p2: string, p3: bigint): { readonly ok: true; readonly value: RawHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
     this.assertAlive();
     const buf2 = UTF8_ENCODER.encode(p2);
     const isTopLevel = this.#depth === 0;
@@ -1037,7 +1470,7 @@ export class WasmRuntime {
       let cursor = basePtr;
       const ptr2 = cursor;
       if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
-      (this.#exports["silk_wb_m_GfxScene_create"] as Function)(p0, p1, ptr2, buf2.byteLength, outPtr);
+      (this.#exports["silk_wb_m_GfxScene_create"] as Function)(p0, p1, ptr2, buf2.byteLength, p3, outPtr);
       const view = this.#memView();
       const tag = view.getUint32(outPtr, true);
       const resPtr = view.getUint32(outPtr + 4, true);
@@ -1059,6 +1492,34 @@ export class WasmRuntime {
         return { ok: false, tag, payload };
       }
       return { ok: true, value: { slot: resPtr, gen: resLen } };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_engineId(p0: HandleCell): bigint {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      const raw = (this.#exports["silk_wb_m_GfxScene_engineId"] as Function)(h0Slot, h0Gen);
+      return BigInt.asUintN(64, raw);
     } catch (err) {
       if (err instanceof SilkDefectError) throw err;
       throw this.#markPoisoned(err);
@@ -1945,6 +2406,1911 @@ export class WasmRuntime {
         return { ok: false, tag, payload };
       }
       return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_registerFont(p0: HandleCell, p1: Uint8Array): { readonly ok: true; readonly value: number } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let ptr1 = 0;
+      if (buf1.byteLength > 0) {
+        if (buf1.buffer === this.#memory.buffer) {
+          ptr1 = buf1.byteOffset;
+        } else {
+          if (isTopLevel) {
+            ptr1 = this.#reserveSlab(buf1.byteLength);
+          } else {
+            ptr1 = this.#alloc(buf1.byteLength, 4);
+            tempAllocs.push([ptr1, buf1.byteLength, 4]);
+          }
+          this.#memU8().set(buf1, ptr1);
+        }
+      }
+      (this.#exports["silk_wb_m_GfxScene_registerFont"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (resPtr >>> 0) };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_createUiSurface(p0: HandleCell, p1: number, p2: number): { readonly ok: true; readonly value: SurfaceHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      (this.#exports["silk_wb_m_GfxScene_createUiSurface"] as Function)(h0Slot, h0Gen, p1, p2, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_SurfaceHandle(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_uiApplyMutations(p0: HandleCell, p1: SurfaceHandle, p2: Uint8Array): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const buf2 = p2;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      const curMemBuf = this.#memory.buffer;
+      let anyDirect = false;
+      let totalIn = 0;
+      let ptr1 = 0;
+      totalIn += buf1.byteLength;
+      let direct2 = false;
+      let ptr2 = 0;
+      if (buf2.byteLength > 0 && buf2.buffer === curMemBuf) {
+        direct2 = true;
+        anyDirect = true;
+        ptr2 = buf2.byteOffset;
+      } else {
+        totalIn += buf2.byteLength;
+      }
+      let basePtr = 0;
+      if (totalIn > 0) {
+        if (isTopLevel && !anyDirect) {
+          basePtr = this.#reserveSlab(totalIn);
+        } else {
+          basePtr = this.#alloc(totalIn, 4);
+          tempAllocs.push([basePtr, totalIn, 4]);
+        }
+      }
+      let cursor = basePtr;
+      if (buf1.byteLength > 0) { ptr1 = cursor; this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      if (!direct2 && buf2.byteLength > 0) { ptr2 = cursor; this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_uiApplyMutations"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_createSvgSurface(p0: HandleCell, p1: Uint8Array, p2: number, p3: number): { readonly ok: true; readonly value: SurfaceHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let ptr1 = 0;
+      if (buf1.byteLength > 0) {
+        if (buf1.buffer === this.#memory.buffer) {
+          ptr1 = buf1.byteOffset;
+        } else {
+          if (isTopLevel) {
+            ptr1 = this.#reserveSlab(buf1.byteLength);
+          } else {
+            ptr1 = this.#alloc(buf1.byteLength, 4);
+            tempAllocs.push([ptr1, buf1.byteLength, 4]);
+          }
+          this.#memU8().set(buf1, ptr1);
+        }
+      }
+      (this.#exports["silk_wb_m_GfxScene_createSvgSurface"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, p3, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_SurfaceHandle(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_createSvgSurfaceWithMode(p0: HandleCell, p1: Uint8Array, p2: SvgSecurityMode, p3: number, p4: number): { readonly ok: true; readonly value: SurfaceHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const enc2 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SvgSecurityMode(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      const curMemBuf = this.#memory.buffer;
+      let anyDirect = false;
+      let totalIn = 0;
+      let direct1 = false;
+      let ptr1 = 0;
+      if (buf1.byteLength > 0 && buf1.buffer === curMemBuf) {
+        direct1 = true;
+        anyDirect = true;
+        ptr1 = buf1.byteOffset;
+      } else {
+        totalIn += buf1.byteLength;
+      }
+      let ptr2 = 0;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (totalIn > 0) {
+        if (isTopLevel && !anyDirect) {
+          basePtr = this.#reserveSlab(totalIn);
+        } else {
+          basePtr = this.#alloc(totalIn, 4);
+          tempAllocs.push([basePtr, totalIn, 4]);
+        }
+      }
+      let cursor = basePtr;
+      if (!direct1 && buf1.byteLength > 0) { ptr1 = cursor; this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      if (buf2.byteLength > 0) { ptr2 = cursor; this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_createSvgSurfaceWithMode"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, p3, p4, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_SurfaceHandle(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_resizeSurface(p0: HandleCell, p1: SurfaceHandle, p2: number, p3: number): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_resizeSurface"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, p3, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_setSurfaceScale(p0: HandleCell, p1: SurfaceHandle, p2: number): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_setSurfaceScale"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_uiFocusSurface(p0: HandleCell, p1: SurfaceHandle): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_uiFocusSurface"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_uiHitSnapshot(p0: HandleCell, p1: SurfaceHandle, p2: number): { readonly ok: true; readonly value: readonly (UiHitMirrorEntry)[] } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_uiHitSnapshot"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = (() => { const n = dec.readU32(); const out = new Array<UiHitMirrorEntry>(n); for (let i = 0; i < n; i++) out[i] = decode_UiHitMirrorEntry(dec); return out; })(); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_uiHitTest(p0: HandleCell, p1: SurfaceHandle, p2: number, p3: number, p4: number): { readonly ok: true; readonly value: number } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_uiHitTest"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, p3, p4, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (resPtr >>> 0) };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_registerSvgAsset(p0: HandleCell, p1: Uint8Array, p2: Uint8Array, p3: Uint8Array): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const buf2 = p2;
+    const buf3 = p3;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      const curMemBuf = this.#memory.buffer;
+      let anyDirect = false;
+      let totalIn = 0;
+      let direct1 = false;
+      let ptr1 = 0;
+      if (buf1.byteLength > 0 && buf1.buffer === curMemBuf) {
+        direct1 = true;
+        anyDirect = true;
+        ptr1 = buf1.byteOffset;
+      } else {
+        totalIn += buf1.byteLength;
+      }
+      let direct2 = false;
+      let ptr2 = 0;
+      if (buf2.byteLength > 0 && buf2.buffer === curMemBuf) {
+        direct2 = true;
+        anyDirect = true;
+        ptr2 = buf2.byteOffset;
+      } else {
+        totalIn += buf2.byteLength;
+      }
+      let direct3 = false;
+      let ptr3 = 0;
+      if (buf3.byteLength > 0 && buf3.buffer === curMemBuf) {
+        direct3 = true;
+        anyDirect = true;
+        ptr3 = buf3.byteOffset;
+      } else {
+        totalIn += buf3.byteLength;
+      }
+      let basePtr = 0;
+      if (totalIn > 0) {
+        if (isTopLevel && !anyDirect) {
+          basePtr = this.#reserveSlab(totalIn);
+        } else {
+          basePtr = this.#alloc(totalIn, 4);
+          tempAllocs.push([basePtr, totalIn, 4]);
+        }
+      }
+      let cursor = basePtr;
+      if (!direct1 && buf1.byteLength > 0) { ptr1 = cursor; this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      if (!direct2 && buf2.byteLength > 0) { ptr2 = cursor; this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      if (!direct3 && buf3.byteLength > 0) { ptr3 = cursor; this.#memU8().set(buf3, ptr3); cursor += buf3.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_registerSvgAsset"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, ptr3, buf3.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_removeSvgAsset(p0: HandleCell, p1: Uint8Array): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let ptr1 = 0;
+      if (buf1.byteLength > 0) {
+        if (buf1.buffer === this.#memory.buffer) {
+          ptr1 = buf1.byteOffset;
+        } else {
+          if (isTopLevel) {
+            ptr1 = this.#reserveSlab(buf1.byteLength);
+          } else {
+            ptr1 = this.#alloc(buf1.byteLength, 4);
+            tempAllocs.push([ptr1, buf1.byteLength, 4]);
+          }
+          this.#memU8().set(buf1, ptr1);
+        }
+      }
+      (this.#exports["silk_wb_m_GfxScene_removeSvgAsset"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_svgHitTest(p0: HandleCell, p1: SurfaceHandle, p2: number, p3: number): { readonly ok: true; readonly value: SvgHitResult } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_svgHitTest"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, p3, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_SvgHitResult(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_destroySurface(p0: HandleCell, p1: SurfaceHandle): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_destroySurface"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_setOverlaySurfaces(p0: HandleCell, p1: readonly (SurfaceHandle)[]): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    ((arr) => { enc1.writeU32(arr.length); for (let i = 0; i < arr.length; i++) { encode_SurfaceHandle(enc1, arr[i]!); } })(p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_setOverlaySurfaces"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_connectSurfaces(p0: HandleCell, p1: SurfaceHandle, p2: SurfaceHandle): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const enc2 = new BinaryWriter();
+    encode_SurfaceHandle(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      const ptr2 = cursor;
+      if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_connectSurfaces"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_disconnectSurfaces(p0: HandleCell, p1: SurfaceHandle, p2: SurfaceHandle): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const enc2 = new BinaryWriter();
+    encode_SurfaceHandle(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      const ptr2 = cursor;
+      if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_disconnectSurfaces"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_setWorldPlanes(p0: HandleCell, p1: readonly (WorldPlaneConfig)[]): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    ((arr) => { enc1.writeU32(arr.length); for (let i = 0; i < arr.length; i++) { encode_WorldPlaneConfig(enc1, arr[i]!); } })(p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_setWorldPlanes"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_raycastWorldPlanes(p0: HandleCell, p1: Vec3, p2: Vec3): { readonly ok: true; readonly value: PlaneRaycastHit } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = new BinaryWriter();
+    encode_Vec3(enc1, p1); const buf1 = enc1.finish();
+    const enc2 = new BinaryWriter();
+    encode_Vec3(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      const ptr2 = cursor;
+      if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_raycastWorldPlanes"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_PlaneRaycastHit(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_setMode2Root(p0: HandleCell, p1: SurfaceHandle | undefined, p2: number): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    ((opt) => { if (opt === undefined) { enc1.writeU8(0); } else { enc1.writeU8(1); encode_SurfaceHandle(enc1, opt); } })(p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_setMode2Root"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, p2, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_createCustomMesh(p0: HandleCell, p1: Uint8Array, p2: Uint8Array): { readonly ok: true; readonly value: CustomMeshHandle } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const buf2 = p2;
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      const curMemBuf = this.#memory.buffer;
+      let anyDirect = false;
+      let totalIn = 0;
+      let direct1 = false;
+      let ptr1 = 0;
+      if (buf1.byteLength > 0 && buf1.buffer === curMemBuf) {
+        direct1 = true;
+        anyDirect = true;
+        ptr1 = buf1.byteOffset;
+      } else {
+        totalIn += buf1.byteLength;
+      }
+      let direct2 = false;
+      let ptr2 = 0;
+      if (buf2.byteLength > 0 && buf2.buffer === curMemBuf) {
+        direct2 = true;
+        anyDirect = true;
+        ptr2 = buf2.byteOffset;
+      } else {
+        totalIn += buf2.byteLength;
+      }
+      let basePtr = 0;
+      if (totalIn > 0) {
+        if (isTopLevel && !anyDirect) {
+          basePtr = this.#reserveSlab(totalIn);
+        } else {
+          basePtr = this.#alloc(totalIn, 4);
+          tempAllocs.push([basePtr, totalIn, 4]);
+        }
+      }
+      let cursor = basePtr;
+      if (!direct1 && buf1.byteLength > 0) { ptr1 = cursor; this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      if (!direct2 && buf2.byteLength > 0) { ptr2 = cursor; this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_createCustomMesh"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_CustomMeshHandle(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_destroyCustomMesh(p0: HandleCell, p1: CustomMeshHandle): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_CustomMeshHandle(enc1, p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_destroyCustomMesh"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_setSparseDraws(p0: HandleCell, p1: readonly (SparseMeshDraw)[]): { readonly ok: true; readonly value: void } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    ((arr) => { enc1.writeU32(arr.length); for (let i = 0; i < arr.length; i++) { encode_SparseMeshDraw(enc1, arr[i]!); } })(p1); const buf1 = enc1.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_setSparseDraws"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: undefined };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_extrudeShapedText(p0: HandleCell, p1: string, p2: ShapedTextExtrudeOptions): { readonly ok: true; readonly value: ShapedTextMeshResult } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = UTF8_ENCODER.encode(p1);
+    const enc2 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_ShapedTextExtrudeOptions(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      const ptr2 = cursor;
+      if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_extrudeShapedText"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_ShapedTextMeshResult(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_extrudeUiSurface(p0: HandleCell, p1: SurfaceHandle, p2: UiSurfaceExtrudeOptions): { readonly ok: true; readonly value: ShapedTextMeshResult } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const enc1 = new BinaryWriter();
+    encode_SurfaceHandle(enc1, p1); const buf1 = enc1.finish();
+    const enc2 = new BinaryWriter();
+    encode_UiSurfaceExtrudeOptions(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      let totalIn = 0;
+      totalIn += buf1.byteLength;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (isTopLevel) {
+        basePtr = this.#reserveSlab(totalIn);
+      } else if (totalIn > 0) {
+        basePtr = this.#alloc(totalIn, 4);
+        tempAllocs.push([basePtr, totalIn, 4]);
+      }
+      let cursor = basePtr;
+      const ptr1 = cursor;
+      if (buf1.byteLength > 0) { this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      const ptr2 = cursor;
+      if (buf2.byteLength > 0) { this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_extrudeUiSurface"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_ShapedTextMeshResult(dec); dec.finish(); return v; })() };
+    } catch (err) {
+      if (err instanceof SilkDefectError) throw err;
+      throw this.#markPoisoned(err);
+    } finally {
+      if (!this.#poisoned) {
+        for (let i = tempAllocs.length - 1; i >= 0; i--) {
+          const [p, s, a] = tempAllocs[i]!;
+          this.#free(p, s, a);
+        }
+      }
+      this.#depth--;
+      if (this.#depth === 0 && this.#closing && !this.#disposed) {
+        this.#finalizeDispose();
+      }
+    }
+  }
+
+  call_GfxScene_extrudeSvg(p0: HandleCell, p1: Uint8Array, p2: SvgExtrudeOptions): { readonly ok: true; readonly value: SvgExtrudeMeshResult } | { readonly ok: false; readonly tag: number; readonly payload: Uint8Array } {
+    this.assertHandle(p0, "GfxScene");
+    this.assertAlive();
+    const h0Slot = p0.slot;
+    const h0Gen = p0.gen;
+    const buf1 = p1;
+    const enc2 = this.#depth === 0 ? (this.#wireWriter.reset(), this.#wireWriter) : new BinaryWriter();
+    encode_SvgExtrudeOptions(enc2, p2); const buf2 = enc2.finish();
+    const isTopLevel = this.#depth === 0;
+    const tempAllocs: [number, number, number][] = [];
+    this.#depth++;
+    try {
+      let outPtr = 0;
+      if (isTopLevel) {
+        outPtr = this.#outSlotPtr;
+      } else {
+        outPtr = this.#alloc(16, 4);
+        tempAllocs.push([outPtr, 16, 4]);
+      }
+      const curMemBuf = this.#memory.buffer;
+      let anyDirect = false;
+      let totalIn = 0;
+      let direct1 = false;
+      let ptr1 = 0;
+      if (buf1.byteLength > 0 && buf1.buffer === curMemBuf) {
+        direct1 = true;
+        anyDirect = true;
+        ptr1 = buf1.byteOffset;
+      } else {
+        totalIn += buf1.byteLength;
+      }
+      let ptr2 = 0;
+      totalIn += buf2.byteLength;
+      let basePtr = 0;
+      if (totalIn > 0) {
+        if (isTopLevel && !anyDirect) {
+          basePtr = this.#reserveSlab(totalIn);
+        } else {
+          basePtr = this.#alloc(totalIn, 4);
+          tempAllocs.push([basePtr, totalIn, 4]);
+        }
+      }
+      let cursor = basePtr;
+      if (!direct1 && buf1.byteLength > 0) { ptr1 = cursor; this.#memU8().set(buf1, ptr1); cursor += buf1.byteLength; }
+      if (buf2.byteLength > 0) { ptr2 = cursor; this.#memU8().set(buf2, ptr2); cursor += buf2.byteLength; }
+      (this.#exports["silk_wb_m_GfxScene_extrudeSvg"] as Function)(h0Slot, h0Gen, ptr1, buf1.byteLength, ptr2, buf2.byteLength, outPtr);
+      const view = this.#memView();
+      const tag = view.getUint32(outPtr, true);
+      const resPtr = view.getUint32(outPtr + 4, true);
+      const resLen = view.getUint32(outPtr + 8, true);
+      const resCap = view.getUint32(outPtr + 12, true);
+      let payload: Uint8Array = EMPTY_U8;
+      if (resCap > 0) {
+        try {
+          payload = this.#memU8().slice(resPtr, resPtr + resLen);
+        } finally {
+          if (!this.#poisoned) this.#resultFree(resPtr, resCap);
+        }
+      }
+      if (tag === 1) {
+        const msg = payload.byteLength > 0 ? UTF8_DECODER.decode(payload) : "guest defect or out of memory";
+        throw new SilkDefectError(msg);
+      }
+      if (tag !== 0) {
+        return { ok: false, tag, payload };
+      }
+      return { ok: true, value: (() => { const dec = new BinaryReader(payload); const v = decode_SvgExtrudeMeshResult(dec); dec.finish(); return v; })() };
     } catch (err) {
       if (err instanceof SilkDefectError) throw err;
       throw this.#markPoisoned(err);

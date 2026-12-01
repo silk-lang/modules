@@ -94,6 +94,7 @@ const computeNodeNdc = (
     state.canonicalCamera.viewProj,
     state.textNodeSlots,
     state.textMetricsBySlot,
+    state.managedMeshes,
   )
   if (proj === undefined) throw new Error(`Silk3dTest: failed to project node "${id}" to NDC`)
   return proj

@@ -1,0 +1,1048 @@
+//! Multi-root `UiTree<'static>` + shared `GpuAtlas` + 4-slot rekey-in-place `UiRenderer` baker.
+//!
+//! Uses a single `UiTree<'static>` backed by a heap-pinned `FontCollection` from [`FontRegistry`],
+//! isolates each browser/surface caller into its own global root + namespace via `ui_wire`, caches
+//! up to 4 layered `UiRenderer` instances via LRU in-place rekeying, supports Mode 2 swapchain
+//! rendering with external `CanvasNode` surface textures, and dispatches per-root events/input.
+import extrude_text { ExtrudeConfig }
+import font_registry { FontRegistry }
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_render.resources { GpuTexture, ResourceStore, TextureHandle }
+import shaped_text { ShapedTextExtrudeResult, extrudeUiTreeToPbrMesh }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.color.rgba { Rgba }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import ui_protocol.record { Event }
+import ui_protocol.root { RootEventKind }
+import ui_renderer.atlas_textures { GpuAtlas }
+import ui_renderer.renderer { UiRenderer }
+import ui_scene.scene { Scene }
+import ui_tree.input { Input }
+pub import ui_tree.interact { HitMirrorEntry }
+import ui_tree.interact { collectHitMirror }
+import ui_tree.legacy { FrameInput, Mutation, NONE, TreeError, UiTree }
+import ui_wire {
+  GlobalIdAllocator,
+  SurfaceNamespace,
+  UiMutationFailure,
+  UiWireError,
+  applyWireIsolated,
+}
+import vector_text { VectorTextError }
+import webgpu.resources as gpu
+import webgpu.resources { CommandEncoder, TextureView }
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+fn safeUiScale(scale: f32) -> f32 {
+  return if f32.isFinite(scale) && scale > 0.0 { scale } else { 1.0 }
+}
+
+const MAX_LAYERED_RENDERERS: usize = 4
+
+/// Errors raised while managing or baking [`UiHost`] surfaces.
+pub union UiHostError {
+  Gfx { pub inner: GfxError },
+  InvalidWire { pub inner: UiWireError },
+  MutationFailed { pub inner: UiMutationFailure },
+  Tree { pub inner: TreeError },
+  InvalidSize,
+  InvalidSurface,
+}
+
+/// External GPU texture bound to a UI tree `CanvasNode` surface ID during encoding.
+pub struct ExternalSurfaceBinding {
+  pub surfaceId: u32,
+  pub texture: TextureHandle,
+}
+
+impl Copy for ExternalSurfaceBinding {}
+
+struct UiSurfaceSlot {
+  id: u32,
+  rootId: u32,
+  ns: SurfaceNamespace,
+  width: u32,
+  height: u32,
+  scale: f32,
+  dirty: bool,
+  cachedTexture: TextureHandle,
+  cachedWidth: u32,
+  cachedHeight: u32,
+}
+
+struct LayeredRendererSlot {
+  occupied: bool,
+  ownerSurfaceId: u32,
+  lastUsedTick: u64,
+  renderer: UiRenderer,
+}
+
+effect fn liftWireError(error: UiWireError) -> never ! UiHostError {
+  fail UiHostError.InvalidWire { inner: error }
+}
+
+effect fn liftMutationFailure(error: UiMutationFailure) -> never ! UiHostError {
+  fail UiHostError.MutationFailed { inner: move error }
+}
+
+effect fn liftTreeError(error: TreeError) -> never ! UiHostError {
+  fail UiHostError.Tree { inner: move error }
+}
+
+effect fn liftUiGpu<T>(res: Result<T, GpuError | OutOfMemoryError>) -> T ! UiHostError {
+  return match move res {
+    Result<T, GpuError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError e => {
+          fail UiHostError.Gfx { inner: GfxError.WebGpu { inner: move e } }
+        }
+        OutOfMemoryError _ => {
+          fail UiHostError.Gfx { inner: GfxError.OutOfMemory }
+        }
+      }
+    }
+  }
+}
+
+effect fn liftGfxOnly<T>(res: Result<T, GfxError>) -> T ! UiHostError {
+  return match move res {
+    Result<T, GfxError>.Success { value } => move value
+    Result<T, GfxError>.Failure { error } => {
+      fail UiHostError.Gfx { inner: move error }
+    }
+  }
+}
+
+effect fn liftGfxErr<T>(res: Result<T, GfxError | OutOfMemoryError>) -> T ! UiHostError {
+  return match move res {
+    Result<T, GfxError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GfxError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GfxError e => {
+          fail UiHostError.Gfx { inner: move e }
+        }
+        OutOfMemoryError _ => {
+          fail UiHostError.Gfx { inner: GfxError.OutOfMemory }
+        }
+      }
+    }
+  }
+}
+
+effect fn acquireLayeredRendererIndex(
+  gfx: &GfxDevice,
+  lru: &mut List<LayeredRendererSlot>,
+  clock: &mut u64,
+  rekeyCount: &mut u64,
+  surfaceId: u32,
+) -> usize ! UiHostError | OutOfMemoryError ? &mut Allocator {
+  clock.* = clock.* + 1
+  let tick = clock.*
+
+  let mut i: usize = 0
+  let count = lru.length()
+  while i < count {
+    let slot = &mut lru.asMutSlice()[i]
+    if slot.occupied && slot.ownerSurfaceId == surfaceId {
+      slot.lastUsedTick = tick
+      return i
+    }
+    i = i + 1
+  }
+
+  // Prefer reclaiming an unoccupied slot (destroyed surface) without creating new pipelines.
+  let mut freeIdx: usize = usize.MAX
+  i = 0
+  while i < count {
+    if !lru.asSlice()[i].occupied {
+      freeIdx = i
+      break
+    }
+    i = i + 1
+  }
+  if freeIdx != usize.MAX {
+    let slot = &mut lru.asMutSlice()[freeIdx]
+    slot.occupied = true
+    slot.ownerSurfaceId = surfaceId
+    slot.lastUsedTick = tick
+    return freeIdx
+  }
+
+  if count < MAX_LAYERED_RENDERERS {
+    let r = run liftUiGpu<UiRenderer>(
+      move run Effect.result(UiRenderer.make(&gfx.device, sys.WGPUTextureFormat_RGBA8Unorm)),
+    )
+    run lru.append(LayeredRendererSlot {
+      occupied: true,
+      ownerSurfaceId: surfaceId,
+      lastUsedTick: tick,
+      renderer: move r,
+    })
+    return count
+  }
+
+  // Evict least-recently-used slot and rekey in place without re-allocating pipelines.
+  let mut lruIdx: usize = 0
+  let mut minTick = lru.asSlice()[0].lastUsedTick
+  i = 1
+  while i < count {
+    let t = lru.asSlice()[i].lastUsedTick
+    if t < minTick {
+      minTick = t
+      lruIdx = i
+    }
+    i = i + 1
+  }
+  let victim = &mut lru.asMutSlice()[lruIdx]
+  if victim.occupied && victim.ownerSurfaceId != surfaceId {
+    rekeyCount.* = rekeyCount.* + 1
+  }
+  victim.occupied = true
+  victim.ownerSurfaceId = surfaceId
+  victim.lastUsedTick = tick
+  return lruIdx
+}
+
+effect fn attachExternalBindings(
+  renderer: &mut UiRenderer,
+  gfx: &GfxDevice,
+  resources: &ResourceStore,
+  bindings: &[ExternalSurfaceBinding],
+) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+  let mut i: usize = 0
+  while i < bindings.length {
+    let b = bindings[i]
+    let rec = run liftGfxOnly<&GpuTexture>(move run Effect.result(resources.getTexture(gfx, b.texture)))
+    run renderer.setSurface(b.surfaceId, &rec.view)
+    i = i + 1
+  }
+}
+
+fn detachExternalBindings(
+  renderer: &mut UiRenderer,
+  bindings: &[ExternalSurfaceBinding],
+) -> () {
+  let mut i: usize = 0
+  while i < bindings.length {
+    renderer.removeSurface(bindings[i].surfaceId)
+    i = i + 1
+  }
+}
+
+effect fn encodeUiToTargetView(
+  renderer: &mut UiRenderer,
+  gfx: &GfxDevice,
+  resources: &ResourceStore,
+  scene: &Scene,
+  atlas: &GpuAtlas,
+  targetView: &TextureView,
+  width: u32,
+  height: u32,
+  bindings: &[ExternalSurfaceBinding],
+  label: &[u8],
+) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+  run attachExternalBindings(&mut renderer, gfx, resources, bindings)
+
+  let encRes = move run Effect.result(gpu.createCommandEncoder(&gfx.device, label))
+  let mut enc = match move encRes {
+    Result<CommandEncoder, GpuError>.Success { value } => move value
+    Result<CommandEncoder, GpuError>.Failure { error } => {
+      detachExternalBindings(&mut renderer, bindings)
+      fail UiHostError.Gfx { inner: GfxError.WebGpu { inner: move error } }
+    }
+  }
+
+  let encResult = move run Effect.result(
+    renderer.encode(
+      &gfx.device,
+      &gfx.queue,
+      &mut enc,
+      scene,
+      atlas,
+      targetView,
+      width,
+      height,
+      Rgba<f32>.new(0.0, 0.0, 0.0, 0.0),
+    ),
+  )
+  detachExternalBindings(&mut renderer, bindings)
+  match move encResult {
+    Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError e => {
+          fail UiHostError.Gfx { inner: GfxError.WebGpu { inner: move e } }
+        }
+        OutOfMemoryError _ => {
+          fail UiHostError.Gfx { inner: GfxError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  let cmd = match move run Effect.result(enc.finish(label)) {
+    Result<gpu.CommandBuffer, GpuError>.Success { value } => move value
+    Result<gpu.CommandBuffer, GpuError>.Failure { error } => {
+      fail UiHostError.Gfx { inner: GfxError.WebGpu { inner: move error } }
+    }
+  }
+  gfx.queue.submit(&[cmd.reference()])
+}
+
+/// Multi-root retained UI host sharing one `UiTree<'static>` and `GpuAtlas`.
+pub struct UiHost {
+  tree: UiTree<'static>,
+  atlas: GpuAtlas,
+  ids: GlobalIdAllocator,
+  surfaces: List<UiSurfaceSlot>,
+  nextSurfaceId: u32,
+  syncedFontCount: usize,
+  plainRenderer: Option<UiRenderer>,
+  layeredLru: List<LayeredRendererSlot>,
+  lruClock: u64,
+  rekeyCount: u64,
+  swapchainRenderer: Option<UiRenderer>,
+  swapchainFormat: u32,
+}
+
+impl UiHost {
+  /// Creates an empty multi-root `UiHost` borrowing `fonts.baseRef()` (`base` becomes immutable;
+  /// callers must call `destroy` / drop this `UiHost` before dropping `fonts`).
+  pub effect fn makeEmpty(
+    fonts: &mut FontRegistry,
+  ) -> UiHost ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let syncedCount = fonts.baseFontCount()
+    let collection = fonts.baseRef()
+    let tree = run Effect.catch<TreeError>(UiTree.make(collection), liftTreeError)
+    let mut host = UiHost {
+      tree: move tree,
+      atlas: GpuAtlas.make(),
+      ids: GlobalIdAllocator.make(),
+      surfaces: List<UiSurfaceSlot>.make(),
+      nextSurfaceId: 1,
+      syncedFontCount: syncedCount,
+      plainRenderer: Option<UiRenderer>.none(),
+      layeredLru: List<LayeredRendererSlot>.make(),
+      lruClock: 0,
+      rekeyCount: 0,
+      swapchainRenderer: Option<UiRenderer>.none(),
+      swapchainFormat: 0,
+    }
+    run host.syncFonts(&fonts.*)
+    return move host
+  }
+
+  /// Creates a `UiHost` with one default primary surface `(1)` for M0-compatible callers.
+  pub effect fn make(
+    fonts: &mut FontRegistry,
+    width: u32,
+    height: u32,
+  ) -> UiHost ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    if width == 0 || height == 0 {
+      fail UiHostError.InvalidSize
+    }
+    let mut host = run UiHost.makeEmpty(&mut fonts)
+    drop run host.createSurface(width, height)
+    return move host
+  }
+
+  effect fn findSurfaceIndex(self: &Self, surfaceId: u32) -> usize ! UiHostError {
+    let slice = self.surfaces.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].id == surfaceId {
+        return i
+      }
+      i = i + 1
+    }
+    fail UiHostError.InvalidSurface
+  }
+
+  /// Applies any fonts added to `fonts` after `base` locked via `UiTree.addFont`.
+  pub effect fn syncFonts(
+    self: &mut Self,
+    fonts: &FontRegistry,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let sources = fonts.fontSources()
+    if self.syncedFontCount >= sources.length {
+      return ()
+    }
+    while self.syncedFontCount < sources.length {
+      let mut copy = Bytes.make()
+      run Bytes.append(&mut copy, Bytes.asSlice(&sources[self.syncedFontCount]))
+      drop run self.tree.addFont(move copy)
+      self.syncedFontCount = self.syncedFontCount + 1
+    }
+    let slice = self.surfaces.asMutSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      slice[i].dirty = true
+      i = i + 1
+    }
+  }
+
+  /// Registers a new isolated UI surface and allocates its `UiTree` root ID.
+  pub effect fn createSurface(
+    self: &mut Self,
+    width: u32,
+    height: u32,
+  ) -> u32 ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    if width == 0 || height == 0 {
+      fail UiHostError.InvalidSize
+    }
+    let id = self.nextSurfaceId
+    self.nextSurfaceId = self.nextSurfaceId + 1
+    let rootId = self.ids.allocRoot()
+    run self.surfaces.append(UiSurfaceSlot {
+      id: id,
+      rootId: rootId,
+      ns: SurfaceNamespace.make(),
+      width: width,
+      height: height,
+      scale: 1.0,
+      dirty: true,
+      cachedTexture: TextureHandle.invalid(),
+      cachedWidth: 0,
+      cachedHeight: 0,
+    })
+    return id
+  }
+
+  /// Destroys one UI surface slot, closing its `UiTree` root and freeing its nodes/resources/GPU target.
+  pub effect fn destroySurface(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    surfaceId: u32,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let slot = self.surfaces.remove(idx)
+
+    let mut globalNodes = List<u32>.make()
+    run slot.ns.collectGlobalNodes(&mut globalNodes)
+    let mut globalResources = List<u32>.make()
+    run slot.ns.collectGlobalResources(&mut globalResources)
+
+    if slot.ns.rootOpen {
+      let mut closeBatch = List<Mutation>.make()
+      run closeBatch.append(Mutation.CloseRoot { root: slot.rootId })
+      drop run Effect.result(self.tree.apply(move closeBatch))
+    }
+
+    let nodes = globalNodes.asSlice()
+    let mut i: usize = 0
+    while i < nodes.length {
+      let gNode = nodes[i]
+      if self.tree.slotOf(gNode) != NONE {
+        let mut destroyBatch = List<Mutation>.make()
+        run destroyBatch.append(Mutation.Destroy { id: gNode })
+        drop run Effect.result(self.tree.apply(move destroyBatch))
+      }
+      i = i + 1
+    }
+
+    let resIds = globalResources.asSlice()
+    i = 0
+    while i < resIds.length {
+      let mut relBatch = List<Mutation>.make()
+      run relBatch.append(Mutation.ReleaseResource { resource: resIds[i] })
+      drop run Effect.result(self.tree.apply(move relBatch))
+      i = i + 1
+    }
+
+    let lru = self.layeredLru.asMutSlice()
+    i = 0
+    while i < lru.length {
+      if lru[i].ownerSurfaceId == surfaceId {
+        lru[i].occupied = false
+        lru[i].ownerSurfaceId = 0
+      }
+      i = i + 1
+    }
+
+    if slot.cachedTexture.handle.isValid() {
+      drop run Effect.result(resources.destroyTexture(gfx, slot.cachedTexture))
+    }
+    drop slot
+  }
+
+  /// Updates the logical pixel size of `surfaceId`.
+  pub effect fn resizeSurface(
+    self: &mut Self,
+    surfaceId: u32,
+    width: u32,
+    height: u32,
+  ) -> () ! UiHostError {
+    if width == 0 || height == 0 {
+      fail UiHostError.InvalidSize
+    }
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let s = &mut self.surfaces.asMutSlice()[idx]
+    if s.width != width || s.height != height {
+      s.width = width
+      s.height = height
+      s.dirty = true
+    }
+  }
+
+  /// Sets the scale factor for `surfaceId` (defaults to `1.0`).
+  pub effect fn setSurfaceScale(
+    self: &mut Self,
+    surfaceId: u32,
+    scale: f32,
+  ) -> () ! UiHostError {
+    if !f32.isFinite(scale) || scale <= 0.0 {
+      fail UiHostError.InvalidSize
+    }
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let s = &mut self.surfaces.asMutSlice()[idx]
+    if s.scale != scale {
+      s.scale = scale
+      s.dirty = true
+    }
+  }
+
+  /// Explicitly marks `surfaceId` dirty (e.g. `CANVAS_FRAME` propagation from Frame DAG).
+  pub effect fn markSurfaceDirty(self: &mut Self, surfaceId: u32) -> () ! UiHostError {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let s = &mut self.surfaces.asMutSlice()[idx]
+    s.dirty = true
+  }
+
+  /// Returns `true` if `surfaceId` is dirty or has pending `UiTree` animation work.
+  pub effect fn isSurfaceDirty(self: &Self, surfaceId: u32) -> bool ! UiHostError {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let s = &self.surfaces.asSlice()[idx]
+    return s.dirty || (s.ns.rootOpen && self.tree.needsFrameOf(s.rootId))
+  }
+
+  /// Returns `true` if `bakeSurfaceIfDirty` would actually re-bake `surfaceId` (including sync/texture state).
+  pub effect fn needsBakeSurface(
+    self: &Self,
+    surfaceId: u32,
+    fonts: &FontRegistry,
+  ) -> bool ! UiHostError {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let s = &self.surfaces.asSlice()[idx]
+    return s.dirty
+      || (s.ns.rootOpen && self.tree.needsFrameOf(s.rootId))
+      || self.syncedFontCount < fonts.fontSources().length
+      || !s.cachedTexture.handle.isValid()
+      || s.cachedWidth != s.width
+      || s.cachedHeight != s.height
+  }
+
+  /// Number of live surfaces managed by this host.
+  pub fn liveSurfaceCount(self: &Self) -> usize {
+    return self.surfaces.length()
+  }
+
+  /// Number of allocated layered `UiRenderer` slots in the LRU pool (max 4).
+  pub fn layeredLruLen(self: &Self) -> usize {
+    return self.layeredLru.length()
+  }
+
+  /// Total count of in-place LRU rekeys when cycling more than 4 layered surfaces.
+  pub fn layeredRekeyCount(self: &Self) -> u64 {
+    return self.rekeyCount
+  }
+
+  /// Applies a browser wire buffer strictly within `surfaceId`'s namespace and root context.
+  pub effect fn applyWireTo(
+    self: &mut Self,
+    surfaceId: u32,
+    bytes: &[u8],
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    let res = move run Effect.result(
+      applyWireIsolated(
+        &mut self.tree,
+        &mut self.ids,
+        &mut self.surfaces.asMutSlice()[idx].ns,
+        rootId,
+        bytes,
+      ),
+    )
+    let visuallyDirty = match move res {
+      Result<bool, UiWireError | UiMutationFailure | OutOfMemoryError>.Success { value } => value
+      Result<bool, UiWireError | UiMutationFailure | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          OutOfMemoryError oom => { fail move oom }
+          UiWireError wireErr => { fail UiHostError.InvalidWire { inner: wireErr } }
+          UiMutationFailure mutErr => {
+            let s = &mut self.surfaces.asMutSlice()[idx]
+            s.dirty = true
+            fail UiHostError.MutationFailed { inner: move mutErr }
+          }
+        }
+      }
+    }
+    if visuallyDirty {
+      let s = &mut self.surfaces.asMutSlice()[idx]
+      s.dirty = true
+    }
+  }
+
+  /// Dispatches an input event to `surfaceId`'s isolated `UiTree` root.
+  pub effect fn dispatchInput(
+    self: &mut Self,
+    surfaceId: u32,
+    input: Input,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    run self.tree.dispatchTo(rootId, move input)
+    let s = &mut self.surfaces.asMutSlice()[idx]
+    s.dirty = true
+  }
+
+  /// Moves keyboard focus to `surfaceId`'s root.
+  pub effect fn focusRoot(
+    self: &mut Self,
+    surfaceId: u32,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    run self.tree.reportRoot(rootId, RootEventKind.Focused)
+  }
+
+  effect fn prepareLaidOutSurface(
+    self: &mut Self,
+    surfaceId: u32,
+    fonts: &FontRegistry,
+    timeSec: f64,
+  ) -> Option<usize> ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    run self.syncFonts(fonts)
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    let rootOpen = self.surfaces.asSlice()[idx].ns.rootOpen
+    if !rootOpen {
+      return Option<usize>.None
+    }
+    let width = self.surfaces.asSlice()[idx].width
+    let height = self.surfaces.asSlice()[idx].height
+    let s = safeUiScale(self.surfaces.asSlice()[idx].scale)
+    let dirty = self.surfaces.asSlice()[idx].dirty
+    drop run self.tree.useRoot(rootId)
+    if dirty || !self.tree.laidOutNodes() || self.tree.needsFrameOf(rootId) {
+      let input = FrameInput {
+        width: u32.toF32(width) / s,
+        height: u32.toF32(height) / s,
+        scale: s,
+        time: timeSec,
+      }
+      run Effect.catch<TreeError>(self.tree.frameRoot(rootId, input), liftTreeError)
+    }
+    return Option<usize>.some(idx)
+  }
+
+  /// Lays out `surfaceId` and extrudes all visible laid-out text runs into a centered 3D PBR mesh.
+  pub effect fn extrudeSurfaceText(
+    self: &mut Self,
+    surfaceId: u32,
+    fonts: &FontRegistry,
+    timeSec: f64,
+    config: ExtrudeConfig,
+  ) -> ShapedTextExtrudeResult ! UiHostError | VectorTextError | OutOfMemoryError ? &mut Allocator {
+    let laid = run self.prepareLaidOutSurface(surfaceId, fonts, timeSec)
+    if laid.isNone() {
+      fail VectorTextError.GeometryFailed
+    }
+    return move run extrudeUiTreeToPbrMesh(&self.tree, config)
+  }
+
+  /// Collects the authoritative ordered hit-test mirror entries (topmost first) for `surfaceId`.
+  pub effect fn collectHitMirror(
+    self: &mut Self,
+    surfaceId: u32,
+    fonts: &FontRegistry,
+    timeSec: f64,
+    out: &mut List<HitMirrorEntry>,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    out.clear()
+    let idx = match run self.prepareLaidOutSurface(surfaceId, fonts, timeSec) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => { return () }
+    }
+    let mut raw = List<HitMirrorEntry>.make()
+    run collectHitMirror(&self.tree, &mut raw)
+    let ns = &self.surfaces.asSlice()[idx].ns
+    let slice = raw.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      let e = slice[i]
+      let localId = if e.nodeId == 0 { 0 } else { ns.localNodeOf(e.nodeId) }
+      if localId != 0 || e.ambiguous {
+        run out.append(HitMirrorEntry {
+          nodeId: localId,
+          minX: e.minX,
+          minY: e.minY,
+          maxX: e.maxX,
+          maxY: e.maxY,
+          ambiguous: e.ambiguous,
+        })
+      }
+      i = i + 1
+    }
+  }
+
+  /// Authoritative UI hit test in CSS surface pixels `(x, y)` returning local node ID or `0`.
+  pub effect fn hitTestSurface(
+    self: &mut Self,
+    surfaceId: u32,
+    fonts: &FontRegistry,
+    timeSec: f64,
+    x: f32,
+    y: f32,
+  ) -> u32 ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = match run self.prepareLaidOutSurface(surfaceId, fonts, timeSec) {
+      Option<usize>.Some { value } => value
+      Option<usize>.None => { return 0 }
+    }
+    let global = self.tree.hitTest(x, y)
+    if global == NONE {
+      return 0
+    }
+    let ns = &self.surfaces.asSlice()[idx].ns
+    return ns.localNodeOf(global)
+  }
+
+  /// Drains pending events emitted for `surfaceId` with global node IDs reverse-mapped to local IDs.
+  pub effect fn takeEvents(
+    self: &mut Self,
+    surfaceId: u32,
+    out: &mut List<Event>,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    let start = out.length()
+    run self.tree.takeEventsOf(rootId, &mut out)
+    let ns = &self.surfaces.asSlice()[idx].ns
+    let slice = out.asMutSlice()
+    let mut i = start
+    while i < slice.length {
+      let ev = &mut slice[i]
+      ev.target = ns.localNodeOf(ev.target)
+      let pSlice = ev.path.asMutSlice()
+      let mut p: usize = 0
+      while p < pSlice.length {
+        pSlice[p] = ns.localNodeOf(pSlice[p])
+        p = p + 1
+      }
+      i = i + 1
+    }
+  }
+
+  effect fn prepareFrameAndAtlas(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    rootId: u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    timeSec: f64,
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    let s = safeUiScale(scale)
+    let input = FrameInput {
+      width: u32.toF32(width) / s,
+      height: u32.toF32(height) / s,
+      scale: s,
+      time: timeSec,
+    }
+    run Effect.catch<TreeError>(self.tree.frameRoot(rootId, input), liftTreeError)
+    run liftUiGpu<()>(move run Effect.result(self.atlas.sync(&gfx.device, &self.tree.atlas)))
+    let pending = &self.tree.uploads
+    let entries = pending.entries()
+    let mut i: usize = 0
+    while i < entries.length {
+      let u = entries[i]
+      self.atlas.write(&gfx.queue, u.tile, pending.pixels(u))
+      i = i + 1
+    }
+    self.tree.clearUploads()
+  }
+
+  /// Bakes `surfaceId` into a retained `RGBA8Unorm` texture when dirty or animated, returning its handle.
+  pub effect fn bakeSurfaceIfDirty(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    fonts: &FontRegistry,
+    surfaceId: u32,
+    timeSec: f64,
+    externalBindings: &[ExternalSurfaceBinding],
+  ) -> TextureHandle ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    run self.syncFonts(fonts)
+
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId: u32 = self.surfaces.asSlice()[idx].rootId
+    let rootOpen: bool = self.surfaces.asSlice()[idx].ns.rootOpen
+    let w: u32 = self.surfaces.asSlice()[idx].width
+    let h: u32 = self.surfaces.asSlice()[idx].height
+    let scale: f32 = self.surfaces.asSlice()[idx].scale
+    let existingTex = self.surfaces.asSlice()[idx].cachedTexture
+    let existingW = self.surfaces.asSlice()[idx].cachedWidth
+    let existingH = self.surfaces.asSlice()[idx].cachedHeight
+    let isDirty = self.surfaces.asSlice()[idx].dirty
+
+    if !isDirty
+      && (!rootOpen || !self.tree.needsFrameOf(rootId))
+      && existingTex.handle.isValid()
+      && existingW == w
+      && existingH == h
+    {
+      return existingTex
+    }
+
+    if rootOpen {
+      run self.prepareFrameAndAtlas(gfx, rootId, w, h, scale, timeSec)
+    }
+
+    let mut targetTex = existingTex
+    if !targetTex.handle.isValid() || existingW != w || existingH != h {
+      if targetTex.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, targetTex))
+      }
+      targetTex = run liftGfxErr(
+        move run Effect.result(
+          resources.createRenderTarget(gfx, b"gfx-ui-surface", w, h, sys.WGPUTextureFormat_RGBA8Unorm),
+        ),
+      )
+      let slot = &mut self.surfaces.asMutSlice()[idx]
+      slot.cachedTexture = targetTex
+      slot.cachedWidth = w
+      slot.cachedHeight = h
+    }
+
+    let targetRec = run liftGfxOnly<&GpuTexture>(move run Effect.result(resources.getTexture(gfx, targetTex)))
+    if !rootOpen {
+      if self.plainRenderer.isNone() {
+        let r = run liftUiGpu<UiRenderer>(
+          move run Effect.result(UiRenderer.make(&gfx.device, sys.WGPUTextureFormat_RGBA8Unorm)),
+        )
+        self.plainRenderer = Option<UiRenderer>.some(move r)
+      }
+      let emptyScene = Scene.make()
+      match &mut self.plainRenderer {
+        Option<UiRenderer>.Some { value: r } => {
+          run encodeUiToTargetView(
+            &mut r,
+            gfx,
+            &resources.*,
+            &emptyScene,
+            &self.atlas,
+            &targetRec.view,
+            w,
+            h,
+            &[],
+            b"gfx-ui-bake-empty",
+          )
+        }
+        Option<UiRenderer>.None => {}
+      }
+      let slot = &mut self.surfaces.asMutSlice()[idx]
+      slot.dirty = false
+      return targetTex
+    }
+
+    let needLayered = self.tree.scene().layerCount() > 0
+
+    if !needLayered {
+      if self.plainRenderer.isNone() {
+        let r = run liftUiGpu<UiRenderer>(
+          move run Effect.result(UiRenderer.make(&gfx.device, sys.WGPUTextureFormat_RGBA8Unorm)),
+        )
+        self.plainRenderer = Option<UiRenderer>.some(move r)
+      }
+      match &mut self.plainRenderer {
+        Option<UiRenderer>.Some { value: r } => {
+          run encodeUiToTargetView(
+            &mut r,
+            gfx,
+            &resources.*,
+            self.tree.scene(),
+            &self.atlas,
+            &targetRec.view,
+            w,
+            h,
+            externalBindings,
+            b"gfx-ui-bake-plain",
+          )
+        }
+        Option<UiRenderer>.None => {}
+      }
+    } else {
+      let lruIdx = run acquireLayeredRendererIndex(
+        gfx,
+        &mut self.layeredLru,
+        &mut self.lruClock,
+        &mut self.rekeyCount,
+        surfaceId,
+      )
+      let lruSlot = &mut self.layeredLru.asMutSlice()[lruIdx]
+      run encodeUiToTargetView(
+        &mut lruSlot.renderer,
+        gfx,
+        &resources.*,
+        self.tree.scene(),
+        &self.atlas,
+        &targetRec.view,
+        w,
+        h,
+        externalBindings,
+        b"gfx-ui-bake-layered",
+      )
+    }
+
+    let slot = &mut self.surfaces.asMutSlice()[idx]
+    slot.dirty = false
+    return targetTex
+  }
+
+  /// Renders a Mode 2 UI surface (with embedded external `CanvasNode` textures) directly to a target view.
+  pub effect fn renderMode2SurfaceToView(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    fonts: &FontRegistry,
+    surfaceId: u32,
+    targetView: &TextureView,
+    format: u32,
+    width: u32,
+    height: u32,
+    timeSec: f64,
+    externalBindings: &[ExternalSurfaceBinding],
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    if width == 0 || height == 0 {
+      fail UiHostError.InvalidSize
+    }
+    run self.syncFonts(fonts)
+    let idx = run self.findSurfaceIndex(surfaceId)
+    let rootId = self.surfaces.asSlice()[idx].rootId
+    let rootOpen = self.surfaces.asSlice()[idx].ns.rootOpen
+    let scale = self.surfaces.asSlice()[idx].scale
+    if rootOpen {
+      run self.prepareFrameAndAtlas(gfx, rootId, width, height, scale, timeSec)
+    }
+
+    if self.swapchainRenderer.isNone() || self.swapchainFormat != format {
+      let r = run liftUiGpu<UiRenderer>(
+        move run Effect.result(UiRenderer.make(&gfx.device, format)),
+      )
+      self.swapchainRenderer = Option<UiRenderer>.some(move r)
+      self.swapchainFormat = format
+    }
+
+    match &mut self.swapchainRenderer {
+      Option<UiRenderer>.Some { value: r } => {
+        if rootOpen {
+          run encodeUiToTargetView(
+            &mut r,
+            gfx,
+            resources,
+            self.tree.scene(),
+            &self.atlas,
+            targetView,
+            width,
+            height,
+            externalBindings,
+            b"gfx-ui-mode2",
+          )
+        } else {
+          let emptyScene = Scene.make()
+          run encodeUiToTargetView(
+            &mut r,
+            gfx,
+            resources,
+            &emptyScene,
+            &self.atlas,
+            targetView,
+            width,
+            height,
+            &[],
+            b"gfx-ui-mode2-empty",
+          )
+        }
+      }
+      Option<UiRenderer>.None => {}
+    }
+
+    let slot = &mut self.surfaces.asMutSlice()[idx]
+    slot.width = width
+    slot.height = height
+    slot.dirty = false
+  }
+
+  // ---- M0 compatibility wrappers delegating to primary surface `1` ----
+
+  /// M0 wrapper: applies `bytes` to primary surface `1`.
+  pub effect fn applyWire(
+    self: &mut Self,
+    bytes: &[u8],
+  ) -> () ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    if self.surfaces.length() == 0 {
+      fail UiHostError.InvalidSurface
+    }
+    let primaryId = self.surfaces.asSlice()[0].id
+    run self.applyWireTo(primaryId, bytes)
+  }
+
+  /// M0 wrapper: resizes primary surface `1`.
+  pub effect fn resize(self: &mut Self, width: u32, height: u32) -> () ! UiHostError {
+    if self.surfaces.length() == 0 {
+      fail UiHostError.InvalidSurface
+    }
+    let primaryId = self.surfaces.asSlice()[0].id
+    run self.resizeSurface(primaryId, width, height)
+  }
+
+  /// M0 wrapper: bakes primary surface `1` if dirty or animated.
+  pub effect fn bakeIfDirty(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    fonts: &FontRegistry,
+    timeSec: f64,
+  ) -> TextureHandle ! UiHostError | OutOfMemoryError ? &mut Allocator {
+    if self.surfaces.length() == 0 {
+      fail UiHostError.InvalidSurface
+    }
+    let primaryId = self.surfaces.asSlice()[0].id
+    return run self.bakeSurfaceIfDirty(gfx, &mut resources, fonts, primaryId, timeSec, &[])
+  }
+
+  /// Releases all surface cached GPU render target textures (caller must invoke before dropping `FontRegistry`).
+  pub effect fn destroy(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+  ) -> () ? &mut Allocator {
+    let lru = self.layeredLru.asMutSlice()
+    let mut i: usize = 0
+    while i < lru.length {
+      lru[i].occupied = false
+      lru[i].ownerSurfaceId = 0
+      i = i + 1
+    }
+    while self.surfaces.length() > 0 {
+      let n = self.surfaces.length()
+      let slot = self.surfaces.remove(n - 1)
+      if slot.cachedTexture.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, slot.cachedTexture))
+      }
+      drop slot
+    }
+  }
+}

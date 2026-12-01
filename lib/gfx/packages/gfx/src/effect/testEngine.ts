@@ -3,16 +3,18 @@ import * as Err from '../core/Error.ts'
 import type * as SceneFrame from '../core/SceneFrame.ts'
 import type {
   GfxEngine,
+  GfxEngineBaseOps,
   GfxEngineService,
   TestGfxEngine,
   TestGfxEngineOptions,
 } from './GfxEngine.ts'
 import {
-  type TestState,
   makeTestRenderOps,
   makeTestShaderOp,
+  makeTestSurfaceAndMeshOps,
   makeTestTextOps,
   settlePending,
+  type TestState,
 } from './testEngineOps.ts'
 
 const createTestState = (options: TestGfxEngineOptions): TestState => ({
@@ -31,6 +33,17 @@ const createTestState = (options: TestGfxEngineOptions): TestState => ({
   shaderLog: [],
   activeShaderSpec: undefined,
   nextCompileId: 1,
+  nextSurfaceSlot: 1,
+  nextMeshSlot: 1,
+  surfaceMap: new Map(),
+  customMeshMap: new Map(),
+  surfaceEdges: new Map(),
+  svgAssets: new Map(),
+  overlayList: [],
+  worldPlaneList: [],
+  sparseDrawList: [],
+  mode2RootSurface: undefined,
+  mode2CanvasId: undefined,
   pendingWaiters: new Map(),
   nextRenderFault: undefined,
   nextShaderFault: undefined,
@@ -61,15 +74,17 @@ const readStats = (state: TestState): SceneFrame.EngineStats => ({
 
 const buildScopedTestLayer = (
   serviceKey: Context.Service<GfxEngine, GfxEngineService>,
+  attachScoped: (base: GfxEngineBaseOps) => GfxEngineService,
   state: TestState,
 ): Layer.Layer<GfxEngine> => {
-  const service: GfxEngineService = {
+  const service: GfxEngineService = attachScoped({
     ...makeTestRenderOps(state),
     ...makeTestTextOps(state),
+    ...makeTestSurfaceAndMeshOps(state),
     updateShaderGraph: makeTestShaderOp(state),
     awaitDeviceLost: Deferred.await(state.deviceLostDeferred),
     stats: Effect.sync(() => readStats(state)),
-  }
+  })
   return Layer.effect(
     serviceKey,
     Effect.acquireRelease(Effect.succeed(service), () =>
@@ -86,11 +101,12 @@ const buildScopedTestLayer = (
 
 export const createTestEngineImpl = (
   serviceKey: Context.Service<GfxEngine, GfxEngineService>,
+  attachScoped: (base: GfxEngineBaseOps) => GfxEngineService,
   options: TestGfxEngineOptions = {},
 ): TestGfxEngine => {
   const state = createTestState(options)
   return {
-    layer: buildScopedTestLayer(serviceKey, state),
+    layer: buildScopedTestLayer(serviceKey, attachScoped, state),
     frames: () => state.frameSnapshots,
     packets: () => state.packetSnapshots,
     textSlots: () => new Map(state.textSlotMap),
@@ -98,6 +114,21 @@ export const createTestEngineImpl = (
     shaderHistory: () => state.shaderLog,
     activeShader: () => state.activeShaderSpec,
     resizeHistory: () => state.resizeLog,
+    surfaces: () => new Map(state.surfaceMap),
+    customMeshes: () => new Map(state.customMeshMap),
+    overlay: () => state.overlayList.slice(),
+    worldPlanes: () => state.worldPlaneList.slice(),
+    sparseDraws: () => state.sparseDrawList.slice(),
+    mode2Binding: () => ({
+      root: state.mode2RootSurface,
+      canvasSurfaceId: state.mode2CanvasId,
+    }),
+    setMockUiHitSnapshot: (surface, entries) => {
+      const rec = state.surfaceMap.get(surface.slot)
+      if (rec !== undefined && rec.handle.generation === surface.generation) {
+        rec.hitSnapshot = entries.slice()
+      }
+    },
     failNextRender: (error) => {
       state.nextRenderFault = error
     },

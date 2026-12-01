@@ -63,7 +63,13 @@ export const paintSnapshotFrame = (
 ): void => {
   if (state.disposed) return
   state.pausedSceneOverride = snapshotRoot
-  const compiled = compileSceneTree(snapshotRoot, state.textSlots, deps.engine, state.bindings)
+  const compiled = compileSceneTree(
+    snapshotRoot,
+    state.textSlots,
+    deps.engine,
+    state.bindings,
+    state.managedResources,
+  )
   const canonicalCamera = canonicalizeCompiledCamera(compiled, state.width, state.height)
   syncShaderGraphIfChanged(state, deps, compiled)
   drawCompiled(

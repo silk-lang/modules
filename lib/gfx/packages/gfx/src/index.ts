@@ -6,7 +6,9 @@
  * Web Worker rendering use `@silkui/gfx/worker`.
  */
 export * as Camera from './core/Camera.ts'
+export * as CaptionBinder from './core/CaptionBinder.ts'
 export * as Error from './core/Error.ts'
+export * as FlipAnimator from './core/FlipAnimator.ts'
 export * as FramePacket from './core/FramePacket.ts'
 export * as Geometry from './core/Geometry.ts'
 export * as Light from './core/Light.ts'
@@ -17,6 +19,7 @@ export * as Ray from './core/Ray.ts'
 export * as SceneFrame from './core/SceneFrame.ts'
 export * as Transform from './core/Transform.ts'
 export * as Vec3 from './core/Vec3.ts'
+export * as VectorScene from './core/VectorScene.ts'
 
 export {
   createEngine,
@@ -30,9 +33,27 @@ export {
   type BindgenPostFxConfig,
   type BindgenPrismOrbConfig,
   type BindgenSunLight,
+  type BindgenVec3,
   type CreateEngineOptions,
+  type CustomMeshHandle,
+  type EngineProfile,
+  type FontAxisSetting,
   type GfxEngine,
+  type PlaneRaycastHit,
+  type ShapedTextExtrudeOptions,
+  type ShapedTextMeshResult,
+  type SparseMeshDraw,
+  type SurfaceHandle,
+  type SvgExtrudeMeshResult,
+  type SvgExtrudeOptions,
+  type SvgHitResult,
+  type SvgSecurityMode,
   type TypedSceneFrame,
+  type UiHitMirrorEntry,
+  type UiSurfaceExtrudeInput,
+  type UiSurfaceExtrudeOptions,
+  type WasmSource,
+  type WorldPlaneConfig,
 } from './engine/createEngine.ts'
 
 export { defaultWasmUrl } from './engine/defaultWasmUrl.ts'

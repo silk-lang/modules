@@ -650,6 +650,11 @@ export class WebGPUHost {
       }
       delete value.bindingArraySize
     }
+    if (typeName === 'WGPUSamplerDescriptor') {
+      const raw = Number(value.maxAnisotropy);
+      const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(16, Math.floor(raw))) : 1;
+      return { ...value, maxAnisotropy: clamped };
+    }
     if (
       typeName === 'WGPUVertexState' ||
       typeName === 'WGPUFragmentState' ||
@@ -706,6 +711,13 @@ export class WebGPUHost {
     }
     if (typeName === 'WGPURenderPassColorAttachment' && Number(rawObj.depthSlice) === 0xffffffff) {
       delete value.depthSlice
+    }
+    if (typeName === 'WGPURenderPassDepthStencilAttachment') {
+      const rawDepth = Number(value.depthClearValue)
+      if (!Number.isFinite(rawDepth)) {
+        if (value.depthLoadOp === 'clear') value.depthClearValue = 1
+        else delete value.depthClearValue
+      }
     }
     if (typeName === 'WGPUTexelCopyBufferInfo' && isRecord(value.layout)) {
       Object.assign(value, value.layout)
@@ -1802,11 +1814,18 @@ export class WebGPUHost {
     if ((u32[ds4] ?? 0) !== 0) return undefined
     const dsAtt = this.rpDsAtt
     dsAtt.view = this.table.getObj<GPUTextureView>(u32[ds4 + 1] ?? 0, 'WGPUTextureView')
-    dsAtt.depthClearValue = dv.getFloat32(dsPtr + 16, true)
+    const depthLoadCode = u32[ds4 + 2] ?? 0
+    const rawDepthClear = dv.getFloat32(dsPtr + 16, true)
+    if (Number.isFinite(rawDepthClear)) {
+      dsAtt.depthClearValue = rawDepthClear
+    } else if (depthLoadCode === this.loadOpClear) {
+      dsAtt.depthClearValue = 1
+    } else if (dsAtt.depthClearValue !== undefined) {
+      delete dsAtt.depthClearValue
+    }
     dsAtt.depthReadOnly = Boolean(u32[ds4 + 5] ?? 0)
     dsAtt.stencilClearValue = u32[ds4 + 8] ?? 0
     dsAtt.stencilReadOnly = Boolean(u32[ds4 + 9] ?? 0)
-    const depthLoadCode = u32[ds4 + 2] ?? 0
     const depthStoreCode = u32[ds4 + 3] ?? 0
     const stencilLoadCode = u32[ds4 + 6] ?? 0
     const stencilStoreCode = u32[ds4 + 7] ?? 0

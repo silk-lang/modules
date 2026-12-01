@@ -3,6 +3,8 @@ import type * as Geometry from '../../core/Geometry.ts'
 import type * as Material from '../../core/Material.ts'
 import type * as PostFx from '../../core/PostFx.ts'
 import * as Vec3 from '../../core/Vec3.ts'
+import type * as VectorScene from '../../core/VectorScene.ts'
+import type { FontAxisSetting, SvgSecurityMode } from '../../engine/createEngine.ts'
 import type { Pointer3dPayload } from '../PointerGesture.ts'
 import type { Silk3dNode } from '../SceneTree.ts'
 import type { TransformWriter } from './instanceBatch.ts'
@@ -202,11 +204,272 @@ export class Text3dBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R,
   bevel(value: number): this {
     return this.prop('bevel', value)
   }
+  fontFamily(family: string): this {
+    return this.prop('fontFamily', family)
+  }
+  fontSizePx(px: number): this {
+    return this.prop('fontSizePx', px)
+  }
+  maxWidthPx(px: number): this {
+    return this.prop('maxWidthPx', px)
+  }
+  rtl(enabled = true): this {
+    return this.prop('rtl', enabled)
+  }
+  bevelSegments(segments: number): this {
+    return this.prop('bevelSegments', segments)
+  }
+  extrudeScale(scale: number): this {
+    return this.prop('extrudeScale', scale)
+  }
+  variations(axes: ReadonlyArray<FontAxisSetting>): this {
+    return this.prop('variations', axes)
+  }
+  shaped(enabled = true): this {
+    return this.prop('shaped', enabled)
+  }
   material(mat: Material.PhysicalMaterial): this {
     return this.prop('material', mat)
   }
   unlit(enabled = true): this {
     return this.prop('unlit', enabled)
+  }
+  transparent(enabled = true): this {
+    return this.prop('transparent', enabled)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
+  }
+  castShadows(enabled = true): this {
+    return this.prop('castShadows', enabled)
+  }
+}
+
+export class Text2dBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R, 'text2d'> {
+  declare readonly '~With'?: Text2dBuilder<Msg, R | this['~Add']>
+  text(value: string): this {
+    return this.prop('text', value)
+  }
+  color(value: string): this {
+    return this.prop('color', value)
+  }
+  fontFamily(family: string): this {
+    return this.prop('fontFamily', family)
+  }
+  fontSizePx(px: number): this {
+    return this.prop('fontSizePx', px)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  widthWorld(w: number): this {
+    return this.prop('widthWorld', w)
+  }
+  heightWorld(h: number): this {
+    return this.prop('heightWorld', h)
+  }
+  opacity(val: number): this {
+    return this.prop('opacity', val)
+  }
+  overlay(enabled = true): this {
+    return this.prop('overlay', enabled)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
+  }
+}
+
+export class SvgBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R, 'svg'> {
+  declare readonly '~With'?: SvgBuilder<Msg, R | this['~Add']>
+  markup(value: string | Uint8Array): this {
+    return this.prop('markup', value)
+  }
+  mode(secMode: SvgSecurityMode): this {
+    return this.prop('mode', secMode)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  widthWorld(w: number): this {
+    return this.prop('widthWorld', w)
+  }
+  heightWorld(h: number): this {
+    return this.prop('heightWorld', h)
+  }
+  opacity(val: number): this {
+    return this.prop('opacity', val)
+  }
+  overlay(enabled = true): this {
+    return this.prop('overlay', enabled)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
+  }
+}
+
+export class Svg3dBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R, 'svg3d'> {
+  declare readonly '~With'?: Svg3dBuilder<Msg, R | this['~Add']>
+  markup(value: string | Uint8Array): this {
+    return this.prop('markup', value)
+  }
+  mode(secMode: SvgSecurityMode): this {
+    return this.prop('mode', secMode)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  depth(val: number): this {
+    return this.prop('depth', val)
+  }
+  bevelSize(val: number): this {
+    return this.prop('bevelSize', val)
+  }
+  bevelSegments(val: number): this {
+    return this.prop('bevelSegments', val)
+  }
+  extrudeScale(val: number): this {
+    return this.prop('extrudeScale', val)
+  }
+  fallbackPlane(enabled = true): this {
+    return this.prop('fallbackPlane', enabled)
+  }
+  material(mat: Material.PhysicalMaterial): this {
+    return this.prop('material', mat)
+  }
+  unlit(enabled = true): this {
+    return this.prop('unlit', enabled)
+  }
+  transparent(enabled = true): this {
+    return this.prop('transparent', enabled)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
+  }
+  castShadows(enabled = true): this {
+    return this.prop('castShadows', enabled)
+  }
+}
+
+export class UiOverlayBuilder<out Msg, out R = never> extends Silk3dContainerBuilder<
+  Msg,
+  R,
+  'uiOverlay'
+> {
+  declare readonly '~With'?: UiOverlayBuilder<Msg, R | this['~Add']>
+  wire(bytes: Uint8Array): this {
+    return this.prop('wire', bytes)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  focused(enabled = true): this {
+    return this.prop('focused', enabled)
+  }
+}
+
+export class UiPlaneBuilder<out Msg, out R = never> extends Silk3dContainerBuilder<
+  Msg,
+  R,
+  'uiPlane'
+> {
+  declare readonly '~With'?: UiPlaneBuilder<Msg, R | this['~Add']>
+  wire(bytes: Uint8Array): this {
+    return this.prop('wire', bytes)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  widthWorld(w: number): this {
+    return this.prop('widthWorld', w)
+  }
+  heightWorld(h: number): this {
+    return this.prop('heightWorld', h)
+  }
+  opacity(val: number): this {
+    return this.prop('opacity', val)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
+  }
+  focused(enabled = true): this {
+    return this.prop('focused', enabled)
+  }
+}
+
+export class Viewport3dBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R, 'viewport3d'> {
+  declare readonly '~With'?: Viewport3dBuilder<Msg, R | this['~Add']>
+  canvasSurfaceId(id: number): this {
+    return this.prop('canvasSurfaceId', id)
+  }
+  active(enabled = true): this {
+    return this.prop('active', enabled)
+  }
+}
+
+export class VectorPathBuilder<out Msg, out R = never> extends Silk3dBuilder<Msg, R, 'vectorPath'> {
+  declare readonly '~With'?: VectorPathBuilder<Msg, R | this['~Add']>
+  commands(cmds: ReadonlyArray<VectorScene.PathCommand>): this {
+    return this.prop('commands', cmds)
+  }
+  layers(list: ReadonlyArray<VectorScene.VectorLayer>): this {
+    return this.prop('layers', list)
+  }
+  trim(range: VectorScene.TrimRange): this {
+    return this.prop('trim', range)
+  }
+  stroke(color: string): this {
+    return this.prop('stroke', color)
+  }
+  strokeWidth(width: number): this {
+    return this.prop('strokeWidth', width)
+  }
+  fill(color: string): this {
+    return this.prop('fill', color)
+  }
+  width(px: number): this {
+    return this.prop('width', px)
+  }
+  height(px: number): this {
+    return this.prop('height', px)
+  }
+  widthWorld(w: number): this {
+    return this.prop('widthWorld', w)
+  }
+  heightWorld(h: number): this {
+    return this.prop('heightWorld', h)
+  }
+  depth(val: number): this {
+    return this.prop('depth', val)
+  }
+  bevelSize(val: number): this {
+    return this.prop('bevelSize', val)
+  }
+  material(mat: Material.PhysicalMaterial): this {
+    return this.prop('material', mat)
+  }
+  overlay(enabled = true): this {
+    return this.prop('overlay', enabled)
+  }
+  opacity(val: number): this {
+    return this.prop('opacity', val)
+  }
+  doubleSided(enabled = true): this {
+    return this.prop('doubleSided', enabled)
   }
 }
 

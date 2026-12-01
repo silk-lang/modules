@@ -4,7 +4,12 @@ import type * as Err from '../../core/Error.ts'
 import { Effect, Fiber } from 'effect'
 import { PointerGestureTracker } from '../PointerGesture.ts'
 import * as SceneTree from '../SceneTree.ts'
-import { compileSceneTree, createTextSlotState } from './compile.ts'
+import {
+  compileSceneTree,
+  createManagedResourceState,
+  createTextSlotState,
+  disposeManagedResources,
+} from './compile.ts'
 import {
   canonicalizeCompiledCamera,
   drawCompiled,
@@ -37,7 +42,13 @@ const flushFrame = (state: HostRuntimeState, deps: HostRuntimeDeps, timeSec: num
 
   let compiled = state.compiled
   if (dirty || compiled === undefined || !holdsInstances(deps.engine, compiled)) {
-    compiled = compileSceneTree(state.activeRoot, state.textSlots, deps.engine, state.bindings)
+    compiled = compileSceneTree(
+      state.activeRoot,
+      state.textSlots,
+      deps.engine,
+      state.bindings,
+      state.managedResources,
+    )
     state.compiled = compiled
     refreshCanonicalCamera(state, compiled)
     syncShaderGraphIfChanged(state, deps, compiled)
@@ -85,6 +96,10 @@ export interface HostRuntimeHandle {
     readonly textMetricsBySlot: ReadonlyMap<
       number,
       import('../../core/SceneFrame.ts').TextMeshMetrics
+    >
+    readonly managedMeshes: ReadonlyMap<
+      SceneTree.Silk3dNode,
+      import('./managedResources.ts').ManagedMeshEntry
     >
   }
   readonly disposeEffect: Effect.Effect<void>
@@ -140,6 +155,7 @@ const initialHostState = (width: number, height: number): HostRuntimeState => {
     roots: new Set([defaultRoot]),
     bindings: new WeakMap(),
     textSlots: createTextSlotState(),
+    managedResources: createManagedResourceState(),
     gesture: new PointerGestureTracker(),
     shaderFibers: new Set(),
     width: Math.max(1, width),
@@ -194,6 +210,7 @@ const subscribeRuntimeSources = (state: HostRuntimeState, deps: HostRuntimeDeps)
 const makeDisposeEffect = (
   state: HostRuntimeState,
   subs: ReturnType<typeof subscribeRuntimeSources>,
+  engine: HostRuntimeDeps['engine'],
 ): Effect.Effect<void> =>
   Effect.gen(function* () {
     state.disposed = true
@@ -203,6 +220,7 @@ const makeDisposeEffect = (
     yield* Fiber.interrupt(subs.lostFiber)
     yield* Effect.forEach(Array.from(state.shaderFibers), Fiber.interrupt)
     state.shaderFibers.clear()
+    disposeManagedResources(state.managedResources, engine)
   })
 
 const makeFontOps = (state: HostRuntimeState, deps: HostRuntimeDeps) => ({
@@ -256,7 +274,8 @@ export const createHostRuntime = (deps: HostRuntimeDeps): HostRuntimeHandle => {
           : canonicalizeCompiledCamera(state.compiled, state.width, state.height)),
       textNodeSlots: state.textSlots.nodeToSlot,
       textMetricsBySlot: state.textSlots.metricsBySlot,
+      managedMeshes: state.managedResources.meshes,
     }),
-    disposeEffect: makeDisposeEffect(state, subs),
+    disposeEffect: makeDisposeEffect(state, subs, deps.engine),
   }
 }

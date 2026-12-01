@@ -227,8 +227,8 @@ effect fn compile(pattern:&[u8],flags:u32)->Compiled ! OutOfMemoryError ? &mut A
     Result<RegExpProgram,OutOfMemoryError | RegExpSyntaxError | RegExpStackOverflow>.Failure { error } => {
       match move error {
         OutOfMemoryError e => { fail move e }
-        RegExpSyntaxError e => { return Compiled { status:0, program:RegExpProgram { bytecode:List<u8>.make() } } }
-        RegExpStackOverflow e => { return Compiled { status:2, program:RegExpProgram { bytecode:List<u8>.make() } } }
+        RegExpSyntaxError _e => { return Compiled { status:0, program:RegExpProgram { bytecode:List<u8>.make() } } }
+        RegExpStackOverflow _e => { return Compiled { status:2, program:RegExpProgram { bytecode:List<u8>.make() } } }
       }
     }
   }
@@ -289,7 +289,7 @@ effect fn execute(code:&[u8],bytes:&[u8],words:&[u16],wide:bool,start:usize,budg
   ! OutOfMemoryError | WriterError ? &mut Allocator | &mut Writer {
   if code.length==0 { return run record(0xfffffffd,&[],0) }
   let mut polls:u32=0
-  let callback=effect fn()->bool ? &mut Allocator { polls=polls+1 return polls>=budget }
+  let callback=effect || -> bool ? &mut Allocator { polls=polls+1 return polls>=budget }
   let result=run Effect.result(executeInput(code,bytes,words,wide,start,move callback))
   match move result {
     Result<RegExpMatch,OutOfMemoryError | RegExpTimeout>.Success { value } => {
@@ -300,7 +300,7 @@ effect fn execute(code:&[u8],bytes:&[u8],words:&[u16],wide:bool,start:usize,budg
     Result<RegExpMatch,OutOfMemoryError | RegExpTimeout>.Failure { error } => {
       match move error {
         OutOfMemoryError e => { fail move e }
-        RegExpTimeout e => { run record(0xfffffffe,&[],polls) }
+        RegExpTimeout _e => { run record(0xfffffffe,&[],polls) }
       }
     }
   }
@@ -754,7 +754,7 @@ def main():
         data = native_data(cases, references)
         literal = 'b"' + ''.join(f'\\x{byte:02x}' for byte in data) + '"'
         (temp / 'src/main.silk').write_text(SILK_SOURCE.replace('FIXTURE_DATA', literal))
-        version = tomllib.loads((ROOT / 'silk.toml').read_text())['package']['silk-version']
+        version = toolchain.release_version()
         (temp / 'silk.toml').write_text(f'[package]\nname="regexp-differential"\nversion="0.0.0"\nsilk-version="{version}"\n')
         accepted = sum(reference.metadata.status == 1 for reference in references)
         vm_cases = sum(len(case.runs) for case, reference in zip(cases, references, strict=True) if reference.bytecode)

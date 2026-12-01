@@ -15,6 +15,20 @@ const oneSided95 = [2.131847, 2.015048, 1.943180, 1.894579, 1.859548, 1.833113,
 const twoSided95 = [2.776445, 2.570582, 2.446912, 2.364624, 2.306004, 2.262157, 2.228139,
   2.200985, 2.178813, 2.160369, 2.144787]
 
+// In each two-pair block, each arm goes first once. An odd final pair draws its
+// first arm independently. This bounds order imbalance even when timings drift.
+export function balancedFirstArms(count, seed) {
+  const first = []
+  let state = seed
+  while (first.length < count) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    const baselineFirst = state < 0x80000000
+    first.push(baselineFirst ? 'baseline' : 'candidate')
+    if (first.length < count) first.push(baselineFirst ? 'candidate' : 'baseline')
+  }
+  return first
+}
+
 export function pairedEstimate(pairs) {
   if (pairs.length < 5 || pairs.length > 15) throw new Error('use 5 to 15 pairs')
   const ratios = pairs.map(({ baseline, candidate }) => {
@@ -60,10 +74,8 @@ function main(args) {
     throw new Error('expected 5 to 15 pairs and an unsigned 32-bit seed')
   const baseline = input(args[0])
   const candidate = input(args[1])
-  let state = seed
-  const pairs = Array.from({ length: n }, () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
-    if (state < 0x80000000) return { first: 'baseline', baseline: sample(baseline), candidate: sample(candidate) }
+  const pairs = balancedFirstArms(n, seed).map(first => {
+    if (first === 'baseline') return { first: 'baseline', baseline: sample(baseline), candidate: sample(candidate) }
     return { first: 'candidate', candidate: sample(candidate), baseline: sample(baseline) }
   })
   console.log(JSON.stringify({ node: process.version, v8: process.versions.v8, zlib: process.versions.zlib, nodeOptions: process.env.NODE_OPTIONS ?? '',

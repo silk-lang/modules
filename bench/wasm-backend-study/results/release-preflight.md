@@ -248,3 +248,25 @@ the point estimate. The identical-input browser, runtime and build controls exce
 their precision bounds. These measurements leave Stage 0B open. No candidate
 performance trials or holdout timings were collected in this calibration.
 [Raw paired samples, engine flags, build edits and intervals](vm-calibration.json)
+
+### Counterbalanced browser and build controls
+
+The original random order put one arm first in 11 of 15 browser pairs and in
+seven of nine cold-build pairs. A separate control balanced adjacent pairs for
+each scenario, keeping the artifacts, CPU, estimators, seed and sample counts
+fixed. Both sets of observations are retained in the raw report.
+
+| Scenario | Pairs | Time ratio | Relative 95% half-width | Precision limit |
+| --- | ---: | ---: | ---: | ---: |
+| Browser cold compile | 15 | 1.034 | 7.41% | 2.0% |
+| CRDT cold build | 9 | 0.993 | 5.79% | 2.0% |
+| CRDT live leaf edit | 9 | 0.998 | 1.49% | 2.0% |
+| CRDT live library edit | 9 | 0.998 | 1.20% | 2.0% |
+| CRDT comment-only edit | 9 | 0.995 | 6.79% | 2.0% |
+
+The leaf and library controls met their precision limits in this run. No-op
+builds averaged 50.56 ms and 47.42 ms. The browser and build runs recorded
+zero cgroup CPU-throttle events. Linux reported 0 seconds of CPU 2 steal
+during the browser run and 3.31 seconds during the build run. These guest
+counters cover each entire run and cannot identify what delayed a given pair.
+[Both control runs and counter deltas](vm-calibration.json)

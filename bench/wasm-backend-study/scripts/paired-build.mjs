@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { pairedEstimate } from './browser-compile.mjs'
+import { balancedFirstArms, pairedEstimate } from './browser-compile.mjs'
 
 function run(cmd, args, cwd, env) {
   const result = spawnSync(cmd, args, { cwd, env, encoding: 'utf8', maxBuffer: 64 << 20 })
@@ -62,7 +62,8 @@ function main([path, count, seedArg]) {
   const commit = run('git', ['rev-parse', '--verify', spec.commit + '^{commit}'], repo)
   const scenarios = ['cold', 'noop', 'leaf', 'library', 'comment']
   const results = Object.fromEntries(scenarios.map(key => [key, []]))
-  let state = seed
+  const schedules = Object.fromEntries(scenarios.map((name, index) =>
+    [name, balancedFirstArms(n, seed ^ Math.imul(index, 0x9e3779b9))]))
   const metadata = {}
   for (let i = 0; i < n; i++) {
     const temp = mkdtempSync(join(tmpdir(), 'wasm-release-build-'))
@@ -79,8 +80,7 @@ function main([path, count, seedArg]) {
           sha256: hash(readFileSync(arms[name].compiler)) }
       }
       for (const scenario of scenarios) {
-        state = (Math.imul(state, 1664525) + 1013904223) >>> 0
-        const order = state < 0x80000000 ? ['baseline', 'candidate'] : ['candidate', 'baseline']
+        const order = schedules[scenario][i] === 'baseline' ? ['baseline', 'candidate'] : ['candidate', 'baseline']
         const pair = { first: order[0] }
         const restore = order.map(name => prepare(arms[name], scenario, spec))
         for (const name of order) pair[name] = sample(arms[name], scenario, spec)

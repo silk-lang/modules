@@ -124,7 +124,10 @@ metadata rebuild and pass `--debug false` consistently to all three builds.
 
 The build command accepts 5 to 9 pairs. Each pair uses separate temporary git
 checkouts of one modules commit and fresh compiler caches. Cold, no-op, live
-leaf, live library and comment rebuilds each get a randomized arm order.
+leaf, live library and comment rebuilds each have a separate arm order.
+For browser compilation and each build scenario, the seed selects which arm
+runs first in one pair, then reverses the order in the next pair. An odd
+final pair gets its own draw.
 Specify reachable live replacements that change the emitted Wasm. The command
 checks the hash after each live edit and after rebuilding the restored source.
 The optional `submodules` array lists paths to initialize before timing.

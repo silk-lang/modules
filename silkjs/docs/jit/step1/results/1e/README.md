@@ -36,7 +36,9 @@ sections 3.3 and 3.6, tests in 9; contract section 2.2 with errata 6 to 8.
   survives `collectCells` with exact counts and dies once the hold goes; displaced strings wait
   in the deferred list, a displaced object is queued, both go at the next drain; an immediate
   free (`releaseLeafCandidate`) in held mode queues; out of held mode a last release frees at
-  once. The existing suite is the "held mode off behaves as before" check.
+  once. The existing suite is the "held mode off behaves as before" check. The verification
+  added two (below): a queued cell that gets a count back and loses it inside the drain, and
+  revival from the zero queue's overflow.
 
 ## The audit (contract 2.2)
 
@@ -134,7 +136,8 @@ around something inlined into it, not a guard executing (the guards sit behind c
 paths DeltaBlue runs rarely). The guards together are bounded by the per-benchmark steps above:
 at most 0.08% on any benchmark but DeltaBlue, 0.004% on Splay. The plan's cost for `enqueueZero`
 (a field compare in its room test) does not exist: the rest phase makes the None path of
-`enqueueZero` unchanged.
+`enqueueZero` unchanged. (The verification added one mark test to `enqueueZero`, outside cycle
+removal; it costs nothing measurable, see the verification below.)
 
 ## Decisions, and why
 
@@ -181,3 +184,79 @@ at most 0.08% on any benchmark but DeltaBlue, 0.004% on Splay. The plan's cost f
   for both; the full deferred list (above).
 - Step 3: fresh cells at count 0 and mark 0 meet `releaseWeak`'s emptied-shell test (count-zero
   table).
+
+## Verification (worktree `wt/verify-1e`, from `b934e29`)
+
+An adversarial pass over the diff against the contract (2.2, errata 6 to 8), design 3.3 and 3.6
+and the plan's entry, then the full check rerun on fresh builds with the fix below.
+
+Found and fixed:
+
+- **A queued cell that got a count back was queued twice when it lost the count inside a
+  drain, and destroyed twice.** Held mode lets a dead cell an optimized frame holds wait on the
+  zero queue (mark 1) and then get a count back when the frame stores it. `enqueueHeld`
+  skipped a marked cell at rest, but a drain runs in phase Decrement, and there `enqueueZero`
+  queued without looking at the mark; so did its None branch, which runs inside `collectCells`
+  in held mode (`releasePins` and the like, after the hold, with the queue not yet drained).
+  Case: the frame holds `a`, the heap drops `a` to 0 (queued), the frame stores `a` into `b`
+  (count 1, still queued), `b` dies (queued after `a`). The next reconcile destroys `b` first,
+  `releaseDraining` sees mark 1 and takes the slow path, `a` reaches 0 and goes on the stack a
+  second time; the drain destroys it, then pops the stale entry. A new engine test does exactly
+  this and stopped the test process with "QuickJS invariant violated" in `destroyObject` under
+  `drainZeroFrom`. Nothing in this increment reaches it (no frame is linked before increment
+  3), increment 3's code does: an optimized function that reads a field, clears it, and stores
+  the value into a new object. Fix: `enqueueZero` returns for a marked cell before its None,
+  Held and Decrement branches (the cycle-removal branch already tested the mark), and
+  `enqueueHeld` lost its own copy of the test. Outside held mode no marked cell reaches those
+  branches (`queueIfDead` relies on the same rule: a marked cell is queued already or the
+  collector's), so the test changes nothing there; it costs one byte compare on the paths that
+  queue, none on the immediate free at rest. Design 3.6 had the test in the no-room branch only.
+- **A second test** queues 296 displaced objects (past the 256-entry zero stack, into the
+  arenas' overflow bits), stores the first and the last again, and checks that the drain frees
+  the other 294 and revives both, wherever they waited.
+
+Checked and found sound: the uniqueness guards at the seven sites and their placement after the
+count of 1; every phase test in the engine now that Held is a rest phase (`drainPending`,
+`releaseLastObject`, `releaseLeafCandidate`, `releaseOwnClosure`, `dropFrameClosures`,
+`js_shapes.trade`, `unclaimEmptyArenas`, `tenureMembers`, the heap snapshot's busy test; no jit
+code reads `gcPhase` or its numbering); `collectCells` in held mode (the hold covers trial
+deletion and the weak sweep, `require(zeroQueueEmpty)` holds because the drain revives every
+held queued cell); `revive` and `reviveLinked` keep the double-queue trap outside held mode;
+the Shape exemption (`appendMetadata` renews the version on every add); parked cells (closures,
+await handlers, promises) leave the queue with mark 0, so the new mark test never skips one.
+
+| Check | `b934e29` + fix (release engine and shell built in `wt/verify-1e`) |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 106 passed, 0 failed |
+| `silk test --file src/js_gc_tests.silk` in `engine` | 40 passed (the 8 held-mode tests among them); the new drain test fails without the fix |
+| `scripts/check.py --skip-bench` | all checks passed |
+| `baseline_scripts.py`, release shell | 49 scripts at thresholds 1, 5, 60: all agree |
+| differential, `plain,observed,baseline,baseline-eager,opt,opt-eager`, `--count 1500 --timeout 60`, seeds 7001 to 8500 | 1500 agree, 0 mismatch; 1500 programs optimized and exited in `opt` and `opt-eager` |
+| flavour run `closure,closures,frames,writes,iteration,aliases,hoists` (closure deaths, `dropFrameClosures`, `releaseScope`, for-in parking, plus the implementer's two), 500 programs, seeds 9001 to 9500, same configurations | 500 agree, 0 mismatch |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+| memcheck | no new script; the fix is one compare, covered by the engine tests above |
+
+Interpreter budget, `v8bench.py --instructions` on a quiet host (measure lock and both build
+slots held), engines from `~/bin`: the reference, M0, the increment as merged, and with the fix.
+
+| benchmark | de946cf | M0 (025179d) | c0dbcef | with the fix | fix / de946cf | fix / M0 | fix / c0dbcef |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| richards | 515,948,652 | 514,988,969 | 514,988,852 | 514,988,633 | -0.19% | -0.000% | -0.000% |
+| deltablue | 730,287,014 | 706,451,981 | 707,949,332 | 707,916,971 | -3.06% | +0.207% | -0.005% |
+| crypto | 3,160,090,048 | 3,164,391,516 | 3,165,075,524 | 3,164,704,975 | +0.15% | +0.010% | -0.012% |
+| raytrace | 1,051,718,860 | 1,047,470,053 | 1,048,930,754 | 1,047,701,471 | -0.38% | +0.022% | -0.117% |
+| earley-boyer | 1,072,572,184 | 1,076,018,686 | 1,076,140,856 | 1,075,957,394 | +0.32% | -0.006% | -0.017% |
+| regexp | 1,165,543,994 | 1,167,773,360 | 1,168,100,676 | 1,167,659,862 | +0.18% | -0.010% | -0.038% |
+| splay | 1,080,418,496 | 1,084,411,530 | 1,084,458,046 | 1,084,404,130 | +0.37% | -0.001% | -0.005% |
+| navier-stokes | 1,138,503,328 | 1,140,545,979 | 1,140,546,314 | 1,140,546,002 | +0.18% | +0.000% | -0.000% |
+
+Worst against `de946cf` is still Splay at +0.37%. A first run of the same engines while a build
+and the differential loaded the host read RegExp at +0.415% (`c0dbcef`) and +0.375% (the fix),
+about 2.5M instructions more than the quiet run, with `de946cf` within 10K of it. The likely
+cause is that `drainZeroFrom` reads the clock to decide when a long drain defers its releases
+(`RELEASE_COLD_NANOSECONDS`), so the count can follow host load. Budget runs belong on a quiet
+host, under the measure lock.
+
+Left open: held mode's cost in the JIT configurations (every death reconciles while no frame is
+suspended) was not measured here; G3 measures it from M3 on.

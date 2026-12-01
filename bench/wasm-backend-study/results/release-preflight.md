@@ -270,3 +270,29 @@ zero cgroup CPU-throttle events. Linux reported 0 seconds of CPU 2 steal
 during the browser run and 3.31 seconds during the build run. These guest
 counters cover each entire run and cannot identify what delayed a given pair.
 [Both control runs and counter deltas](vm-calibration.json)
+
+
+### Six-project runtime control
+
+Each arm ran the same seven shipping LLVM modules. Each engine used 15 pairs
+per workload, seed 1729 and CPU 2. The nine short workloads used their
+pilot counts. All other workloads used the registered correctness-matrix
+arguments. All 4,080 measured invocations passed their registered checksum.
+Wasmtime and both
+warmed V8 modes ran three warmup pairs. Tier-up ran a fresh V8 process per
+observation. These are independent suite runs with all projects interleaved.
+
+| Engine | Suite ratio | Two-sided 95% interval | Suite half-width | Projects within ±2.5% | Workloads within ±2.5% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wasmtime | 0.9940 | 0.9881–0.9999 | 0.59% | 5/6 | 15/34 |
+| Optimizing V8 | 0.9985 | 0.9882–1.0079 | 0.99% | 2/6 | 6/34 |
+| Warmed tiering V8 | 1.0078 | 0.9970–1.0184 | 1.06% | 2/6 | 3/34 |
+| Tier-up V8 | 1.0115 | 0.9928–1.0279 | 1.73% | 3/6 | 5/34 |
+
+The suite limit requires both a relative half-width of at most 1% and
+a point estimate within 1% of unity. Fresh-process tier-up met its separate
+2.5% half-width limit in aggregate, with five of 34 workloads inside that limit.
+The release campaign also requires
+precision within individual projects and workloads. Those limits and the
+browser and cold-build limits still prevent a Stage 1 candidate comparison.
+[Arguments, module hashes, raw pairs and estimates](vm-suite-calibration.json)

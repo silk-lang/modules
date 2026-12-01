@@ -157,7 +157,8 @@ then the light check rerun on builds of `dc80595` and again with the fixes below
 
 After merging M3a (`a3120ea`) the light check passed again on a fresh release shell: `silk
 check` clean in all four, `silk test --no-cache` 102 passed, the baseline scripts agree, and the
-differential over the six configurations agrees on seeds 1 to 500.
+differential over the six configurations agrees on seeds 1 to 500. After merging M1L
+(`094b721`) as well, the same again: `silk test --no-cache` 106 passed, the rest unchanged.
 
 No engine file changed, so neither the interpreter budget nor the struct ledger applies.
 

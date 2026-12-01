@@ -87,13 +87,13 @@ only through a `retain` copy, so its output is unchanged on everything checked b
 
 ## Checks (light, plan section 2)
 
-On `wt/laneB` after merging M0 (`1d6cd65`) into it, 4 cores, two build slots; the release shell
+On `wt/laneB` after merging M0 (`1d6cd65`, then its verification `ab794e3`) into it, 4 cores, two build slots; the release shell
 built with `silk task release`, the reference engine `~/bin/engine-025179d` (M0's).
 
 | Check | Result |
 | --- | --- |
 | `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` (`embed-smoke` is part of the light check, defaults item 8) | clean, no warnings |
-| `silk test --timeout 900` in `jit` | 95 passed, 0 failed (11 of them new here) |
+| `silk test --timeout 900` in `jit` | 99 passed, 0 failed (11 of them new here) |
 | `baseline_scripts.py` on the release shell | 49 scripts at thresholds 1, 5, 60: all agree |
 | differential, 500 programs, every configuration that exists after M0 (`plain`, `observed`, `baseline`, `baseline-eager`, `opt`, `opt-eager`) | agree 500, mismatch 0; 500 programs optimized in `opt` and `opt-eager` |
 
@@ -111,8 +111,9 @@ Beyond the light check, because nothing in the runtime runs the uncounted pipeli
   `pipelineUncounted` and the verifier on every function the optimizer compiled, with inlining,
   site shapes and the sites earlier code left at): the eight `x20-<bench>.js` at
   `--jit-opt=2 --jit-threshold=1` on a dev shell, zero verifier failures and all print `done`,
-  before and after the merge. The hook over differential programs at
-  `--jit-opt=2 --jit-threshold=1`: UEXP. Its first runs found the two shared-pass bugs above
+  before and after the merge. The hook over 300 differential programs (seeds
+  1001 on) at `--jit-opt=2 --jit-threshold=1` after the merge: agree 300, no verifier failure (a
+  pre-merge run from seed 1 had found none when it was stopped for the merge). Its first runs found the two shared-pass bugs above
   and the multi-latch guard case (decision 5); the hook is not in the tree.
 
 No engine file changed, so neither the interpreter budget nor the struct ledger applies.

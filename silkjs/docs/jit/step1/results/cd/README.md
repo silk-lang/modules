@@ -261,3 +261,119 @@ its fast-path test is the interpreter's). `BaselineEnv` (the jit's) gains `inval
 - **F2 (lane B):** registers its holders through the same table and hook: `LINK_HOLDER` (a new
   kind), `shapes.noteShapeChange` calls `js_gc.watchEnded` when a holder's watch ends, and the
   holder test leaves `x64_opt`'s known reads.
+
+## Verification
+
+1 December 2026, a separate worktree (`wt/verify-cd`) at `934fb45` (the branch with MCD and M5a),
+fresh one-unit release builds of the shell and the engine and a dev build of the shell.
+
+**Read against the contract, the design and the plan.** CD owns the dependency table and its
+invalidation, the engine's write path and watch bit, and `ssa_consts`; they are there. The
+post-call test is an SSA guard rather than a test in `x64_safepoints.silk`, which the plan allows
+("or an equivalent"). Every write of a global binding's cell outside the fast paths goes through
+`js_var_refs.store`: the remaining `replace` callers write argument, closure and module cells, or
+a fresh cell before any code can name it. Every helper that writes a binding (`writeVariable` of
+baseline and optimized code, the interpreter's `storeInitialized`) tests `storesSlowly`. The
+guard placement was checked by hand: a folded read moves its own exit to its test, a test before
+an anchor takes a copy of that anchor's exit, and nothing with a visible effect and no exit sits
+between a call and such a test. `ssa_calls.steppable` is now the one list both the slot backend's
+steps and the guard placement read.
+
+**The bug found, and fixed (`867d59b`).** The dependency table named the dependent function's
+FunctionBytecode cell by address, and `jitWatchEnded` read the cell (`.baseline`, then
+`countFrom`) when the binding changed, but nothing kept the cell alive. A function made by
+`new Function` or `eval`, optimized with a global taken for a constant, can die before the global
+changes; the invalidation then reads freed memory, and once other functions take that memory it
+reads a baseline index of 0 and `js_baseline.relink` traps (SIGILL on the release shell, the
+dev shell stops at the same line). The engine's own allocator keeps the freed cell from
+valgrind, so memcheck alone does not see it. Fix: `compileOptimized` keeps the function's cell
+(`js_compiled_inline.keep`, until the runtime goes) before it places code that has a dependency,
+as it keeps inline targets, and refuses the compile when no room is left. Decision: keep rather
+than add an engine hook for the death of a function with baseline code; the baseline table never
+reuses a function's slot either, dependent codes are at most 4,096 per runtime, and the hook would
+be an engine path on every function freed. No engine file changed. New script `t74.js` (forty
+functions from `new Function`, dropped while unused functions take their memory, then the global
+changes) traps at every threshold and stress mode on the merged shell and agrees after.
+
+**Targeted generators** (`scratchpad/step1/verify-cd/gen`, not kept), each program run on the
+interpreter and at `--jit-opt=20 --jit-threshold=20`, `--jit-opt=2 --jit-threshold=1` (plain,
+`--jit-opt-stress=1`, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint`) and
+`--jit-opt=5 --jit-threshold=3`:
+
+| Generator, programs | shell | dependent codes / invalidated | wrong |
+| --- | --- | ---: | ---: |
+| `gendeps` (an inlined method folds an Int global; once the driver is hot, 19 kinds of write, `K++` to `with`, `eval`, `defineProperty` as data, read-only or accessor, reached through 20 ways of running the program's code: calls, getters, setters, `valueOf`, `toString`, `==`, `<`, `Symbol.hasInstance`, Proxy traps, array element accessors, a `length` getter, `forEach`, `sort`, a JSON reviver, a template, spread, `new`; six driver shapes, the join-only one among them, and recursion), 1,000 | merged (`934fb45`) | 7,917 / 6,563 | 0 |
+| the same, 600 more | fixed | 4,644 / 3,868 | 0 |
+| `genchurn` (dependent code in functions made by `new Function`, direct and indirect `eval`, dropped, with junk functions taking the memory, globals changed before and after), 40 | merged | 2,176 / 2,160 | 25 (all the trap above) |
+| `genchurn`, 400 | fixed | 50,039 / 49,705 | 0 |
+
+A program that makes 5,000 such functions fills the baseline table (2,047 optimized, 2,046
+dependent codes, all invalidated) and prints what the interpreter prints.
+
+**Checks on the fixed tree.**
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings (`engine` was killed for memory twice while my differential ran beside it, and passed alone) |
+| `silk test --timeout 900` in `jit` | 122 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 56 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| differential, eight configurations, 1,500 programs, seeds 70001 to 71500, timeout 60 | 1,500 agree (`opt`: 199 dependent codes, 90 invalidated) |
+| flavour `constglobals`, 500, seeds 80001 to 80500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree (`opt`: 3,476 dependent codes, 1,502 invalidated) |
+| flavours `globals,writes,closures`, 500, seeds 81001 to 81500, the same five | 500 agree (no dependent code: these flavours read globals in the function's own code, which is not folded) |
+| memcheck, dev shell, `--jit-opt=2 --jit-threshold=1`, plain and both stress modes: `t74.js`, `t52.js`, and the dying-function program without the junk | 0 errors in 9 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+
+**The headline, measured again.** Callgrind of `x20-richards.js` with `--jit-dump` on the
+shells the note names (`14e650d` and `d471964`), `breakdown.py` and `opclass.py --iters 3830889
+--region 8`: optimized code 1,429,005,815 to 1,385,994,232 and the schedule loop 333.64 to
+323.33 instructions an iteration, the note's numbers to the instruction. Whole runs
+1,756,270,931 and 1,712,530,209 (the note: 1,756,268,760 and 1,712,537,167, run-to-run
+compile differences).
+
+**G3.** Whole-process callgrind of the x20 runs (`--jit-stats`, no `--jit-dump`). Absolute counts
+on this host today are higher than the recorded M0 counts for every shell (Splay: M0's own shell
+`025179d` 1,810.6M against the recorded 1,773.5M, MCD's `d471964` 1,811.9M against its recorded
+1,772.8M), so M0's shell was run again beside the fixed shell under the same conditions:
+
+| benchmark | M0 (`025179d`), today | fixed (`867d59b`) | change |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,123,046 | 1,673,836,297 | -6.96% |
+| deltablue | 6,731,003,617 | 5,537,469,725 | -17.73% |
+| crypto | 25,287,129,405 | 25,163,168,398 | -0.49% |
+| raytrace | 21,110,204,022 | 21,105,307,420 | -0.02% |
+| earley-boyer | 19,389,712,468 | 19,461,761,374 | +0.37% |
+| regexp | 15,625,681,674 | 15,956,462,212 | +2.12% |
+| splay | 1,810,608,967 | 1,812,621,441 | +0.11% |
+| navier-stokes | 14,052,903,969 | 14,055,352,234 | +0.02% |
+
+No reading is above 5%; the changes are those M5a records (RegExp's is the G2 probe's). The fix
+moves nothing: Splay 1,812,621,118 before it and 1,812,621,503 after.
+
+Functions on each backend (`--jit-stats`, the same runs; this includes M5a), optimized-register /
+optimized-slots, dependent codes / invalidated: richards 2 / 12, 5 / 0; deltablue 18 / 93, 0 / 0;
+crypto 1 / 156, 77 / 0; raytrace 8 / 127, 1 / 1; earley-boyer 4 / 30, 0 / 0; regexp 0 / 8,
+0 / 0; splay 2 / 42, 0 / 0; navier-stokes 0 / 3, 0 / 0.
+
+**Interpreter budget.** `SILKJS_PREPARSE_THREADS=0 python3 scripts/v8bench.py --instructions`
+with the measure lock and both build slots held: the reference, MCD's engine (`d471964`, the
+note's) and the engine built here from the branch head (`934fb45`, MCD and M5a; the fix changes
+no engine file).
+
+| benchmark | de946cf | MCD d471964 | head 934fb45 | MCD / de946cf | head / de946cf |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 515,948,652 | 514,989,781 | 514,989,903 | -0.19% | -0.19% |
+| deltablue | 730,286,973 | 707,918,062 | 707,918,000 | -3.06% | -3.06% |
+| crypto | 3,160,846,030 | 3,164,954,835 | 3,165,028,008 | +0.13% | +0.13% |
+| raytrace | 1,051,718,860 | 1,047,702,452 | 1,048,015,539 | -0.38% | -0.35% |
+| earley-boyer | 1,072,572,257 | 1,075,959,610 | 1,075,959,586 | +0.32% | +0.32% |
+| regexp | 1,165,543,990 | 1,167,661,159 | 1,167,687,307 | +0.18% | +0.18% |
+| splay | 1,080,418,477 | 1,084,404,885 | 1,084,404,885 | +0.37% | +0.37% |
+| navier-stokes | 1,138,503,377 | 1,140,547,168 | 1,140,547,374 | +0.18% | +0.18% |
+
+Every benchmark is within 0.5%; the worst is Splay +0.37%, as the note says, and MCD's engine
+reads the note's counts to within 0.03% (RayTrace, which varies run to run).
+
+**What the verification did not change.** The handovers above stand (the 0.62 tests an
+iteration at the dispatch join for 5b, the `equals` tag test for 5a, F2's holders). Decision 3
+says nothing has to happen when a watched cell dies, which holds for the cells; it did not hold
+for the function that took the dependency, which the fix keeps.

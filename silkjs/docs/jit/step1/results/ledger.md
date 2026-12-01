@@ -1,0 +1,29 @@
+# Struct ledger
+
+New fields in `CompiledTable`, `RuntimeState`, `BaselineFrame` and `FunctionBytecode` (contract 7:
+audited together against the 0.5% interpreter budget, cumulative over the plan, with no per-step
+drift). One row per field, appended at each engine merge; the budget column is the worst
+benchmark of the cumulative budget against `de946cf` (`../plan.md`, section 2) on the merging
+engine. `CompiledTable` sits inside `RuntimeState` (`RuntimeState.compiled`), so its bytes count
+twice in no total: they are `RuntimeState`'s.
+
+Increment 0 (M0) only removed fields: `FunctionBytecode.compiled` (u32) and eight `CompiledTable`
+fields (`entries`, `count`, `activations`, `activationWords`, `activationTop`, `nativeDepth`,
+`loopPc`, `handedOff`), `results/0/README.md`.
+
+| Merge | Struct | Field | Type | Bytes | Read on the interpreter's path | Budget, worst against `de946cf` |
+| --- | --- | --- | --- | ---: | --- | --- |
+| M1E | `CompiledTable` | `safepoints` | `usize` | 8 | by six of the seven uniqueness guards (the seventh is a phase test), each after a count of 1 is seen (`js_gc.framesSuspended`) | Splay +0.37% (M0: +0.37%); every benchmark within 0.5%, `1e/README.md` |
+| M1E | `CompiledTable` | `heldScan` | `?*const u8` | 8 | no | |
+| M1E | `CompiledTable` | `deferred` | `?*mut ValueBits` | 8 | no | |
+| M1E | `CompiledTable` | `deferredCapacity` | `usize` | 8 | no | |
+| M1E | `CompiledTable` | `deferredCount` | `usize` | 8 | no | |
+| M1E | `CompiledTable` | `reconciling` | `bool` | 1 (8 with padding) | no | |
+| M1E | `BaselineFrame` | `site` | `usize` | 8 | no (baseline code never writes it) | |
+| M1E | `BaselineFrame` | `link` | `usize` | 8 | no | |
+
+M1E totals: `RuntimeState` +48 bytes (all in `CompiledTable`), `BaselineFrame` +16 bytes (a
+baseline frame's record, `recordBytes`, grows by 16), `FunctionBytecode` unchanged.
+`BaselineLayout` (a compiler's view, not engine state) gains `site`, `link` and `safepoints`. No
+`RuntimeState` field of its own: the plan's `zeroStackRoom`, `heldCells` and `deferredReleases`
+became a `GcPhase` value, a second scan and lent storage (`1e/README.md`, decisions).

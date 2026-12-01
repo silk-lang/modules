@@ -97,3 +97,37 @@ stopped in single-file compilation at line 10 of the driver with
 artifacts import only `wasi_snapshot_preview1`. The freestanding driver also
 passed a package-mode type check on `wasm32-unknown-unknown`.
 The freestanding object build remains open.
+
+## Follow-up correctness checks
+
+The compiler branch includes the counted-loop fix, a fix for repeated exit edges
+in SSA unrolling (`f787dff69`), and a MIR verifier fix for shared borrows of
+zero-length arrays (`ac2e553f3`). A small corpus case returning an empty
+slice of owned elements failed with the original verifier and returned its
+expected exit code of 42 with the fix.
+
+| Restyle build at `ac2e553f3` | Wasmtime | Optimizing V8 |
+| --- | --- | --- |
+| Cold release direct, debug information off | Seven comparisons, zero differences | Seven comparisons, zero differences |
+| Cold release direct, debug information on, `SILK_VERIFY_MIR=1` | Seven comparisons, zero differences | Seven comparisons, zero differences |
+
+The original module-path failure did not recur in two traced builds at
+`b0340b3e0` or in the uninstrumented release build above. Its cause is still
+unconfirmed. The compiler's focused tests passed 68 SSA pass cases, 9 x86
+emitter cases and 18 AArch64 emitter cases.
+
+The freestanding SilkJS script now resolves the engine dependency with the
+package's object task and links its existing WASI C host. The pinned LLVM build
+produced a command that read the existing macro files and printed 75025 for
+`fib.js` and 27300000 for `closures.js` on both engines. Direct WebAssembly
+object emission for this C link remains a separate Stage 3 requirement.
+
+The CRDT driver accepts `--iterations COUNT WORKLOAD [SIZE]` for `type`,
+`remote`, `checkout`, `textAt`, `spans` and `save+load`. With two iterations
+at size 20000 the checksums were 40002, 40002, 1019334, 1019334, 132600 and
+40002 on both engines and backends. The font-parse driver accepts a trailing
+positive iteration count. The tracked font produced a `cmap` checksum of
+124967 for one iteration and 15995776 for 128 on optimizing V8 with both
+backends. Both drivers separate the checksum on stdout from `compute_ns` on
+stderr. These runs check workload scaling and correctness. Release performance
+calibration still requires a dedicated host.

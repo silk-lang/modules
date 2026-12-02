@@ -1,0 +1,379 @@
+//! Scoped affine-subset 3D PBR extrusion from recorded SVG `DisplayList` commands.
+//!
+//! Supports affine `FillPath` (`Nonzero` / `EvenOdd`), `StrokePath` (solid or dashed, source-space
+//! stroked then affine-transformed), affine `Embedded` sub-documents, and normal `PushLayer`/`PopLayer`.
+//! Rejects filters, clip paths, masks, non-Normal blend modes, projective transforms, non-scaling
+//! strokes, raster images, and deep embedding recursion with explicit `UnsupportedSvgFeature` errors
+//! (or optional fallback to a 3D plane slab with viewport-aligned UVs).
+import gfx_motion.extrude_text { ExtrudeConfig, ExtrudedMeshData }
+import gfx_motion.planar_tess {
+  ExtrudeUvMode,
+  FillRule2D,
+  PlanarContour,
+  PlanarPoint,
+  extrudePlanarMesh,
+  planarizeContours,
+  planarizePath,
+}
+import host { HostAssetStore, SvgHost, SvgHostError, SvgSecurityMode }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u32
+import silk.num.usize
+import svg_core.mapping { Mapping }
+import svg_core.scene { BlendMode, Command, DisplayList, FillRule, LineCap, LineJoin, RenderError }
+import svg_core.vector_path
+import vector.geometry { Affine }
+import vector.geometry_error { GeometryError }
+import vector.path { Path as VectorPath }
+import vector.stroke {
+  CAP_BUTT,
+  CAP_ROUND,
+  CAP_SQUARE,
+  JOIN_ARCS,
+  JOIN_BEVEL,
+  JOIN_MITER,
+  JOIN_MITER_CLIP,
+  JOIN_ROUND,
+  Stroke as VecStroke,
+  Stroker,
+}
+
+const MAX_SVG_EXTRUDE_DEPTH: u32 = 16
+
+/// SVG feature outside the scoped affine extrusion subset.
+pub enum UnsupportedSvgFeature {
+  Filter,
+  ClipPath,
+  Mask,
+  BlendMode,
+  ProjectiveTransform,
+  NonScalingStroke,
+  RasterImage,
+  RecursionLimit,
+}
+
+/// Canonical kebab-case feature name surfaced to callers and TypeScript errors.
+pub fn unsupportedFeatureName(feature: UnsupportedSvgFeature) -> string<'static> {
+  return match feature {
+    UnsupportedSvgFeature.Filter => "filter"
+    UnsupportedSvgFeature.ClipPath => "clip-path"
+    UnsupportedSvgFeature.Mask => "mask"
+    UnsupportedSvgFeature.BlendMode => "blend-mode"
+    UnsupportedSvgFeature.ProjectiveTransform => "projective-transform"
+    UnsupportedSvgFeature.NonScalingStroke => "non-scaling-stroke"
+    UnsupportedSvgFeature.RasterImage => "raster-image"
+    UnsupportedSvgFeature.RecursionLimit => "recursion-limit"
+  }
+}
+
+/// Typed error union for scoped SVG 3D extrusion.
+pub union SvgExtrudeError {
+  Host { pub inner: SvgHostError },
+  UnsupportedFeature { pub feature: UnsupportedSvgFeature },
+  EmptyGeometry,
+}
+
+/// Extruded 3D PBR mesh from SVG plus fallback telemetry.
+pub struct SvgExtrudeResult {
+  pub mesh: ExtrudedMeshData,
+  pub fellBackToPlane: bool,
+  pub unsupportedFeature: Option<UnsupportedSvgFeature>,
+}
+
+fn toFillRule2D(r: FillRule) -> FillRule2D {
+  return match r {
+    FillRule.Nonzero => FillRule2D.NonZero
+    FillRule.EvenOdd => FillRule2D.EvenOdd
+  }
+}
+
+fn toVecCap(c: LineCap) -> u8 {
+  return match c {
+    LineCap.Butt => CAP_BUTT
+    LineCap.Round => CAP_ROUND
+    LineCap.Square => CAP_SQUARE
+  }
+}
+
+fn toVecJoin(j: LineJoin) -> u8 {
+  return match j {
+    LineJoin.Miter => JOIN_MITER
+    LineJoin.MiterClip => JOIN_MITER_CLIP
+    LineJoin.Round => JOIN_ROUND
+    LineJoin.Bevel => JOIN_BEVEL
+    LineJoin.Arcs => JOIN_ARCS
+  }
+}
+
+effect fn liftHostErr(e: SvgHostError) -> never ! SvgExtrudeError {
+  fail SvgExtrudeError.Host { inner: move e }
+}
+
+effect fn liftRenderErr(e: RenderError) -> never ! SvgExtrudeError {
+  fail SvgExtrudeError.Host { inner: SvgHostError.Render { inner: move e } }
+}
+
+effect fn liftGeomErr(e: GeometryError) -> never ! SvgExtrudeError {
+  drop e
+  fail SvgExtrudeError.Host { inner: SvgHostError.Render { inner: RenderError.InvalidGeometry } }
+}
+
+effect fn requireAffine(m: Mapping) -> Affine ! SvgExtrudeError {
+  return match m {
+    Mapping.Affine { value } => value
+    Mapping.Projective { .. } => {
+      fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.ProjectiveTransform }
+    }
+  }
+}
+
+effect fn collectDisplayListContours(
+  list: &DisplayList,
+  parentAffine: &Affine,
+  scale: f64,
+  tol: f64,
+  depth: u32,
+  outContours: &mut List<PlanarContour>,
+) -> () ! SvgExtrudeError | OutOfMemoryError ? &mut Allocator {
+  let cmds = list.commands.asSlice()
+  let paths = list.paths.asSlice()
+  let dashes = list.dashes.asSlice()
+  let embedded = list.embedded.asSlice()
+
+  let mut ci: usize = 0
+  while ci < cmds.length {
+    match &cmds[ci] {
+      Command.FillPath { path, transform, clip, rule, .. } => {
+        if clip.isSome() {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.ClipPath }
+        }
+        let local = run requireAffine(transform)
+        let fullAffine = parentAffine.* * local
+        let vecPath = move run Effect.catch<RenderError>(
+          vector_path.convert(&paths[path]),
+          liftRenderErr,
+        )
+        let planar = move run planarizePath(&vecPath, &fullAffine, scale, true, toFillRule2D(rule), tol)
+        let bSlice = planar.boundaryContours.asSlice()
+        let mut bi: usize = 0
+        while bi < bSlice.length {
+          let mut copied = List<PlanarPoint>.make()
+          run copied.appendSlice(bSlice[bi].pts.asSlice())
+          run outContours.append(PlanarContour { pts: move copied, isHole: bSlice[bi].isHole })
+          bi = bi + 1
+        }
+      }
+      Command.StrokePath { path, transform, strokeSpace, clip, stroke, .. } => {
+        if clip.isSome() {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.ClipPath }
+        }
+        if strokeSpace.isSome() {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.NonScalingStroke }
+        }
+        let local = run requireAffine(transform)
+        let fullAffine = parentAffine.* * local
+        let vecPath = move run Effect.catch<RenderError>(
+          vector_path.convert(&paths[path]),
+          liftRenderErr,
+        )
+        let mut vs = VecStroke.make(stroke.width)
+        vs.cap = toVecCap(stroke.cap)
+        vs.join = toVecJoin(stroke.join)
+        vs.miterLimit = stroke.miterLimit
+        vs.dashOffset = stroke.dashOffset
+        if stroke.dashIndex < dashes.length {
+          let dArr = dashes[stroke.dashIndex].asSlice()
+          if dArr.length > 0 {
+            run vs.setDashes(dArr)
+          }
+        }
+        let mut stroker = Stroker.make()
+        let mut strokedPath = VectorPath.make()
+        run Effect.catch<GeometryError>(
+          stroker.stroke(&vecPath, &vs, &fullAffine, tol, &mut strokedPath),
+          liftGeomErr,
+        )
+        let planar = move run planarizePath(&strokedPath, &fullAffine, scale, true, FillRule2D.NonZero, tol)
+        let bSlice = planar.boundaryContours.asSlice()
+        let mut bi: usize = 0
+        while bi < bSlice.length {
+          let mut copied = List<PlanarPoint>.make()
+          run copied.appendSlice(bSlice[bi].pts.asSlice())
+          run outContours.append(PlanarContour { pts: move copied, isHole: bSlice[bi].isHole })
+          bi = bi + 1
+        }
+      }
+      Command.Embedded { image, transform, clip } => {
+        if clip.isSome() {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.ClipPath }
+        }
+        let local = run requireAffine(transform)
+        let fullAffine = parentAffine.* * local
+        if depth >= MAX_SVG_EXTRUDE_DEPTH {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.RecursionLimit }
+        }
+        if image < embedded.length {
+          match &embedded[image] {
+            Option<DisplayList>.Some { value: childList } => {
+              run collectDisplayListContours(&childList, &fullAffine, scale, tol, depth + 1, &mut outContours)
+            }
+            Option<DisplayList>.None => {
+              fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.RasterImage }
+            }
+          }
+        } else {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.RasterImage }
+        }
+      }
+      Command.PushLayer { blendMode, .. } => {
+        if blendMode != BlendMode.Normal {
+          fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.BlendMode }
+        }
+      }
+      Command.PopLayer => {}
+      Command.Hit { .. } => {}
+      Command.BeginFilter { .. } => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Filter }
+      }
+      Command.BeginFilterImage => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Filter }
+      }
+      Command.EndFilterImage => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Filter }
+      }
+      Command.EndFilter => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Filter }
+      }
+      Command.ApplyClip { .. } => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.ClipPath }
+      }
+      Command.ApplyMask { .. } => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Mask }
+      }
+      Command.ConvertMask { .. } => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Mask }
+      }
+      Command.CompositeMask { .. } => {
+        fail SvgExtrudeError.UnsupportedFeature { feature: UnsupportedSvgFeature.Mask }
+      }
+    }
+    ci = ci + 1
+  }
+}
+
+effect fn buildFallbackPlaneQuad(
+  vw: f64,
+  vh: f64,
+  scale: f64,
+  config: ExtrudeConfig,
+) -> ExtrudedMeshData ! OutOfMemoryError ? &mut Allocator {
+  let w = vw * scale
+  let h = vh * scale
+  let mut rectPts = List<PlanarPoint>.make()
+  run rectPts.append(PlanarPoint { x: 0.0, y: -h })
+  run rectPts.append(PlanarPoint { x: w, y: -h })
+  run rectPts.append(PlanarPoint { x: w, y: 0.0 })
+  run rectPts.append(PlanarPoint { x: 0.0, y: 0.0 })
+  let mut listC = List<PlanarContour>.make()
+  run listC.append(PlanarContour { pts: move rectPts, isHole: false })
+  let planar = move run planarizeContours(listC.asSlice(), FillRule2D.NonZero)
+  let uvMode = ExtrudeUvMode.ViewportMapped {
+    originX: 0.0,
+    originY: -h,
+    width: w,
+    height: h,
+    flipY: true,
+  }
+  return move run extrudePlanarMesh(&planar, config, uvMode, true)
+}
+
+/// Parses `markup` to a `DisplayList` and extrudes its supported affine vector subset into a
+/// centered 3D PBR mesh with WebGPU viewport-aligned front/back cap UVs (`(0..1, 0..1)`).
+pub effect fn extrudeSvgToPbrMesh(
+  svgHost: &mut SvgHost,
+  markup: &[u8],
+  mode: SvgSecurityMode,
+  width: u32,
+  height: u32,
+  fontEpoch: u64,
+  fontSources: &[Bytes],
+  assets: &HostAssetStore,
+  config: ExtrudeConfig,
+  fallbackPlane: bool,
+) -> SvgExtrudeResult ! SvgExtrudeError | OutOfMemoryError ? &mut Allocator {
+  let list = move run Effect.catch<SvgHostError>(
+    svgHost.parseAndRecordDisplayList(markup, mode, width, height, fontEpoch, fontSources, assets),
+    liftHostErr,
+  )
+  let scale = if config.scale > 0.0 && f32.isFinite(config.scale) {
+    f32.toF64(config.scale)
+  } else {
+    1.0
+  }
+  let tol = if config.curveTolerance > 1e-4 { config.curveTolerance } else { 0.25 }
+  let vw = u32.toF64(if list.width > 0 { list.width } else { width })
+  let vh = u32.toF64(if list.height > 0 { list.height } else { height })
+
+  let id = Affine.identity()
+  let mut collected = List<PlanarContour>.make()
+  let collectRes = move run Effect.result(
+    collectDisplayListContours(&list, &id, scale, tol, 0, &mut collected),
+  )
+  match move collectRes {
+    Result<(), SvgExtrudeError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), SvgExtrudeError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        SvgExtrudeError se => {
+          match move se {
+            SvgExtrudeError.UnsupportedFeature { feature } => {
+              if fallbackPlane {
+                let planeMesh = move run buildFallbackPlaneQuad(vw, vh, scale, config)
+                return SvgExtrudeResult {
+                  mesh: move planeMesh,
+                  fellBackToPlane: true,
+                  unsupportedFeature: Option<UnsupportedSvgFeature>.some(feature),
+                }
+              }
+              fail SvgExtrudeError.UnsupportedFeature { feature: feature }
+            }
+            SvgExtrudeError.Host { inner } => {
+              fail SvgExtrudeError.Host { inner: move inner }
+            }
+            SvgExtrudeError.EmptyGeometry => {
+              fail SvgExtrudeError.EmptyGeometry
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if collected.length() == 0 {
+    fail SvgExtrudeError.EmptyGeometry
+  }
+  let unified = move run planarizeContours(collected.asSlice(), FillRule2D.NonZero)
+  if unified.triangles.length() == 0 {
+    fail SvgExtrudeError.EmptyGeometry
+  }
+  let uvMode = ExtrudeUvMode.ViewportMapped {
+    originX: 0.0,
+    originY: -vh * scale,
+    width: vw * scale,
+    height: vh * scale,
+    flipY: true,
+  }
+  let mesh = move run extrudePlanarMesh(&unified, config, uvMode, true)
+  return SvgExtrudeResult {
+    mesh: move mesh,
+    fellBackToPlane: false,
+    unsupportedFeature: Option<UnsupportedSvgFeature>.none(),
+  }
+}

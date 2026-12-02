@@ -15,8 +15,15 @@ import {
   PrismOrbBuilder,
   SceneBuilder,
   Silk3dBuilder,
+  Svg3dBuilder,
+  SvgBuilder,
+  Text2dBuilder,
   Text3dBuilder,
   textParents,
+  UiOverlayBuilder,
+  UiPlaneBuilder,
+  VectorPathBuilder,
+  Viewport3dBuilder,
   vocabSpec,
 } from './internal/builders.ts'
 
@@ -33,7 +40,14 @@ export {
   SceneBuilder,
   Silk3dBuilder,
   Silk3dContainerBuilder,
+  Svg3dBuilder,
+  SvgBuilder,
+  Text2dBuilder,
   Text3dBuilder,
+  UiOverlayBuilder,
+  UiPlaneBuilder,
+  VectorPathBuilder,
+  Viewport3dBuilder,
 } from './internal/builders.ts'
 export type { Pointer3dPayload, Pointer3dPayload as PointerPayload } from './PointerGesture.ts'
 
@@ -143,6 +157,13 @@ export interface Tags<Msg> {
   readonly mesh: MeshBuilder<Msg>
   readonly instances: InstancesBuilder<Msg>
   readonly text3d: Text3dBuilder<Msg>
+  readonly text2d: Text2dBuilder<Msg>
+  readonly svg: SvgBuilder<Msg>
+  readonly svg3d: Svg3dBuilder<Msg>
+  readonly uiOverlay: View.Shorthand<UiOverlayBuilder<Msg>>
+  readonly uiPlane: View.Shorthand<UiPlaneBuilder<Msg>>
+  readonly viewport3d: Viewport3dBuilder<Msg>
+  readonly vectorPath: VectorPathBuilder<Msg>
   readonly prismOrb: PrismOrbBuilder<Msg>
   readonly camera: CameraBuilder<Msg>
   readonly directionalLight: DirectionalLightBuilder<Msg>
@@ -164,6 +185,13 @@ export const tags: Readonly<Record<string, View.ElementBuilder<any, any, any, an
   mesh: new MeshBuilder('mesh'),
   instances: new InstancesBuilder('instances'),
   text3d: new Text3dBuilder('text3d'),
+  text2d: new Text2dBuilder('text2d'),
+  svg: new SvgBuilder('svg'),
+  svg3d: new Svg3dBuilder('svg3d'),
+  uiOverlay: View.shorthand(new UiOverlayBuilder('uiOverlay')),
+  uiPlane: View.shorthand(new UiPlaneBuilder('uiPlane')),
+  viewport3d: new Viewport3dBuilder('viewport3d'),
+  vectorPath: new VectorPathBuilder('vectorPath'),
   prismOrb: new PrismOrbBuilder('prismOrb'),
   camera: new CameraBuilder('camera'),
   directionalLight: new DirectionalLightBuilder('directionalLight'),
@@ -188,6 +216,13 @@ const makeStaticTags = <Msg>(): Tags<Msg> => ({
   mesh: new MeshBuilder<Msg>('mesh'),
   instances: new InstancesBuilder<Msg>('instances'),
   text3d: new Text3dBuilder<Msg>('text3d'),
+  text2d: new Text2dBuilder<Msg>('text2d'),
+  svg: new SvgBuilder<Msg>('svg'),
+  svg3d: new Svg3dBuilder<Msg>('svg3d'),
+  uiOverlay: View.shorthand(new UiOverlayBuilder<Msg>('uiOverlay')),
+  uiPlane: View.shorthand(new UiPlaneBuilder<Msg>('uiPlane')),
+  viewport3d: new Viewport3dBuilder<Msg>('viewport3d'),
+  vectorPath: new VectorPathBuilder<Msg>('vectorPath'),
   prismOrb: new PrismOrbBuilder<Msg>('prismOrb'),
   camera: new CameraBuilder<Msg>('camera'),
   directionalLight: new DirectionalLightBuilder<Msg>('directionalLight'),

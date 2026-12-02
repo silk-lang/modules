@@ -5,6 +5,7 @@ import * as Ray from '../../core/Ray.ts'
 import * as Transform from '../../core/Transform.ts'
 import * as Vec3 from '../../core/Vec3.ts'
 import type { Silk3dNode } from '../SceneTree.ts'
+import { isShapedText3dProps, type ManagedMeshEntry } from './managedResources.ts'
 
 export interface PickHit {
   readonly node: Silk3dNode
@@ -21,6 +22,7 @@ export interface RaycastContext {
   readonly hasPointerBinding: (node: Silk3dNode) => boolean
   readonly textNodeSlots: ReadonlyMap<Silk3dNode, number>
   readonly textMetricsBySlot: ReadonlyMap<number, SceneFrame.TextMeshMetrics>
+  readonly managedMeshes?: ReadonlyMap<Silk3dNode, ManagedMeshEntry> | undefined
 }
 
 export interface PickCandidate {
@@ -99,16 +101,36 @@ const isPrimitiveGeometry = (u: unknown): u is Geometry.PrimitiveGeometryKind =>
   u === 'cylinder' ||
   u === 'cone'
 
+const planeWorldAabb = (props: Readonly<Record<string, unknown>>): Ray.Aabb => {
+  const hw =
+    typeof props.widthWorld === 'number' && Number.isFinite(props.widthWorld)
+      ? Math.max(0.01, props.widthWorld * 0.5)
+      : 0.8
+  const hh =
+    typeof props.heightWorld === 'number' && Number.isFinite(props.heightWorld)
+      ? Math.max(0.01, props.heightWorld * 0.5)
+      : 0.5
+  return {
+    min: { x: -hw, y: -hh, z: -0.01 },
+    max: { x: hw, y: hh, z: 0.01 },
+  }
+}
+
 export const resolveLeafGeometry = (
   node: Silk3dNode,
   textNodeSlots: ReadonlyMap<Silk3dNode, number>,
   textMetricsBySlot: ReadonlyMap<number, SceneFrame.TextMeshMetrics>,
+  managedMeshes?: ReadonlyMap<Silk3dNode, ManagedMeshEntry>,
 ): { readonly shape: 'sphere' | 'aabb'; readonly aabb: Ray.Aabb } | undefined => {
   if (node.tag === 'prismOrb') {
     if (node.props.enabled === false) return undefined
     return { shape: 'sphere', aabb: Geometry.primitiveLocalBounds.sphere }
   }
   if (node.tag === 'text3d') {
+    if (isShapedText3dProps(node.props)) {
+      const managed = managedMeshes?.get(node)
+      return { shape: 'aabb', aabb: managed?.bounds ?? Geometry.primitiveLocalBounds.box }
+    }
     const slot = textNodeSlots.get(node)
     const metrics = slot === undefined ? undefined : textMetricsBySlot.get(slot)
     const aabb: Ray.Aabb =
@@ -119,6 +141,26 @@ export const resolveLeafGeometry = (
             max: { x: metrics.maxX, y: metrics.maxY, z: metrics.maxZ },
           }
     return { shape: 'aabb', aabb }
+  }
+  if (node.tag === 'svg3d') {
+    const managed = managedMeshes?.get(node)
+    return { shape: 'aabb', aabb: managed?.bounds ?? Geometry.primitiveLocalBounds.box }
+  }
+  if (node.tag === 'vectorPath') {
+    const depth = typeof node.props.depth === 'number' ? node.props.depth : 0
+    if (depth > 0) {
+      const managed = managedMeshes?.get(node)
+      return { shape: 'aabb', aabb: managed?.bounds ?? Geometry.primitiveLocalBounds.box }
+    }
+    if (node.props.overlay === true) return undefined
+    return { shape: 'aabb', aabb: planeWorldAabb(node.props) }
+  }
+  if (node.tag === 'uiPlane') {
+    return { shape: 'aabb', aabb: planeWorldAabb(node.props) }
+  }
+  if (node.tag === 'svg' || node.tag === 'text2d') {
+    if (node.props.overlay === true) return undefined
+    return { shape: 'aabb', aabb: planeWorldAabb(node.props) }
   }
   if (node.tag !== 'mesh') return undefined
   const kind = node.props.geometry
@@ -146,7 +188,12 @@ const collectPickables = (
   else worldMat4 = Mat4.multiplyDirect(parentWorld, local)
   const nextAncestors = node === ctx.root ? ancestors : [node, ...ancestors]
 
-  const leaf = resolveLeafGeometry(node, ctx.textNodeSlots, ctx.textMetricsBySlot)
+  const leaf = resolveLeafGeometry(
+    node,
+    ctx.textNodeSlots,
+    ctx.textMetricsBySlot,
+    ctx.managedMeshes,
+  )
   if (leaf !== undefined && node.props.pickable !== false) {
     const hasHandler = nextAncestors.some((a) => ctx.hasPointerBinding(a))
     if (hasHandler) {
@@ -220,10 +267,11 @@ export const projectNodeCenterNdc = (
   viewProj: Mat4.Mat4,
   textNodeSlots: ReadonlyMap<Silk3dNode, number>,
   textMetricsBySlot: ReadonlyMap<number, SceneFrame.TextMeshMetrics>,
+  managedMeshes?: ReadonlyMap<Silk3dNode, ManagedMeshEntry>,
 ): { readonly ndcX: number; readonly ndcY: number } | undefined => {
   const world = findWorldTransform(root, target, Mat4.identity, root)
   if (world === undefined) return undefined
-  const leaf = resolveLeafGeometry(target, textNodeSlots, textMetricsBySlot)
+  const leaf = resolveLeafGeometry(target, textNodeSlots, textMetricsBySlot, managedMeshes)
   const localCenter =
     leaf === undefined
       ? Vec3.zero

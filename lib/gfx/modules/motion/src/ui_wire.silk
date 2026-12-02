@@ -1,0 +1,2614 @@
+//! Non-trapping, two-pass checked decoder for `silk-ui` browser wire mutation batches.
+//!
+//! Pass 1 validates every opcode, length, count, UTF-8 string, and stylesheet payload before
+//! any mutation is appended to `batch`. Wire errors never trap WASM and never partially mutate
+//! `batch` or the caller's `UiTree`.
+import css_properties.convert as prop_convert
+import css_properties.values as prop_values
+import css_style.compile as css_compile
+import css_style.compile { CompileError, Options }
+import css_style.sheet { Sheet }
+import css_style.tokens { CssError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.text.string { InvalidUtf8, String }
+import ui_js_calls.lib {
+  Arg,
+  applyStyle,
+  declarationsOf,
+  nodeKind,
+  setAttribute,
+  styleState,
+  unpackAtoms,
+  unpackMarks,
+}
+import ui_js_calls.stylesheets as stylesheets
+import ui_protocol.mutation { FIRST_ROOT, NO_SURFACE }
+import ui_protocol.options { RootOptions }
+import ui_protocol.root { RootEvent }
+import ui_protocol.stylesheet { StyleSource }
+import ui_tree.legacy { Atom, Attribute, Batch, CssProperty, Declaration, Keyframe, Mutation, NONE, TreeError, UiTree, VirtualItem, VirtualOptions }
+import ui_tree.style_load { Request as StyleRequest }
+
+pub const OP_CREATE: u8 = 1
+pub const OP_APPEND: u8 = 2
+pub const OP_INSERT_BEFORE: u8 = 3
+pub const OP_ROOT: u8 = 4
+pub const OP_SET_TEXT: u8 = 5
+pub const OP_LISTEN: u8 = 6
+pub const OP_STYLE: u8 = 7
+pub const OP_CLEAR_STYLE: u8 = 8
+pub const OP_ATTRIBUTE: u8 = 9
+pub const OP_VALUE_RANGE: u8 = 10
+pub const OP_FOCUS: u8 = 11
+pub const OP_REMOVE: u8 = 12
+pub const OP_DESTROY: u8 = 13
+pub const OP_SCROLL_TO: u8 = 14
+pub const OP_SELECT: u8 = 15
+pub const OP_FONT_FAMILY: u8 = 16
+pub const OP_DEFINE_ICON: u8 = 17
+pub const OP_SOURCE: u8 = 18
+pub const OP_RELEASE: u8 = 19
+pub const OP_KEYFRAME: u8 = 20
+pub const OP_KEYFRAMES: u8 = 21
+pub const OP_RICH_TEXT: u8 = 22
+pub const OP_MARK: u8 = 23
+pub const OP_ATOM_STYLE: u8 = 24
+pub const OP_FORMAT: u8 = 25
+pub const OP_INSERT_ATOM: u8 = 26
+pub const OP_STYLE_SHEET: u8 = 27
+pub const OP_LOAD: u8 = 28
+pub const OP_CAPTURE: u8 = 29
+pub const OP_SVG_INSERT: u8 = 30
+pub const OP_SVG_REMOVE: u8 = 31
+pub const OP_SVG_ATTRIBUTE: u8 = 32
+pub const OP_SURFACE: u8 = 33
+pub const OP_CANVAS_FRAME: u8 = 34
+pub const OP_VIRTUAL_LIST: u8 = 35
+pub const OP_VIRTUAL_ITEMS: u8 = 36
+pub const OP_CLEAR_VIRTUAL_LIST: u8 = 37
+pub const OP_LISTEN_PASSIVE: u8 = 38
+
+/// Typed validation errors returned by [`decodeWireChecked`].
+pub enum UiWireError {
+  Truncated,
+  TrailingBytes,
+  InvalidOpcode,
+  InvalidUtf8,
+  InvalidCount,
+  InvalidStylesheet,
+}
+
+struct CheckedReader<'b> {
+  bytes: &'b [u8],
+  at: usize,
+}
+
+impl<'b> CheckedReader<'b> {
+  fn remaining(self: &Self) -> usize {
+    return self.bytes.length - self.at
+  }
+
+  effect fn byte(self: &mut Self) -> u8 ! UiWireError {
+    if self.at >= self.bytes.length {
+      fail UiWireError.Truncated
+    }
+    let v = self.bytes[self.at]
+    self.at = self.at + 1
+    return v
+  }
+
+  effect fn word(self: &mut Self) -> u32 ! UiWireError {
+    if self.remaining() < 4 {
+      fail UiWireError.Truncated
+    }
+    let i = self.at
+    let b = self.bytes
+    self.at = i + 4
+    return u32.bitOr(
+      u32.bitOr(u8.toU32(b[i]), u32.shiftLeft(u8.toU32(b[i + 1]), 8)),
+      u32.bitOr(u32.shiftLeft(u8.toU32(b[i + 2]), 16), u32.shiftLeft(u8.toU32(b[i + 3]), 24)),
+    )
+  }
+
+  effect fn number(self: &mut Self) -> f64 ! UiWireError {
+    let low = u32.toU64(run self.word())
+    let high = u32.toU64(run self.word())
+    return f64.fromBits(u64.bitOr(low, u64.shiftLeft(high, 32)))
+  }
+
+  effect fn validateText(self: &mut Self) -> string<'b> ! UiWireError {
+    let lenU32 = run self.word()
+    let length = u32.toUsize(lenU32)
+    if length > self.remaining() {
+      fail UiWireError.Truncated
+    }
+    let start = self.at
+    self.at = start + length
+    let slice = Slice.view<u8>(self.bytes, start, length)
+    return match String.fromUtf8(slice) {
+      Result<string<'b>, InvalidUtf8>.Success { value } => value
+      Result<string<'b>, InvalidUtf8>.Failure { .. } => {
+        fail UiWireError.InvalidUtf8
+      }
+    }
+  }
+
+  effect fn text(self: &mut Self) -> String ! UiWireError | OutOfMemoryError ? &mut Allocator {
+    let s = run self.validateText()
+    return run String.copy(s)
+  }
+
+  effect fn validateArg(self: &mut Self) -> () ! UiWireError {
+    let tag = run self.byte()
+    if tag == 0 || tag == 3 || tag == 4 {
+      return ()
+    }
+    if tag == 1 {
+      drop run self.number()
+      return ()
+    }
+    if tag == 2 {
+      drop run self.validateText()
+      return ()
+    }
+    fail UiWireError.InvalidOpcode
+  }
+
+  effect fn arg(self: &mut Self) -> Arg ! UiWireError | OutOfMemoryError ? &mut Allocator {
+    let tag = run self.byte()
+    if tag == 1 { return Arg.Number { value: run self.number() } }
+    if tag == 2 { return Arg.Text { value: run self.text() } }
+    if tag == 3 { return Arg.Flag { value: false } }
+    if tag == 4 { return Arg.Flag { value: true } }
+    return Arg.Nothing
+  }
+}
+
+/// Pass 1: strictly validates the entire wire buffer without mutating `batch` or `frames`.
+effect fn validateWire(bytes: &[u8]) -> () ! UiWireError | OutOfMemoryError ? &mut Allocator {
+  let mut r = CheckedReader { bytes: bytes, at: 0 }
+  while r.at < bytes.length {
+    let op = run r.byte()
+    if op == OP_KEYFRAME {
+      drop run r.number()
+      drop run r.validateText()
+      continue
+    }
+    if op == OP_KEYFRAMES {
+      drop run r.validateText()
+      continue
+    }
+    let id = run r.word()
+    if op == OP_CREATE || op == OP_APPEND || op == OP_LISTEN || op == OP_LISTEN_PASSIVE || op == OP_CLEAR_STYLE || op == OP_SOURCE || op == OP_SVG_REMOVE {
+      drop run r.word()
+    } else if op == OP_INSERT_BEFORE || op == OP_SELECT {
+      drop run r.word()
+      drop run r.word()
+    } else if op == OP_ROOT || op == OP_FOCUS || op == OP_REMOVE || op == OP_DESTROY || op == OP_RELEASE || op == OP_CAPTURE || op == OP_CANVAS_FRAME || op == OP_CLEAR_VIRTUAL_LIST {
+      drop id
+    } else if op == OP_SET_TEXT || op == OP_FONT_FAMILY || op == OP_DEFINE_ICON {
+      drop run r.validateText()
+    } else if op == OP_STYLE_SHEET {
+      let sheet = run r.word()
+      let encoded = run r.validateText()
+      if id > 5 || sheet == RESERVED_KEYFRAME_SHEET_ID || (id != 0 && (sheet == 0 || sheet >= 2147483648)) {
+        fail UiWireError.InvalidStylesheet
+      }
+      if id == 4 || id == 5 {
+        let okRaw = run compileRawCssSheetBytes(encoded)
+        if okRaw.isNone() {
+          fail UiWireError.InvalidStylesheet
+        }
+      } else if id != 3 {
+        let ok = run stylesheets.decoded(encoded)
+        if ok.isNone() {
+          fail UiWireError.InvalidStylesheet
+        }
+      }
+    } else if op == OP_STYLE || op == OP_MARK || op == OP_ATOM_STYLE {
+      drop run r.word()
+      drop run r.validateText()
+    } else if op == OP_ATTRIBUTE {
+      drop run r.validateText()
+      run r.validateArg()
+    } else if op == OP_VALUE_RANGE {
+      drop run r.byte()
+      drop run r.number()
+      drop run r.number()
+      drop run r.number()
+    } else if op == OP_SCROLL_TO {
+      drop run r.number()
+      drop run r.number()
+    } else if op == OP_VIRTUAL_LIST {
+      drop run r.word()
+      drop run r.number()
+      drop run r.number()
+      drop run r.number()
+      drop run r.number()
+    } else if op == OP_VIRTUAL_ITEMS {
+      let count = u32.toUsize(run r.word())
+      if count > r.remaining() / 8 {
+        fail UiWireError.InvalidCount
+      }
+      let mut k: usize = 0
+      while k < count {
+        drop run r.word()
+        drop run r.word()
+        k = k + 1
+      }
+    } else if op == OP_LOAD || op == OP_FORMAT {
+      if op == OP_LOAD {
+        drop run r.validateText()
+      } else {
+        drop run r.word()
+      }
+      drop run r.byte()
+    } else if op == OP_SVG_INSERT {
+      drop run r.word()
+      drop run r.validateText()
+      drop run r.word()
+      drop run r.word()
+    } else if op == OP_SVG_ATTRIBUTE {
+      drop run r.word()
+      drop run r.validateText()
+      drop run r.byte()
+      drop run r.validateText()
+    } else if op == OP_SURFACE {
+      drop run r.word()
+      drop run r.word()
+      drop run r.word()
+      drop run r.byte()
+    } else if op == OP_RICH_TEXT {
+      drop run r.validateText()
+      drop run r.validateText()
+      drop run r.validateText()
+    } else if op == OP_INSERT_ATOM {
+      drop run r.word()
+      drop run r.word()
+      drop run r.validateText()
+    } else {
+      fail UiWireError.InvalidOpcode
+    }
+  }
+  if r.at != bytes.length {
+    fail UiWireError.TrailingBytes
+  }
+}
+
+/// Decodes verified wire calls into `batch` and `frames`. Guarantees no traps and leaves `batch`
+/// untouched on any wire format error.
+pub effect fn decodeWireChecked(
+  bytes: &[u8],
+  batch: &mut Batch,
+  frames: &mut List<Keyframe>,
+) -> () ! UiWireError | OutOfMemoryError ? &mut Allocator {
+  run validateWire(bytes)
+
+  let mut reader = CheckedReader { bytes: bytes, at: 0 }
+  while reader.at < bytes.length {
+    let op = run reader.byte()
+    if op == OP_KEYFRAME {
+      let offset = f64.toF32(run reader.number())
+      let css = run reader.text()
+      run frames.append(Keyframe { offset: offset, declarations: run declarationsOf(&css) })
+      continue
+    }
+    if op == OP_KEYFRAMES {
+      let name = run reader.text()
+      let taken = Intrinsic.replace(frames.*, List<Keyframe>.make())
+      run batch.keyframes(String.view(&name), move taken)
+      continue
+    }
+    let id = run reader.word()
+    if op == OP_CREATE {
+      run batch.create(id, nodeKind(run reader.word()))
+    } else if op == OP_APPEND {
+      run batch.append(id, run reader.word())
+    } else if op == OP_INSERT_BEFORE {
+      let child = run reader.word()
+      run batch.insertBefore(id, child, run reader.word())
+    } else if op == OP_ROOT {
+      run batch.root(id)
+    } else if op == OP_SET_TEXT {
+      let value = run reader.text()
+      run batch.setText(id, String.view(&value))
+    } else if op == OP_LISTEN {
+      run batch.listen(id, run reader.word())
+    } else if op == OP_LISTEN_PASSIVE {
+      run batch.listenPassive(id, run reader.word())
+    } else if op == OP_STYLE_SHEET {
+      let sheet = run reader.word()
+      let encoded = run reader.text()
+      if id == 4 || id == 5 {
+        let compiled = match move run compileRawCssSheetBytes(String.view(&encoded)) {
+          Option<Bytes>.Some { value } => move value
+          Option<Bytes>.None => { fail UiWireError.InvalidStylesheet }
+        }
+        if id == 4 {
+          run batch.adoptStyleSheet(0, sheet, Bytes.asSlice(&compiled))
+        } else {
+          run batch.replaceStyleSheet(0, sheet, Bytes.asSlice(&compiled))
+        }
+      } else {
+        let ok = run stylesheets.apply(&mut batch.*, id, sheet, String.view(&encoded))
+        if !ok {
+          fail UiWireError.InvalidStylesheet
+        }
+      }
+    } else if op == OP_STYLE {
+      let state = styleState(run reader.word())
+      let css = run reader.text()
+      run applyStyle(&mut batch.*, id, state, &css)
+    } else if op == OP_CLEAR_STYLE {
+      run batch.push(Mutation.ClearStyle { id: id, state: styleState(run reader.word()) })
+    } else if op == OP_ATTRIBUTE {
+      let name = run reader.text()
+      let value = run reader.arg()
+      let applied = run setAttribute(&mut batch, id, String.view(&name), &value)
+      drop applied
+    } else if op == OP_VALUE_RANGE {
+      let set = run reader.byte()
+      let min = f64.toF32(run reader.number())
+      let max = f64.toF32(run reader.number())
+      let now = f64.toF32(run reader.number())
+      let range = if set != 0 { Attribute.ValueRange { min: min, max: max, value: now } } else { Attribute.ClearValueRange }
+      run batch.attribute(id, move range)
+    } else if op == OP_FOCUS {
+      run batch.focus(id)
+    } else if op == OP_REMOVE {
+      run batch.push(Mutation.Remove { id: id })
+    } else if op == OP_DESTROY {
+      run batch.push(Mutation.Destroy { id: id })
+    } else if op == OP_SCROLL_TO {
+      let x = f64.toF32(run reader.number())
+      run batch.scrollTo(id, x, f64.toF32(run reader.number()))
+    } else if op == OP_VIRTUAL_LIST {
+      let count = u32.toUsize(run reader.word())
+      let estimate = f64.toF32(run reader.number())
+      let overscan = f64.toF32(run reader.number())
+      let gap = f64.toF32(run reader.number())
+      run batch.virtualList(id, count, VirtualOptions { estimatedHeight: estimate, overscan: overscan, gap: gap, revision: f64.toU64(run reader.number()) })
+    } else if op == OP_VIRTUAL_ITEMS {
+      let count = u32.toUsize(run reader.word())
+      let mut rows = List<VirtualItem>.make()
+      while rows.length() < count {
+        let index = u32.toUsize(run reader.word())
+        run rows.append(VirtualItem { index: index, id: run reader.word() })
+      }
+      run batch.virtualItems(id, rows.asSlice())
+    } else if op == OP_CLEAR_VIRTUAL_LIST {
+      run batch.clearVirtualList(id)
+    } else if op == OP_SELECT {
+      let anchor = u32.toUsize(run reader.word())
+      run batch.select(id, anchor, u32.toUsize(run reader.word()))
+    } else if op == OP_FONT_FAMILY {
+      let names = run reader.text()
+      run batch.fontFamily(id, String.view(&names))
+    } else if op == OP_DEFINE_ICON {
+      let markup = run reader.text()
+      run batch.icon(id, String.utf8Bytes(String.view(&markup)))
+    } else if op == OP_SOURCE {
+      run batch.source(id, run reader.word())
+    } else if op == OP_LOAD {
+      let url = run reader.text()
+      if (run reader.byte()) != 0 {
+        run batch.loadIcon(id, String.view(&url))
+      } else {
+        run batch.loadImage(id, String.view(&url))
+      }
+    } else if op == OP_CAPTURE {
+      run batch.push(if id == 0 { Mutation.ReleasePointerCapture } else { Mutation.SetPointerCapture { id: id } })
+    } else if op == OP_SVG_INSERT {
+      let element = run reader.word()
+      let tag = run reader.text()
+      let parent = run reader.word()
+      let before = run reader.word()
+      let at = if before == 4294967295 { Option<u32>.None } else { Option<u32>.some(before) }
+      run batch.svgInsert(id, element, String.view(&tag), parent, at)
+    } else if op == OP_SVG_REMOVE {
+      run batch.svgRemove(id, run reader.word())
+    } else if op == OP_SVG_ATTRIBUTE {
+      let element = run reader.word()
+      let name = run reader.text()
+      let present = (run reader.byte()) != 0
+      let value = run reader.text()
+      if present {
+        run batch.svgAttribute(id, element, String.view(&name), Option<string>.some(String.view(&value)))
+      } else {
+        run batch.svgAttribute(id, element, String.view(&name), Option<string<'static>>.None)
+      }
+    } else if op == OP_RELEASE {
+      run batch.releaseResource(id)
+    } else if op == OP_SURFACE {
+      let surface = run reader.word()
+      let width = run reader.word()
+      let height = run reader.word()
+      run batch.push(Mutation.SetCanvasSurface { id: id, surface: surface, width: width, height: height, opaque: (run reader.byte()) != 0 })
+    } else if op == OP_CANVAS_FRAME {
+    } else if op == OP_RICH_TEXT {
+      let value = run reader.text()
+      let marks = run reader.text()
+      let atoms = run reader.text()
+      run batch.push(Mutation.SetRichText { id: id, value: move value, marks: run unpackMarks(String.view(&marks)), atoms: run unpackAtoms(String.view(&atoms)) })
+    } else if op == OP_MARK || op == OP_ATOM_STYLE {
+      let key = run reader.word()
+      let css = run reader.text()
+      let declarations = run declarationsOf(&css)
+      if op == OP_MARK {
+        run batch.push(Mutation.DefineMark { id: id, mark: key, declarations: move declarations })
+      } else {
+        run batch.push(Mutation.DefineAtom { id: id, kind: key, declarations: move declarations })
+      }
+    } else if op == OP_FORMAT {
+      let mark = run reader.word()
+      run batch.format(id, mark, (run reader.byte()) != 0)
+    } else if op == OP_INSERT_ATOM {
+      let start = u32.toUsize(run reader.word())
+      let end = u32.toUsize(run reader.word())
+      let packed = run reader.text()
+      let mut atoms = run unpackAtoms(String.view(&packed))
+      match atoms.pop() {
+        Option<Atom>.Some { value: atom } => { run batch.insertAtom(id, start, end, move atom) }
+        Option<Atom>.None => ()
+      }
+    } else {
+      fail UiWireError.InvalidOpcode
+    }
+  }
+}
+
+// ============================================================================
+// Milestone 1: Multi-Root Namespace Isolation & Root-Context Applier
+// ============================================================================
+
+/// Reserved stylesheet ID used for wire `@keyframes` (`1..2147483647` remain user-owned).
+pub const RESERVED_KEYFRAME_SHEET_ID: u32 = 0x80000001
+const MISSING_GLOBAL_ID: u32 = 0xFFFFFFFE
+
+struct IdPair {
+  localId: u32,
+  globalId: u32,
+}
+
+impl Copy for IdPair {}
+
+struct IdMap {
+  pairs: List<IdPair>,
+}
+
+impl IdMap {
+  fn make() -> IdMap {
+    return IdMap { pairs: List<IdPair>.make() }
+  }
+
+  fn lookupGlobal(self: &Self, localId: u32) -> Option<u32> {
+    let slice = self.pairs.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].localId == localId {
+        return Option<u32>.some(slice[i].globalId)
+      }
+      i = i + 1
+    }
+    return Option<u32>.None
+  }
+
+  fn lookupLocal(self: &Self, globalId: u32) -> Option<u32> {
+    let slice = self.pairs.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].globalId == globalId {
+        return Option<u32>.some(slice[i].localId)
+      }
+      i = i + 1
+    }
+    return Option<u32>.None
+  }
+
+  effect fn set(self: &mut Self, localId: u32, globalId: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    let slice = self.pairs.asMutSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].localId == localId {
+        slice[i].globalId = globalId
+        return ()
+      }
+      i = i + 1
+    }
+    run self.pairs.append(IdPair { localId: localId, globalId: globalId })
+  }
+
+  fn removeLocal(self: &mut Self, localId: u32) -> () {
+    let mut i: usize = 0
+    while i < self.pairs.length() {
+      if self.pairs.asSlice()[i].localId == localId {
+        drop self.pairs.remove(i)
+        return ()
+      }
+      i = i + 1
+    }
+  }
+}
+
+/// Monotonic allocator assigning globally unique node, resource, font-family, and root IDs.
+pub struct GlobalIdAllocator {
+  nextNodeId: u32,
+  nextResourceId: u32,
+  nextFamilyId: u32,
+  nextRootId: u32,
+}
+
+impl GlobalIdAllocator {
+  pub fn make() -> GlobalIdAllocator {
+    return GlobalIdAllocator {
+      nextNodeId: 1,
+      nextResourceId: 1,
+      nextFamilyId: 0x10000,
+      nextRootId: 1,
+    }
+  }
+
+  pub fn allocRoot(self: &mut Self) -> u32 {
+    let id = self.nextRootId
+    self.nextRootId = self.nextRootId + 1
+    return id
+  }
+
+  fn allocNode(self: &mut Self) -> u32 {
+    let id = self.nextNodeId
+    self.nextNodeId = self.nextNodeId + 1
+    return id
+  }
+
+  fn allocResource(self: &mut Self) -> u32 {
+    let id = self.nextResourceId
+    self.nextResourceId = self.nextResourceId + 1
+    return id
+  }
+
+  fn allocFamily(self: &mut Self) -> u32 {
+    let id = self.nextFamilyId
+    self.nextFamilyId = self.nextFamilyId + 1
+    return id
+  }
+}
+
+struct StoredKeyframeStop {
+  offset: f32,
+  css: String,
+}
+
+struct StoredKeyframes {
+  name: String,
+  stops: List<StoredKeyframeStop>,
+}
+
+/// Per-surface bidirectional namespace mapping local wire IDs to engine-global IDs.
+pub struct SurfaceNamespace {
+  pub nodes: IdMap,
+  pub resources: IdMap,
+  pub families: IdMap,
+  keyframes: List<StoredKeyframes>,
+  pub subscribedGeometry: List<u32>,
+  pub subscribedGeometryDirty: bool,
+  pub rootOpen: bool,
+  pub keyframeSheetAdopted: bool,
+}
+
+impl SurfaceNamespace {
+  pub fn make() -> SurfaceNamespace {
+    return SurfaceNamespace {
+      nodes: IdMap.make(),
+      resources: IdMap.make(),
+      families: IdMap.make(),
+      keyframes: List<StoredKeyframes>.make(),
+      subscribedGeometry: List<u32>.make(),
+      subscribedGeometryDirty: false,
+      rootOpen: false,
+      keyframeSheetAdopted: false,
+    }
+  }
+
+  /// Maps a caller-local node ID to its engine-global node ID if present.
+  pub fn globalNodeOf(self: &Self, localId: u32) -> Option<u32> {
+    return self.nodes.lookupGlobal(localId)
+  }
+
+  /// Maps a caller-local resource ID to its engine-global resource ID if present.
+  pub fn globalResourceOf(self: &Self, localId: u32) -> Option<u32> {
+    return self.resources.lookupGlobal(localId)
+  }
+
+  /// Strictly maps an engine-global node ID back to this surface's local ID, or `None` if foreign.
+  pub fn lookupLocalNode(self: &Self, globalId: u32) -> Option<u32> {
+    return self.nodes.lookupLocal(globalId)
+  }
+
+  /// Reverse-maps an engine-global node ID back to this surface's caller-local node ID.
+  pub fn localNodeOf(self: &Self, globalId: u32) -> u32 {
+    return match self.nodes.lookupLocal(globalId) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => globalId
+    }
+  }
+
+  /// Appends all currently registered global node IDs (for teardown cleanup).
+  pub effect fn collectGlobalNodes(self: &Self, out: &mut List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let slice = self.nodes.pairs.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      run out.append(slice[i].globalId)
+      i = i + 1
+    }
+  }
+
+  /// Appends all currently registered global resource IDs (for teardown cleanup).
+  pub effect fn collectGlobalResources(self: &Self, out: &mut List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let slice = self.resources.pairs.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      run out.append(slice[i].globalId)
+      i = i + 1
+    }
+  }
+}
+
+/// Semantic error returned from Pass 2 (`UiTree.apply`) after applying `0..mutationIndex`.
+pub struct UiMutationFailure {
+  pub mutationIndex: u32,
+  pub detail: String,
+}
+
+union StageAction {
+  MapNode { pub localId: u32, pub globalId: u32 },
+  UnmapNode { pub localId: u32 },
+  MapResource { pub localId: u32, pub globalId: u32 },
+  UnmapResource { pub localId: u32 },
+  MapFamily { pub localId: u32, pub globalId: u32 },
+  SaveKeyframes { pub rule: StoredKeyframes },
+}
+
+struct StagedEntry {
+  mutEnd: usize,
+  action: StageAction,
+}
+
+struct FamilyNamePair {
+  localId: u32,
+  names: String,
+}
+
+struct WireStage {
+  tempNodes: List<IdPair>,
+  tempResources: List<IdPair>,
+  tempFamilies: List<IdPair>,
+  tempFamilyNames: List<FamilyNamePair>,
+  tempKeyframes: List<StoredKeyframes>,
+  actions: List<StagedEntry>,
+}
+
+impl WireStage {
+  fn make() -> WireStage {
+    return WireStage {
+      tempNodes: List<IdPair>.make(),
+      tempResources: List<IdPair>.make(),
+      tempFamilies: List<IdPair>.make(),
+      tempFamilyNames: List<FamilyNamePair>.make(),
+      tempKeyframes: List<StoredKeyframes>.make(),
+      actions: List<StagedEntry>.make(),
+    }
+  }
+
+  fn clear(self: &mut Self) -> () {
+    self.tempNodes.clear()
+    self.tempResources.clear()
+    self.tempFamilies.clear()
+    self.tempFamilyNames.clear()
+    self.tempKeyframes.clear()
+    self.actions.clear()
+  }
+}
+
+fn resolveTempNode(ns: &SurfaceNamespace, stage: &WireStage, localId: u32) -> Option<u32> {
+  let temp = stage.tempNodes.asSlice()
+  let mut i = temp.length
+  while i > 0 {
+    i = i - 1
+    if temp[i].localId == localId {
+      if temp[i].globalId == MISSING_GLOBAL_ID {
+        return Option<u32>.None
+      }
+      return Option<u32>.some(temp[i].globalId)
+    }
+  }
+  return ns.nodes.lookupGlobal(localId)
+}
+
+fn resolveNode(ns: &SurfaceNamespace, stage: &WireStage, localId: u32) -> u32 {
+  return match resolveTempNode(ns, stage, localId) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => MISSING_GLOBAL_ID
+  }
+}
+
+fn resolveResource(ns: &SurfaceNamespace, stage: &WireStage, localId: u32) -> u32 {
+  let temp = stage.tempResources.asSlice()
+  let mut i = temp.length
+  while i > 0 {
+    i = i - 1
+    if temp[i].localId == localId {
+      return temp[i].globalId
+    }
+  }
+  return match ns.resources.lookupGlobal(localId) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => MISSING_GLOBAL_ID
+  }
+}
+
+fn resolveTempFamily(ns: &SurfaceNamespace, stage: &WireStage, localFam: u32) -> Option<u32> {
+  let temp = stage.tempFamilies.asSlice()
+  let mut i = temp.length
+  while i > 0 {
+    i = i - 1
+    if temp[i].localId == localFam {
+      return Option<u32>.some(temp[i].globalId)
+    }
+  }
+  return ns.families.lookupGlobal(localFam)
+}
+
+fn resolveFamily(ns: &SurfaceNamespace, stage: &WireStage, localFam: u32) -> u32 {
+  return resolveTempFamily(ns, stage, localFam) |> Option<u32>.unwrapOr(localFam)
+}
+
+fn remapDeclarationsFontFamily(
+  ns: &SurfaceNamespace,
+  stage: &WireStage,
+  decls: &mut List<Declaration>,
+) -> () {
+  let slice = decls.asMutSlice()
+  let mut i: usize = 0
+  while i < slice.length {
+    if slice[i].property == CssProperty.FontFamily {
+      match prop_convert.number(&slice[i].value) {
+        Option<f32>.Some { value: num } => {
+          if num >= 0.0 && num <= 4294967295.0 {
+            let remapped = resolveFamily(ns, stage, f32.toU32(num))
+            slice[i].value = prop_values.number(u32.toF32(remapped))
+          }
+        }
+        Option<f32>.None => {}
+      }
+    }
+    i = i + 1
+  }
+}
+
+effect fn appendDecimalU32(out: &mut Bytes, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  if v == 0 {
+    let z: [u8; 1] = [48]
+    run Bytes.append(&mut out, &z)
+    return ()
+  }
+  let mut digits: [u8; 12] = [0; 12]
+  let mut count: usize = 0
+  let mut cur = v
+  while cur > 0 {
+    digits[count] = u32.toU8(48 + (cur % 10))
+    cur = cur / 10
+    count = count + 1
+  }
+  while count > 0 {
+    count = count - 1
+    let d: [u8; 1] = [digits[count]]
+    run Bytes.append(&mut out, &d)
+  }
+}
+
+effect fn appendKeyframePercent(out: &mut Bytes, offset: f32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let zero: f32 = 0.0
+  let one: f32 = 1.0
+  let scale: f32 = 100000.0
+  let clamped: f32 = if offset < zero { zero } else if offset > one { one } else { offset }
+  let thousandths = f32.toU32(f32.round(clamped * scale))
+  let whole = thousandths / 1000
+  let frac = thousandths % 1000
+  run appendDecimalU32(&mut out, whole)
+  if frac != 0 {
+    let dot: [u8; 4] = [
+      46,
+      u32.toU8(48 + (frac / 100)),
+      u32.toU8(48 + ((frac / 10) % 10)),
+      u32.toU8(48 + (frac % 10)),
+    ]
+    run Bytes.append(&mut out, &dot)
+  }
+  let pct: [u8; 1] = [37]
+  run Bytes.append(&mut out, &pct)
+}
+
+fn bytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i: usize = 0
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+effect fn cloneKeyframeStop(stop: &StoredKeyframeStop) -> StoredKeyframeStop ! OutOfMemoryError ? &mut Allocator {
+  return StoredKeyframeStop {
+    offset: stop.offset,
+    css: run String.copy(String.view(&stop.css)),
+  }
+}
+
+effect fn cloneStoredKeyframes(rule: &StoredKeyframes) -> StoredKeyframes ! OutOfMemoryError ? &mut Allocator {
+  let mut stops = List<StoredKeyframeStop>.make()
+  let src = rule.stops.asSlice()
+  let mut i: usize = 0
+  while i < src.length {
+    run stops.append(run cloneKeyframeStop(&src[i]))
+    i = i + 1
+  }
+  return StoredKeyframes {
+    name: run String.copy(String.view(&rule.name)),
+    stops: move stops,
+  }
+}
+
+effect fn upsertStoredKeyframes(list: &mut List<StoredKeyframes>, incoming: StoredKeyframes) -> () ! OutOfMemoryError ? &mut Allocator {
+  let incomingName = String.utf8Bytes(String.view(&incoming.name))
+  let mut i: usize = 0
+  while i < list.length() {
+    let curName = String.utf8Bytes(String.view(&list.asSlice()[i].name))
+    if bytesEqual(curName, incomingName) {
+      if incoming.stops.length() == 0 {
+        drop list.remove(i)
+        drop incoming
+        return ()
+      }
+      list.set(i, move incoming)
+      return ()
+    }
+    i = i + 1
+  }
+  if incoming.stops.length() > 0 {
+    run list.append(move incoming)
+  } else {
+    drop incoming
+  }
+}
+
+effect fn compileKeyframesSheetBytes(
+  ns: &SurfaceNamespace,
+  stage: &WireStage,
+  wireIndex: u32,
+) -> Bytes ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  let mut merged = List<StoredKeyframes>.make()
+  let committed = ns.keyframes.asSlice()
+  let mut i: usize = 0
+  while i < committed.length {
+    run merged.append(run cloneStoredKeyframes(&committed[i]))
+    i = i + 1
+  }
+  let staged = stage.tempKeyframes.asSlice()
+  i = 0
+  while i < staged.length {
+    run upsertStoredKeyframes(&mut merged, run cloneStoredKeyframes(&staged[i]))
+    i = i + 1
+  }
+
+  let mut cssBuf = Bytes.make()
+  let mSlice = merged.asSlice()
+  i = 0
+  while i < mSlice.length {
+    run Bytes.append(&mut cssBuf, b"@keyframes ")
+    run Bytes.append(&mut cssBuf, String.utf8Bytes(String.view(&mSlice[i].name)))
+    run Bytes.append(&mut cssBuf, b" { ")
+    let stops = mSlice[i].stops.asSlice()
+    let mut s: usize = 0
+    while s < stops.length {
+      run appendKeyframePercent(&mut cssBuf, stops[s].offset)
+      run Bytes.append(&mut cssBuf, b" { ")
+      run Bytes.append(&mut cssBuf, String.utf8Bytes(String.view(&stops[s].css)))
+      run Bytes.append(&mut cssBuf, b" } ")
+      s = s + 1
+    }
+    run Bytes.append(&mut cssBuf, b" }\n")
+    i = i + 1
+  }
+
+  let compiled = move run Effect.result(
+    css_compile.compile(Bytes.asSlice(&cssBuf), &Options.make()),
+  )
+  let sheet: Sheet = match move compiled {
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Success { value } => move value
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CompileError _ => {
+          fail UiMutationFailure {
+            mutationIndex: wireIndex,
+            detail: run String.copy("failed to compile keyframes stylesheet"),
+          }
+        }
+        CssError _ => {
+          fail UiMutationFailure {
+            mutationIndex: wireIndex,
+            detail: run String.copy("failed to parse keyframes stylesheet"),
+          }
+        }
+      }
+    }
+  }
+  return move run sheet.encode()
+}
+
+effect fn compileRawCssSheetBytes(cssText: string) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let compiled = move run Effect.result(
+    css_compile.compile(String.utf8Bytes(cssText), &Options.make()),
+  )
+  return match move compiled {
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Success { value: sheet } => {
+      Option<Bytes>.some(move run sheet.encode())
+    }
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CompileError _ => Option<Bytes>.None
+        CssError _ => Option<Bytes>.None
+      }
+    }
+  }
+}
+
+effect fn commitStagePrefix(
+  ns: &mut SurfaceNamespace,
+  stage: &mut WireStage,
+  limitMutIdx: usize,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let n = stage.actions.length()
+  let mut i: usize = 0
+  while i < n {
+    let entry = stage.actions.remove(0)
+    if entry.mutEnd <= limitMutIdx {
+      match move entry.action {
+        StageAction.MapNode { localId, globalId } => {
+          run ns.nodes.set(localId, globalId)
+        }
+        StageAction.UnmapNode { localId } => {
+          ns.nodes.removeLocal(localId)
+        }
+        StageAction.MapResource { localId, globalId } => {
+          run ns.resources.set(localId, globalId)
+        }
+        StageAction.UnmapResource { localId } => {
+          ns.resources.removeLocal(localId)
+        }
+        StageAction.MapFamily { localId, globalId } => {
+          run ns.families.set(localId, globalId)
+        }
+        StageAction.SaveKeyframes { rule } => {
+          run upsertStoredKeyframes(&mut ns.keyframes, move rule)
+        }
+      }
+    } else {
+      drop entry
+    }
+    i = i + 1
+  }
+  stage.clear()
+}
+
+fn treeErrorIndex(err: &TreeError) -> Option<usize> {
+  return match &err.* {
+    TreeError.StyleSheet { index, .. } => Option<usize>.some(index)
+    TreeError.UnknownNode { index, .. } => Option<usize>.some(index)
+    TreeError.IdInUse { index, .. } => Option<usize>.some(index)
+    TreeError.WrongKind { index, .. } => Option<usize>.some(index)
+    TreeError.BadMove { index, .. } => Option<usize>.some(index)
+    TreeError.UnknownResource { index, .. } => Option<usize>.some(index)
+    TreeError.BadResource { index, .. } => Option<usize>.some(index)
+    TreeError.BadVirtualList { index, .. } => Option<usize>.some(index)
+    TreeError.Layout => Option<usize>.None
+    TreeError.View { .. } => Option<usize>.None
+  }
+}
+
+effect fn formatTreeErrorDetail(err: &TreeError) -> String ! OutOfMemoryError ? &mut Allocator {
+  let msg = match &err.* {
+    TreeError.StyleSheet { .. } => "stylesheet error in UI batch"
+    TreeError.UnknownNode { .. } => "unknown node ID in UI batch"
+    TreeError.IdInUse { .. } => "node ID already in use in UI batch"
+    TreeError.WrongKind { .. } => "invalid node kind for operation in UI batch"
+    TreeError.BadMove { .. } => "invalid node hierarchy move in UI batch"
+    TreeError.UnknownResource { .. } => "unknown resource ID in UI batch"
+    TreeError.BadResource { .. } => "invalid resource payload in UI batch"
+    TreeError.Layout => "UI layout error"
+    TreeError.BadVirtualList { .. } => "invalid virtual list configuration in UI batch"
+    TreeError.View { .. } => "scroll view operation failed in UI batch"
+  }
+  return run String.copy(msg)
+}
+
+effect fn flushSegment(
+  tree: &mut UiTree<'static>,
+  ns: &mut SurfaceNamespace,
+  stage: &mut WireStage,
+  mutations: &mut List<Mutation>,
+  mutWireIndices: &mut List<u32>,
+) -> () ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  if mutations.length() == 0 {
+    run commitStagePrefix(&mut ns, &mut stage, usize.MAX)
+    mutWireIndices.clear()
+    return ()
+  }
+  let toApply = Intrinsic.replace(mutations.*, List<Mutation>.make())
+  let res = move run Effect.result(tree.apply(move toApply))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError>.Success { .. } => {
+      run commitStagePrefix(&mut ns, &mut stage, usize.MAX)
+      mutWireIndices.clear()
+      return ()
+    }
+    Result<(), TreeError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError te => {
+          let failMutIdx = treeErrorIndex(&te) |> Option<usize>.unwrapOr(0)
+          run commitStagePrefix(&mut ns, &mut stage, failMutIdx)
+          let wireSlice = mutWireIndices.asSlice()
+          let failWireIdx = if failMutIdx < wireSlice.length {
+            wireSlice[failMutIdx]
+          } else if wireSlice.length > 0 {
+            wireSlice[wireSlice.length - 1]
+          } else {
+            0
+          }
+          let detail = run formatTreeErrorDetail(&te)
+          mutWireIndices.clear()
+          fail UiMutationFailure { mutationIndex: failWireIdx, detail: move detail }
+        }
+      }
+    }
+  }
+}
+
+effect fn appendSegmentMutation(
+  mutations: &mut List<Mutation>,
+  mutWireIndices: &mut List<u32>,
+  wireIndex: u32,
+  m: Mutation,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  run mutations.append(move m)
+  run mutWireIndices.append(wireIndex)
+}
+
+/// Pass 1 atomic syntax validation + Pass 2 prefix-applied multi-root namespace-isolated execution.
+///
+/// Returns `true` if any visual/layout/style/content/keyframe/live-svg state changed on `rootId`.
+pub effect fn applyWireIsolated(
+  tree: &mut UiTree<'static>,
+  ids: &mut GlobalIdAllocator,
+  ns: &mut SurfaceNamespace,
+  rootId: u32,
+  bytes: &[u8],
+) -> bool ! UiWireError | UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  // Pass 1: strictly atomic syntax, length, UTF-8, and stylesheet validation.
+  run validateWire(bytes)
+
+  // Pass 2: segmented execution with per-surface namespace remapping and root context fencing.
+  let mut reader = CheckedReader { bytes: bytes, at: 0 }
+  let mut pendingFrames = List<StoredKeyframeStop>.make()
+  let mut stage = WireStage.make()
+  let mut mutations = List<Mutation>.make()
+  let mut mutWireIndices = List<u32>.make()
+  let mut wireIndex: u32 = 0
+  let mut visuallyDirty = false
+
+  while reader.at < bytes.length {
+    let op = run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)
+    if op == OP_KEYFRAME {
+      let offset = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let css = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      run pendingFrames.append(StoredKeyframeStop { offset: offset, css: move css })
+      wireIndex = wireIndex + 1
+      continue
+    }
+    if op == OP_KEYFRAMES {
+      let name = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let stops = Intrinsic.replace(pendingFrames, List<StoredKeyframeStop>.make())
+      let rule = StoredKeyframes { name: move name, stops: move stops }
+      if ns.rootOpen && ns.keyframeSheetAdopted {
+        run flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutWireIndices)
+      }
+      let cloned = run cloneStoredKeyframes(&rule)
+      run upsertStoredKeyframes(&mut stage.tempKeyframes, move cloned)
+      let mutStart = mutations.length()
+      if ns.rootOpen && ns.keyframeSheetAdopted {
+        let sheetBytes = run compileKeyframesSheetBytes(&ns.*, &stage, wireIndex)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutWireIndices,
+          wireIndex,
+          Mutation.ReplaceStyleSheet {
+            root: rootId,
+            sheet: RESERVED_KEYFRAME_SHEET_ID,
+            bytes: move sheetBytes,
+          },
+        )
+        visuallyDirty = true
+      }
+      run stage.actions.append(StagedEntry {
+        mutEnd: if ns.rootOpen && ns.keyframeSheetAdopted { mutations.length() } else { mutStart },
+        action: StageAction.SaveKeyframes { rule: move rule },
+      })
+      wireIndex = wireIndex + 1
+      continue
+    }
+
+    let id = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+
+    if op == OP_CREATE {
+      let kindCode = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let existing = resolveTempNode(&ns.*, &stage, id)
+      let gNode = match existing {
+        Option<u32>.Some { value } => value
+        Option<u32>.None => ids.allocNode()
+      }
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.Create { id: gNode, kind: nodeKind(kindCode) },
+      )
+      if existing.isNone() {
+        run stage.tempNodes.append(IdPair { localId: id, globalId: gNode })
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.MapNode { localId: id, globalId: gNode },
+        })
+      }
+      visuallyDirty = true
+    } else if op == OP_APPEND {
+      let child = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gParent = resolveNode(&ns.*, &stage, id)
+      let gChild = resolveNode(&ns.*, &stage, child)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.InsertBefore { parent: gParent, child: gChild, before: Option<u32>.None },
+      )
+      visuallyDirty = true
+    } else if op == OP_INSERT_BEFORE {
+      let child = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let before = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gParent = resolveNode(&ns.*, &stage, id)
+      let gChild = resolveNode(&ns.*, &stage, child)
+      let gBefore = resolveNode(&ns.*, &stage, before)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.InsertBefore { parent: gParent, child: gChild, before: Option<u32>.some(gBefore) },
+      )
+      visuallyDirty = true
+    } else if op == OP_ROOT {
+      run flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutWireIndices)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let mut rootBatch = List<Mutation>.make()
+      run rootBatch.append(Mutation.OpenRoot { root: rootId, node: gNode, options: RootOptions.default() })
+      let needAdopt = !ns.keyframeSheetAdopted
+      if needAdopt {
+        let kfBytes = run compileKeyframesSheetBytes(&ns.*, &stage, wireIndex)
+        run rootBatch.append(Mutation.AdoptStyleSheet {
+          root: rootId,
+          sheet: RESERVED_KEYFRAME_SHEET_ID,
+          bytes: move kfBytes,
+        })
+      }
+      let openRes = move run Effect.result(tree.apply(move rootBatch))
+      match move openRes {
+        Result<(), TreeError | OutOfMemoryError>.Success { .. } => {
+          ns.rootOpen = true
+          if needAdopt {
+            ns.keyframeSheetAdopted = true
+          }
+          visuallyDirty = true
+        }
+        Result<(), TreeError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            OutOfMemoryError oom => { fail move oom }
+            TreeError te => {
+              let errIdx = treeErrorIndex(&te) |> Option<usize>.unwrapOr(0)
+              if errIdx > 0 {
+                ns.rootOpen = true
+              }
+              fail UiMutationFailure { mutationIndex: wireIndex, detail: run formatTreeErrorDetail(&te) }
+            }
+          }
+        }
+      }
+    } else if op == OP_CAPTURE {
+      run flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutWireIndices)
+      let switched = run tree.useRoot(rootId)
+      if id == 0 {
+        if switched {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.ReleasePointerCapture)
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                fail UiMutationFailure { mutationIndex: wireIndex, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        }
+      } else {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        if switched {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.SetPointerCapture { id: gNode })
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                fail UiMutationFailure { mutationIndex: wireIndex, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+          fail UiMutationFailure {
+            mutationIndex: wireIndex,
+            detail: run String.copy("unknown node ID in OP_CAPTURE"),
+          }
+        }
+      }
+    } else if op == OP_FOCUS {
+      run flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutWireIndices)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let switched = run tree.useRoot(rootId)
+      if switched {
+        let mut focBatch = List<Mutation>.make()
+        run focBatch.append(Mutation.Focus { id: gNode })
+        let focRes = move run Effect.result(tree.apply(move focBatch))
+        if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move focRes {
+          match move error {
+            OutOfMemoryError oom => { fail move oom }
+            TreeError te => {
+              fail UiMutationFailure { mutationIndex: wireIndex, detail: run formatTreeErrorDetail(&te) }
+            }
+          }
+        }
+        visuallyDirty = true
+      } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+        fail UiMutationFailure {
+          mutationIndex: wireIndex,
+          detail: run String.copy("unknown node ID in OP_FOCUS"),
+        }
+      }
+    } else if op == OP_SET_TEXT {
+      let value = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetText { id: gNode, value: move value },
+      )
+      visuallyDirty = true
+    } else if op == OP_LISTEN {
+      let flags = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetListeners { id: gNode, flags: flags },
+      )
+    } else if op == OP_LISTEN_PASSIVE {
+      let flags = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetPassiveListeners { id: gNode, flags: flags },
+      )
+    } else if op == OP_STYLE_SHEET {
+      let sheet = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let encoded = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      if id == 3 {
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutWireIndices,
+          wireIndex,
+          Mutation.RemoveStyleSheet { root: rootId, sheet: sheet },
+        )
+        visuallyDirty = true
+      } else if id == 1 || id == 2 {
+        let decodedBytes = match move run stylesheets.decoded(String.view(&encoded)) {
+          Option<Bytes>.Some { value } => move value
+          Option<Bytes>.None => { fail UiWireError.InvalidStylesheet }
+        }
+        let mutM = if id == 1 {
+          Mutation.AdoptStyleSheet { root: rootId, sheet: sheet, bytes: move decodedBytes }
+        } else {
+          Mutation.ReplaceStyleSheet { root: rootId, sheet: sheet, bytes: move decodedBytes }
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, move mutM)
+        visuallyDirty = true
+      } else if id == 4 || id == 5 {
+        let compiledBytes = match move run compileRawCssSheetBytes(String.view(&encoded)) {
+          Option<Bytes>.Some { value } => move value
+          Option<Bytes>.None => { fail UiWireError.InvalidStylesheet }
+        }
+        let mutM = if id == 4 {
+          Mutation.AdoptStyleSheet { root: rootId, sheet: sheet, bytes: move compiledBytes }
+        } else {
+          Mutation.ReplaceStyleSheet { root: rootId, sheet: sheet, bytes: move compiledBytes }
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, move mutM)
+        visuallyDirty = true
+      }
+    } else if op == OP_STYLE {
+      let state = styleState(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let css = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let mut tmpBatch = Batch.make()
+      run applyStyle(&mut tmpBatch, gNode, state, &css)
+      let mut parsedMuts = run tmpBatch.take()
+      let slice = parsedMuts.asMutSlice()
+      let mut mIdx: usize = 0
+      while mIdx < slice.length {
+        let mut one = Intrinsic.replace(slice[mIdx], Mutation.Blur)
+        match &mut one {
+          Mutation.SetStyle { id: _, state: _, declarations } => {
+            remapDeclarationsFontFamily(&ns.*, &stage, &mut declarations)
+          }
+          _ => {}
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, move one)
+        mIdx = mIdx + 1
+      }
+      visuallyDirty = true
+    } else if op == OP_CLEAR_STYLE {
+      let state = styleState(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.ClearStyle { id: gNode, state: state },
+      )
+      visuallyDirty = true
+    } else if op == OP_ATTRIBUTE {
+      let name = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let value = run Effect.catch<UiWireError>(reader.arg(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let mut tmpBatch = Batch.make()
+      let applied = run setAttribute(&mut tmpBatch, gNode, String.view(&name), &value)
+      drop applied
+      let mut parsedMuts = run tmpBatch.take()
+      let slice = parsedMuts.asMutSlice()
+      let mut mIdx: usize = 0
+      while mIdx < slice.length {
+        let one = Intrinsic.replace(slice[mIdx], Mutation.Blur)
+        run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, move one)
+        mIdx = mIdx + 1
+      }
+      visuallyDirty = true
+    } else if op == OP_VALUE_RANGE {
+      let set = run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)
+      let min = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let max = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let now = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let range = if set != 0 { Attribute.ValueRange { min: min, max: max, value: now } } else { Attribute.ClearValueRange }
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetAttribute { id: gNode, attribute: move range },
+      )
+      visuallyDirty = true
+    } else if op == OP_REMOVE {
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, Mutation.Remove { id: gNode })
+      visuallyDirty = true
+    } else if op == OP_DESTROY {
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(&mut mutations, &mut mutWireIndices, wireIndex, Mutation.Destroy { id: gNode })
+      run stage.tempNodes.append(IdPair { localId: id, globalId: MISSING_GLOBAL_ID })
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutations.length(),
+        action: StageAction.UnmapNode { localId: id },
+      })
+      visuallyDirty = true
+    } else if op == OP_SCROLL_TO {
+      let x = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let y = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.ScrollTo { id: gNode, x: x, y: y },
+      )
+      visuallyDirty = true
+    } else if op == OP_VIRTUAL_LIST {
+      let count = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let estimate = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let overscan = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let gap = f64.toF32(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let revision = f64.toU64(run Effect.catch<UiWireError>(reader.number(), unexpectedPass2WireErr))
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetVirtualList {
+          id: gNode,
+          count: count,
+          options: VirtualOptions { estimatedHeight: estimate, overscan: overscan, gap: gap, revision: revision },
+        },
+      )
+      visuallyDirty = true
+    } else if op == OP_VIRTUAL_ITEMS {
+      let count = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let mut rows = List<VirtualItem>.make()
+      while rows.length() < count {
+        let rowIndex = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+        let rowLocalId = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+        let rowGlobalId = resolveNode(&ns.*, &stage, rowLocalId)
+        run rows.append(VirtualItem { index: rowIndex, id: rowGlobalId })
+      }
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetVirtualItems { id: gNode, items: move rows },
+      )
+      visuallyDirty = true
+    } else if op == OP_CLEAR_VIRTUAL_LIST {
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.ClearVirtualList { id: gNode },
+      )
+      visuallyDirty = true
+    } else if op == OP_SELECT {
+      let anchor = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let focus = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetSelection { id: gNode, anchor: anchor, focus: focus },
+      )
+    } else if op == OP_FONT_FAMILY {
+      let names = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gFam = match resolveTempFamily(&ns.*, &stage, id) {
+        Option<u32>.Some { value } => value
+        Option<u32>.None => ids.allocFamily()
+      }
+      run stage.tempFamilies.append(IdPair { localId: id, globalId: gFam })
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.DefineFontFamily { family: gFam, names: move names },
+      )
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutations.length(),
+        action: StageAction.MapFamily { localId: id, globalId: gFam },
+      })
+      visuallyDirty = true
+    } else if op == OP_DEFINE_ICON {
+      let markup = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gRes = ids.allocResource()
+      let mut resBytes = Bytes.make()
+      run Bytes.append(&mut resBytes, String.utf8Bytes(String.view(&markup)))
+      run stage.tempResources.append(IdPair { localId: id, globalId: gRes })
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.DefineIcon { resource: gRes, data: move resBytes },
+      )
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutations.length(),
+        action: StageAction.MapResource { localId: id, globalId: gRes },
+      })
+    } else if op == OP_SOURCE {
+      let resLocalId = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let gRes = resolveResource(&ns.*, &stage, resLocalId)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetSource { id: gNode, resource: gRes },
+      )
+      visuallyDirty = true
+    } else if op == OP_LOAD {
+      let url = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let isIcon = (run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)) != 0
+      let gRes = ids.allocResource()
+      run stage.tempResources.append(IdPair { localId: id, globalId: gRes })
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        if isIcon {
+          Mutation.LoadIcon { resource: gRes, url: move url }
+        } else {
+          Mutation.LoadImage { resource: gRes, url: move url }
+        },
+      )
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutations.length(),
+        action: StageAction.MapResource { localId: id, globalId: gRes },
+      })
+    } else if op == OP_SVG_INSERT {
+      let element = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let tag = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let parent = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let before = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let at = if before == 4294967295 { Option<u32>.None } else { Option<u32>.some(before) }
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SvgInsert { id: gNode, element: element, tag: move tag, parent: parent, before: at },
+      )
+      visuallyDirty = true
+    } else if op == OP_SVG_REMOVE {
+      let element = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SvgRemove { id: gNode, element: element },
+      )
+      visuallyDirty = true
+    } else if op == OP_SVG_ATTRIBUTE {
+      let element = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let name = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let present = (run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)) != 0
+      let value = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SvgAttribute {
+          id: gNode,
+          element: element,
+          name: move name,
+          value: if present { Option<String>.some(move value) } else { Option<String>.None },
+        },
+      )
+      visuallyDirty = true
+    } else if op == OP_RELEASE {
+      let gRes = resolveResource(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.ReleaseResource { resource: gRes },
+      )
+      run stage.tempResources.append(IdPair { localId: id, globalId: MISSING_GLOBAL_ID })
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutations.length(),
+        action: StageAction.UnmapResource { localId: id },
+      })
+      visuallyDirty = true
+    } else if op == OP_SURFACE {
+      let surface = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let width = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let height = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let opaque = (run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)) != 0
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetCanvasSurface { id: gNode, surface: surface, width: width, height: height, opaque: opaque },
+      )
+      visuallyDirty = true
+    } else if op == OP_CANVAS_FRAME {
+      // Zero payload; triggers repaint cleanly if host sends it.
+      drop id
+      visuallyDirty = true
+    } else if op == OP_RICH_TEXT {
+      let value = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let marks = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let atoms = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.SetRichText {
+          id: gNode,
+          value: move value,
+          marks: run unpackMarks(String.view(&marks)),
+          atoms: run unpackAtoms(String.view(&atoms)),
+        },
+      )
+      visuallyDirty = true
+    } else if op == OP_MARK || op == OP_ATOM_STYLE {
+      let key = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let css = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let mut declarations = run declarationsOf(&css)
+      remapDeclarationsFontFamily(&ns.*, &stage, &mut declarations)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        if op == OP_MARK {
+          Mutation.DefineMark { id: gNode, mark: key, declarations: move declarations }
+        } else {
+          Mutation.DefineAtom { id: gNode, kind: key, declarations: move declarations }
+        },
+      )
+      visuallyDirty = true
+    } else if op == OP_FORMAT {
+      let mark = run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr)
+      let on = (run Effect.catch<UiWireError>(reader.byte(), unexpectedPass2WireErr)) != 0
+      let gNode = resolveNode(&ns.*, &stage, id)
+      run appendSegmentMutation(
+        &mut mutations,
+        &mut mutWireIndices,
+        wireIndex,
+        Mutation.Format { id: gNode, mark: mark, on: on },
+      )
+      visuallyDirty = true
+    } else if op == OP_INSERT_ATOM {
+      let start = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let end = u32.toUsize(run Effect.catch<UiWireError>(reader.word(), unexpectedPass2WireErr))
+      let packed = run Effect.catch<UiWireError>(reader.text(), unexpectedPass2WireErr)
+      let gNode = resolveNode(&ns.*, &stage, id)
+      let mut atoms = run unpackAtoms(String.view(&packed))
+      match atoms.pop() {
+        Option<Atom>.Some { value: atom } => {
+          run appendSegmentMutation(
+            &mut mutations,
+            &mut mutWireIndices,
+            wireIndex,
+            Mutation.InsertAtom { id: gNode, start: start, end: end, atom: move atom },
+          )
+          visuallyDirty = true
+        }
+        Option<Atom>.None => ()
+      }
+    }
+
+    wireIndex = wireIndex + 1
+  }
+
+  run flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutWireIndices)
+  return visuallyDirty
+}
+
+effect fn unexpectedPass2WireErr(_e: UiWireError) -> never ! UiWireError {
+  fail UiWireError.InvalidOpcode
+}
+
+// ============================================================================
+// Phase 4a: Exhaustive 58-Variant Plain-Data Mutation Isolation
+// ============================================================================
+
+fn resolveTempResource(ns: &SurfaceNamespace, stage: &WireStage, localId: u32) -> Option<u32> {
+  let temp = stage.tempResources.asSlice()
+  let mut i = temp.length
+  while i > 0 {
+    i = i - 1
+    if temp[i].localId == localId {
+      if temp[i].globalId == MISSING_GLOBAL_ID {
+        return Option<u32>.None
+      }
+      return Option<u32>.some(temp[i].globalId)
+    }
+  }
+  return ns.resources.lookupGlobal(localId)
+}
+
+effect fn getOrAllocResource(
+  ids: &mut GlobalIdAllocator,
+  ns: &SurfaceNamespace,
+  stage: &mut WireStage,
+  localId: u32,
+  mutEndAfterPush: usize,
+) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  if localId == 0 {
+    return 0
+  }
+  return match resolveTempResource(ns, &stage.*, localId) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => {
+      let gRes = ids.allocResource()
+      run stage.tempResources.append(IdPair { localId: localId, globalId: gRes })
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutEndAfterPush,
+        action: StageAction.MapResource { localId: localId, globalId: gRes },
+      })
+      gRes
+    }
+  }
+}
+
+fn lookupTempFamilyName<'a>(stage: &'a WireStage, localId: u32) -> Option<string<'a>> {
+  let slice = stage.tempFamilyNames.asSlice()
+  let mut i = slice.length
+  while i > 0 {
+    i = i - 1
+    if slice[i].localId == localId {
+      return Option<string<'a>>.some(String.view(&slice[i].names))
+    }
+  }
+  return Option<string<'a>>.None
+}
+
+effect fn compileRawCssBytesSlice(cssBytes: &[u8]) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let compiled = move run Effect.result(
+    css_compile.compile(cssBytes, &Options.make()),
+  )
+  return match move compiled {
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Success { value: sheet } => {
+      Option<Bytes>.some(move run sheet.encode())
+    }
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CompileError _ => Option<Bytes>.None
+        CssError _ => Option<Bytes>.None
+      }
+    }
+  }
+}
+
+/// Immediately drains pending stylesheet requests and failed-load queues on shared `UiTree`.
+pub effect fn settleImmediateStyleAndLoads(
+  tree: &mut UiTree<'static>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut changed = false
+  let mut styleReqs: List<StyleRequest> = tree.takeStyleLoads()
+  while styleReqs.length() > 0 {
+    let req = styleReqs.remove(0)
+    if tree.styleLoadCurrent(req.ticket) {
+      let compiled = match &req.source {
+        StyleSource.Text { bytes } => move run compileRawCssBytesSlice(bytes.asSlice())
+        StyleSource.Url { .. } => Option<Bytes>.None
+      }
+      if run tree.settleStyleSheet(req.ticket, move compiled) {
+        changed = true
+      }
+    } else {
+      drop req
+    }
+  }
+  let mut loads = run tree.takeLoads()
+  while loads.length() > 0 {
+    let ld = loads.remove(0)
+    match move ld {
+      Mutation.LoadImage { resource, .. } => {
+        run tree.settleSource(resource, false)
+        changed = true
+      }
+      Mutation.LoadIcon { resource, .. } => {
+        run tree.settleSource(resource, false)
+        changed = true
+      }
+      Mutation.LoadFontFace { face, .. } => {
+        tree.failFontFace(face)
+        changed = true
+      }
+      _ => {
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+effect fn serializeKeyframeDeclarations(
+  tree: &UiTree<'static>,
+  ns: &SurfaceNamespace,
+  stage: &WireStage,
+  decls: &[Declaration],
+) -> String ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  let mut i: usize = 0
+  while i < decls.length {
+    if i > 0 {
+      run Bytes.append(&mut out, b"; ")
+    }
+    let mut handled = false
+    if decls[i].property == CssProperty.FontFamily {
+      if let Option<f32>.Some { value: num } = prop_convert.number(&decls[i].value) {
+        if num >= 0.0 && num <= 4294967295.0 {
+          let localFam = f32.toU32(num)
+          let famOpt = match lookupTempFamilyName(stage, localFam) {
+            Option<string<'_>>.Some { value } => Option<string<'_>>.some(value)
+            Option<string<'_>>.None => tree.fontFamilyText(resolveFamily(ns, stage, localFam))
+          }
+          if let Option<string<'_>>.Some { value: famText } = famOpt {
+            run Bytes.append(&mut out, b"font-family: ")
+            run Bytes.append(&mut out, String.utf8Bytes(famText))
+            if decls[i].important {
+              run Bytes.append(&mut out, b" !important")
+            }
+            handled = true
+          }
+        }
+      }
+    }
+    if !handled {
+      run prop_values.writeDeclaration(&mut out, &decls[i])
+    }
+    i = i + 1
+  }
+  let viewRes = String.fromUtf8(Bytes.asSlice(&out))
+  return match move viewRes {
+    Result<string<'_>, InvalidUtf8>.Success { value } => move run String.copy(value)
+    Result<string<'_>, InvalidUtf8>.Failure { .. } => move run String.copy("")
+  }
+}
+
+effect fn flushSegmentAndSettle(
+  tree: &mut UiTree<'static>,
+  ns: &mut SurfaceNamespace,
+  stage: &mut WireStage,
+  mutations: &mut List<Mutation>,
+  mutIndices: &mut List<u32>,
+) -> () ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(
+    flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices),
+  )
+  drop run settleImmediateStyleAndLoads(&mut tree)
+  match move res {
+    Result<(), UiMutationFailure | OutOfMemoryError>.Success { .. } => {}
+    Result<(), UiMutationFailure | OutOfMemoryError>.Failure { error } => {
+      fail move error
+    }
+  }
+}
+
+/// Applies plain-data `Mutation` items strictly within `rootId`'s isolated namespace and root context.
+///
+/// Matches all 58 `Mutation` variants exhaustively (no wildcard arm). Returns `true` if visual,
+/// style, content, or root state changed on `rootId`.
+pub effect fn applyMutationsIsolated(
+  tree: &mut UiTree<'static>,
+  ids: &mut GlobalIdAllocator,
+  ns: &mut SurfaceNamespace,
+  rootId: u32,
+  mut input: List<Mutation>,
+) -> bool ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  let mut stage = WireStage.make()
+  let mut mutations = List<Mutation>.make()
+  let mut mutIndices = List<u32>.make()
+  let mut visuallyDirty = false
+  let count = input.length()
+  let mut idx: usize = 0
+
+  while idx < count {
+    let mIdx = usize.toU32(idx)
+    let m = input.remove(0)
+    match move m {
+      Mutation.SetCustomProperty { id, state, name, value, important } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCustomProperty { id: gNode, state: state, name: move name, value: move value, important: important },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetStyleSheetOrder { root, sheets } => {
+        let mut sheetsMut = move sheets
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop sheetsMut
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root ID in batch") }
+        }
+        let sSlice = sheetsMut.asSlice()
+        let mut s: usize = 0
+        while s < sSlice.length {
+          if sSlice[s] == RESERVED_KEYFRAME_SHEET_ID {
+            drop sSlice
+            run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+            drop sheetsMut
+            input.clear()
+            fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("stylesheet ID collides with reserved keyframes sheet") }
+          }
+          s = s + 1
+        }
+        drop sSlice
+        if ns.keyframeSheetAdopted {
+          run sheetsMut.append(RESERVED_KEYFRAME_SHEET_ID)
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetStyleSheetOrder { root: rootId, sheets: move sheetsMut },
+        )
+        visuallyDirty = true
+      }
+      Mutation.LoadStyleSheet { root, sheet, source } => {
+        if let StyleSource.Url { .. } = &source {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop source
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported remote stylesheet URL load in UiHost") }
+        }
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop source
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.LoadStyleSheet { root: rootId, sheet: sheet, source: move source },
+        )
+        visuallyDirty = true
+      }
+      Mutation.AdoptStyleSheet { root, sheet, bytes } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop bytes
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.AdoptStyleSheet { root: rootId, sheet: sheet, bytes: move bytes },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ReplaceStyleSheet { root, sheet, bytes } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop bytes
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.ReplaceStyleSheet { root: rootId, sheet: sheet, bytes: move bytes },
+        )
+        visuallyDirty = true
+      }
+      Mutation.RemoveStyleSheet { root, sheet } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.RemoveStyleSheet { root: rootId, sheet: sheet },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetAnchor { id, target, options } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let gTarget = resolveNode(&ns.*, &stage, target)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetAnchor { id: gNode, target: gTarget, options: options },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearAnchor { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearAnchor { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.SetVirtualList { id, count: vCount, options } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetVirtualList { id: gNode, count: vCount, options: options },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetVirtualItems { id, items } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let mut remapped = List<VirtualItem>.make()
+        let sl = items.asSlice()
+        let mut vi: usize = 0
+        while vi < sl.length {
+          run remapped.append(VirtualItem {
+            index: sl[vi].index,
+            id: resolveNode(&ns.*, &stage, sl[vi].id),
+          })
+          vi = vi + 1
+        }
+        drop sl
+        drop items
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetVirtualItems { id: gNode, items: move remapped },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearVirtualList { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearVirtualList { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.Create { id, kind } => {
+        let existing = resolveTempNode(&ns.*, &stage, id)
+        let gNode = match existing {
+          Option<u32>.Some { value } => value
+          Option<u32>.None => ids.allocNode()
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Create { id: gNode, kind: kind })
+        if existing.isNone() {
+          run stage.tempNodes.append(IdPair { localId: id, globalId: gNode })
+          run stage.actions.append(StagedEntry {
+            mutEnd: mutations.length(),
+            action: StageAction.MapNode { localId: id, globalId: gNode },
+          })
+        }
+        visuallyDirty = true
+      }
+      Mutation.InsertBefore { parent, child, before } => {
+        let gParent = resolveNode(&ns.*, &stage, parent)
+        let gChild = resolveNode(&ns.*, &stage, child)
+        let gBefore = match before {
+          Option<u32>.Some { value } => Option<u32>.some(resolveNode(&ns.*, &stage, value))
+          Option<u32>.None => Option<u32>.None
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.InsertBefore { parent: gParent, child: gChild, before: gBefore },
+        )
+        visuallyDirty = true
+      }
+      Mutation.Remove { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Remove { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.Destroy { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Destroy { id: gNode })
+        run stage.tempNodes.append(IdPair { localId: id, globalId: MISSING_GLOBAL_ID })
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.UnmapNode { localId: id },
+        })
+        visuallyDirty = true
+      }
+      Mutation.SetStyle { id, state, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetStyle { id: gNode, state: state, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearStyle { id, state } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearStyle { id: gNode, state: state })
+        visuallyDirty = true
+      }
+      Mutation.SetText { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetText { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SetValue { id, value, baseRevision } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetValue { id: gNode, value: move value, baseRevision: baseRevision },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ForceValue { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ForceValue { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SubscribeGeometry { ids: localIds } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        ns.subscribedGeometry.clear()
+        let sl = localIds.asSlice()
+        let mut gi: usize = 0
+        while gi < sl.length {
+          let gid = resolveNode(&ns.*, &stage, sl[gi])
+          run ns.subscribedGeometry.append(gid)
+          gi = gi + 1
+        }
+        drop sl
+        drop localIds
+        ns.subscribedGeometryDirty = true
+      }
+      Mutation.SetSelection { id, anchor, focus } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetSelection { id: gNode, anchor: anchor, focus: focus },
+        )
+      }
+      Mutation.SetAttribute { id, attribute } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetAttribute { id: gNode, attribute: move attribute })
+        visuallyDirty = true
+      }
+      Mutation.SetRichText { id, value, marks, atoms } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetRichText { id: gNode, value: move value, marks: move marks, atoms: move atoms },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineMark { id, mark, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineMark { id: gNode, mark: mark, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineAtom { id, kind, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineAtom { id: gNode, kind: kind, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.Format { id, mark, on } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Format { id: gNode, mark: mark, on: on })
+        visuallyDirty = true
+      }
+      Mutation.InsertAtom { id, start, end, atom } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.InsertAtom { id: gNode, start: start, end: end, atom: move atom },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetListeners { id, flags } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetListeners { id: gNode, flags: flags })
+      }
+      Mutation.SetPassiveListeners { id, flags } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetPassiveListeners { id: gNode, flags: flags },
+        )
+      }
+      Mutation.OpenRoot { root, node, options } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, node)
+        let mut rootBatch = List<Mutation>.make()
+        run rootBatch.append(Mutation.OpenRoot { root: rootId, node: gNode, options: move options })
+        let needAdopt = !ns.keyframeSheetAdopted
+        if needAdopt {
+          let kfBytes = run compileKeyframesSheetBytes(&ns.*, &stage, mIdx)
+          run rootBatch.append(Mutation.AdoptStyleSheet {
+            root: rootId,
+            sheet: RESERVED_KEYFRAME_SHEET_ID,
+            bytes: move kfBytes,
+          })
+        }
+        let openRes = move run Effect.result(tree.apply(move rootBatch))
+        drop run settleImmediateStyleAndLoads(&mut tree)
+        match move openRes {
+          Result<(), TreeError | OutOfMemoryError>.Success { .. } => {
+            ns.rootOpen = true
+            if needAdopt {
+              ns.keyframeSheetAdopted = true
+            }
+            visuallyDirty = true
+          }
+          Result<(), TreeError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                let errIdx = treeErrorIndex(&te) |> Option<usize>.unwrapOr(0)
+                if errIdx > 0 {
+                  ns.rootOpen = true
+                }
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        }
+      }
+      Mutation.UpdateRoot { root, options } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.UpdateRoot { root: rootId, options: move options })
+        visuallyDirty = true
+      }
+      Mutation.CloseRoot { root } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let mut closeBatch = List<Mutation>.make()
+        run closeBatch.append(Mutation.CloseRoot { root: rootId })
+        let closeRes = move run Effect.result(tree.apply(move closeBatch))
+        ns.rootOpen = false
+        ns.keyframeSheetAdopted = false
+        let mut discard = List<RootEvent>.make()
+        run tree.takeRootEventsOf(rootId, &mut discard)
+        drop discard
+        drop run settleImmediateStyleAndLoads(&mut tree)
+        if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move closeRes {
+          match move error {
+            OutOfMemoryError oom => { fail move oom }
+            TreeError te => {
+              input.clear()
+              fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+            }
+          }
+        }
+        visuallyDirty = true
+      }
+      Mutation.Focus { id } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let switched = run tree.useRoot(rootId)
+        if switched {
+          let mut focBatch = List<Mutation>.make()
+          run focBatch.append(Mutation.Focus { id: gNode })
+          let focRes = move run Effect.result(tree.apply(move focBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move focRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+          visuallyDirty = true
+        } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unknown node ID in Mutation.Focus") }
+        }
+      }
+      Mutation.Blur => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        if run tree.useRoot(rootId) {
+          run tree.focusSlot(NONE)
+          visuallyDirty = true
+        }
+      }
+      Mutation.SetPointerCapture { id } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let switched = run tree.useRoot(rootId)
+        if switched {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.SetPointerCapture { id: gNode })
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unknown node ID in Mutation.SetPointerCapture") }
+        }
+      }
+      Mutation.ReleasePointerCapture => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        if run tree.useRoot(rootId) {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.ReleasePointerCapture)
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        }
+      }
+      Mutation.ScrollTo { id, x, y } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ScrollTo { id: gNode, x: x, y: y })
+        visuallyDirty = true
+      }
+      Mutation.ScrollIntoView { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ScrollIntoView { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.SetGrid { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetGrid { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SetSource { id, resource } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetSource { id: gNode, resource: gRes })
+        visuallyDirty = true
+      }
+      Mutation.SetCanvas { id, commands } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetCanvas { id: gNode, commands: move commands })
+        visuallyDirty = true
+      }
+      Mutation.SetCanvasSurface { id, surface, width, height, opaque } => {
+        if surface != NO_SURFACE && (surface == 0 || surface == MISSING_GLOBAL_ID) {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid canvas surface ID in SetCanvasSurface") }
+        }
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCanvasSurface { id: gNode, surface: surface, width: width, height: height, opaque: opaque },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetCanvasPixels { id, width, height, opaque, pixels } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCanvasPixels { id: gNode, width: width, height: height, opaque: opaque, pixels: move pixels },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SvgInsert { id, element, tag, parent, before } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SvgInsert { id: gNode, element: element, tag: move tag, parent: parent, before: before },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SvgRemove { id, element } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SvgRemove { id: gNode, element: element })
+        visuallyDirty = true
+      }
+      Mutation.SvgAttribute { id, element, name, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SvgAttribute { id: gNode, element: element, name: move name, value: move value },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineFontFamily { family, names } => {
+        let gFam = match resolveTempFamily(&ns.*, &stage, family) {
+          Option<u32>.Some { value } => value
+          Option<u32>.None => ids.allocFamily()
+        }
+        run stage.tempFamilies.append(IdPair { localId: family, globalId: gFam })
+        run stage.tempFamilyNames.append(FamilyNamePair {
+          localId: family,
+          names: run String.copy(String.view(&names)),
+        })
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineFontFamily { family: gFam, names: move names },
+        )
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.MapFamily { localId: family, globalId: gFam },
+        })
+        visuallyDirty = true
+      }
+      Mutation.DefineKeyframes { name, frames } => {
+        let mut stops = List<StoredKeyframeStop>.make()
+        let fSlice = frames.asSlice()
+        let mut fi: usize = 0
+        while fi < fSlice.length {
+          let cssStr = run serializeKeyframeDeclarations(&tree.*, &ns.*, &stage, fSlice[fi].declarations.asSlice())
+          run stops.append(StoredKeyframeStop {
+            offset: fSlice[fi].offset,
+            css: move cssStr,
+          })
+          fi = fi + 1
+        }
+        drop fSlice
+        drop frames
+        let rule = StoredKeyframes { name: move name, stops: move stops }
+        if ns.rootOpen && ns.keyframeSheetAdopted {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        }
+        let cloned = run cloneStoredKeyframes(&rule)
+        run upsertStoredKeyframes(&mut stage.tempKeyframes, move cloned)
+        let mutStart = mutations.length()
+        if ns.rootOpen && ns.keyframeSheetAdopted {
+          let sheetBytes = run compileKeyframesSheetBytes(&ns.*, &stage, mIdx)
+          run appendSegmentMutation(
+            &mut mutations,
+            &mut mutIndices,
+            mIdx,
+            Mutation.ReplaceStyleSheet {
+              root: rootId,
+              sheet: RESERVED_KEYFRAME_SHEET_ID,
+              bytes: move sheetBytes,
+            },
+          )
+          visuallyDirty = true
+        }
+        run stage.actions.append(StagedEntry {
+          mutEnd: if ns.rootOpen && ns.keyframeSheetAdopted { mutations.length() } else { mutStart },
+          action: StageAction.SaveKeyframes { rule: move rule },
+        })
+      }
+      Mutation.DefineImage { resource, data } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.DefineImage { resource: gRes, data: move data })
+        visuallyDirty = true
+      }
+      Mutation.DefineDecodedImage { resource, image } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineDecodedImage { resource: gRes, image: move image },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ReleaseResource { resource } => {
+        let gRes = resolveResource(&ns.*, &stage, resource)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ReleaseResource { resource: gRes })
+        run stage.tempResources.append(IdPair { localId: resource, globalId: MISSING_GLOBAL_ID })
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.UnmapResource { localId: resource },
+        })
+        visuallyDirty = true
+      }
+      Mutation.DefineIcon { resource, data } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.DefineIcon { resource: gRes, data: move data })
+        visuallyDirty = true
+      }
+      Mutation.LoadImage { resource, url } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.LoadImage { resource: gRes, url: move url })
+      }
+      Mutation.LoadIcon { resource, url } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.LoadIcon { resource: gRes, url: move url })
+      }
+      Mutation.DeclareFontFace { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported DeclareFontFace mutation in UiHost") }
+      }
+      Mutation.LoadFontFace { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported LoadFontFace mutation in UiHost") }
+      }
+      Mutation.LoadFontStylesheet { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported LoadFontStylesheet mutation in UiHost") }
+      }
+    }
+    idx = idx + 1
+  }
+
+  run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+  return visuallyDirty
+}

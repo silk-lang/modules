@@ -198,8 +198,11 @@ export class WebGPUHost {
     if (type.startsWith('?') && pointee(type) === 'u8') return Number(value);
     if (schema.objects[type]) return this.table.get(Number(value), type);
     if (schema.enums[type]) return this.enum(type, value);
-    if (schema.flags.includes(type)) return Number(value);
-    if (type === 'u64') return value === 0xffffffffffffffffn ? undefined : this.number(value);
+    if (schema.flags.includes(type)) return Number(typeof value === 'bigint' ? BigInt.asUintN(64, value) : value);
+    if (type === 'u64') {
+      const unsigned = typeof value === 'bigint' ? BigInt.asUintN(64, value) : BigInt(value);
+      return unsigned === 0xffffffffffffffffn ? undefined : this.number(unsigned);
+    }
     if (type.startsWith('?')) {
       if (!value) return undefined;
       return this.decode(pointee(type), this.raw(pointee(type), value));
@@ -477,8 +480,11 @@ export class WebGPUHost {
     for (let i = 0; i < args.length; i++) {
       const arg = fn.args[i];
       const scalar = schema.scalarRecords[arg.type];
-      raw[arg.name] = scalar ? scalar.path.reduceRight((value, field) => ({ [field]: value }), args[i])
-        : schema.layouts[arg.type] ? this.raw(arg.type, Number(args[i])) : args[i];
+      const argVal = arg.type === 'u64' || schema.flags.includes(arg.type)
+        ? BigInt.asUintN(64, BigInt(args[i]))
+        : args[i];
+      raw[arg.name] = scalar ? scalar.path.reduceRight((value, field) => ({ [field]: value }), argVal)
+        : schema.layouts[arg.type] ? this.raw(arg.type, Number(args[i])) : argVal;
     }
     const result = this.operation(fn, raw);
     if (sret) { this.put(fn.result, sret, result); return; }

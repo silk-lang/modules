@@ -1,0 +1,1263 @@
+//! Target-neutral SVG host baking `ProcessingMode.SecureStatic` SVGs into `RGBA8Unorm` GPU textures.
+//!
+//! Zero dependency on `ui-tree` or `ui-assets`. Lazily creates `gpu_scene.SceneRenderer` on first
+//! bake, supports zero-font fallback `MediaEnvironment`, and maintains an 8-entry LRU cache of
+//! `HostStyles` keyed by `(fontEpoch, width, height)`.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_render.resources { GpuTexture, ResourceStore, TextureHandle }
+import gpu_scene.renderer { SceneRenderer }
+import gpu_scene.scene { Scene as GpuScene }
+import read_fonts.lib { FontRef, ReadError }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u8
+import silk.num.u32
+import silk.num.usize
+import svg_core.document_styles
+import svg_core.font_metrics { FontMetricsError, Orientation }
+import svg_core.font_metrics
+import svg_core.resources { DataOnly, Limits as ResourceLimits, Policy, ProcessingMode, Resolver, ResourceError, ResourceKind, Response }
+import svg_core.scene { DisplayList, HitTarget, RenderError, RenderOptions }
+import svg_core.structure { Options as StructureOptions, SourceId }
+import svg_core.stylesheets { HostStyles }
+import svg_core.url { Url, UrlError }
+import svg_css.colors { Color, Context as ColorContext }
+import svg_css.media_features { Environment as MediaEnvironment }
+import svg_css.tokens { Limits }
+import svg_fonts.database { FontDatabase, Generic }
+import svg_gpu.scene as svg_gpu_scene
+import svg_render.environment { Environment }
+import svg_render.environment
+import svg_render.lib { Animated }
+import svg_render.lib as svg_render
+import vector.pixmap { Rgba8 }
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+const STYLE_CACHE_CAP: usize = 8
+
+/// Typed error union raised when validating, parsing, or GPU-baking SVG documents.
+/// Security & animation execution mode for retained SVG documents.
+pub enum SvgSecurityMode {
+  SecureStatic,
+  SecureAnimated,
+  HostAssetsStatic,
+  HostAssetsAnimated,
+}
+
+fn processingModeFor(mode: SvgSecurityMode) -> ProcessingMode {
+  return match mode {
+    SvgSecurityMode.SecureStatic => ProcessingMode.SecureStatic
+    SvgSecurityMode.SecureAnimated => ProcessingMode.SecureAnimated
+    SvgSecurityMode.HostAssetsStatic => ProcessingMode.Static
+    SvgSecurityMode.HostAssetsAnimated => ProcessingMode.Animated
+  }
+}
+
+fn isAnimatedSecurityMode(mode: SvgSecurityMode) -> bool {
+  return match mode {
+    SvgSecurityMode.SecureAnimated => true
+    SvgSecurityMode.HostAssetsAnimated => true
+    _ => false
+  }
+}
+
+fn usesHostAssetResolver(mode: SvgSecurityMode) -> bool {
+  return match mode {
+    SvgSecurityMode.HostAssetsStatic => true
+    SvgSecurityMode.HostAssetsAnimated => true
+    _ => false
+  }
+}
+
+/// Result returned by [`SvgHost.hitTestDocument`].
+pub struct SvgHitResult {
+  pub hit: bool,
+  pub documentId: u32,
+  pub nodeId: u32,
+  pub hasHost: bool,
+  pub hostDocumentId: u32,
+  pub hostNodeId: u32,
+}
+
+impl Copy for SvgHitResult {}
+
+impl SvgHitResult {
+  pub fn miss() -> SvgHitResult {
+    return SvgHitResult {
+      hit: false,
+      documentId: 0,
+      nodeId: 0,
+      hasHost: false,
+      hostDocumentId: 0,
+      hostNodeId: 0,
+    }
+  }
+}
+
+struct HostAssetEntry {
+  url: Bytes,
+  bytes: Bytes,
+  mediaType: Bytes,
+}
+
+fn svgBytesEqual(a: &[u8], b: &[u8]) -> bool {
+  if a.length != b.length {
+    return false
+  }
+  let mut i: usize = 0
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+/// Engine-scoped in-memory external asset map used in `HostAssets*` SVG modes (no filesystem/network I/O).
+pub struct HostAssetStore {
+  entries: List<HostAssetEntry>,
+  epoch: u64,
+}
+
+impl HostAssetStore {
+  pub fn make() -> HostAssetStore {
+    return HostAssetStore {
+      entries: List<HostAssetEntry>.make(),
+      epoch: 1,
+    }
+  }
+
+  pub fn assetEpoch(self: &Self) -> u64 {
+    return self.epoch
+  }
+
+  /// Registers or replaces an asset payload for `url` (`mediaType` optional) and bumps `assetEpoch`.
+  pub effect fn registerAsset(
+    self: &mut Self,
+    url: &[u8],
+    bytes: &[u8],
+    mediaType: &[u8],
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let urlCopy = run Bytes.copy(url)
+    let bytesCopy = run Bytes.copy(bytes)
+    let mtCopy = run Bytes.copy(mediaType)
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      if svgBytesEqual(Bytes.asSlice(&self.entries.asSlice()[i].url), url) {
+        self.entries.set(
+          i,
+          HostAssetEntry { url: move urlCopy, bytes: move bytesCopy, mediaType: move mtCopy },
+        )
+        self.epoch = self.epoch + 1
+        return ()
+      }
+      i = i + 1
+    }
+    run self.entries.append(
+      HostAssetEntry { url: move urlCopy, bytes: move bytesCopy, mediaType: move mtCopy },
+    )
+    self.epoch = self.epoch + 1
+  }
+
+  /// Removes `url` from the store if present and bumps `assetEpoch`.
+  pub fn removeAsset(self: &mut Self, url: &[u8]) -> bool {
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      if svgBytesEqual(Bytes.asSlice(&self.entries.asSlice()[i].url), url) {
+        drop self.entries.remove(i)
+        self.epoch = self.epoch + 1
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  /// Removes all registered assets and bumps `assetEpoch`.
+  pub fn clear(self: &mut Self) -> () {
+    self.entries.clear()
+    self.epoch = self.epoch + 1
+  }
+
+  fn lookup(self: &Self, fullUrl: &[u8], withoutFragment: &[u8]) -> Option<&HostAssetEntry> {
+    let slice = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if svgBytesEqual(Bytes.asSlice(&slice[i].url), fullUrl) {
+        return Option<&HostAssetEntry>.some(&slice[i])
+      }
+      i = i + 1
+    }
+    if withoutFragment.length < fullUrl.length {
+      i = 0
+      while i < slice.length {
+        if svgBytesEqual(Bytes.asSlice(&slice[i].url), withoutFragment) {
+          return Option<&HostAssetEntry>.some(&slice[i])
+        }
+        i = i + 1
+      }
+    }
+    return Option<&HostAssetEntry>.None
+  }
+}
+
+struct HostAssetResolver<'a> {
+  store: &'a HostAssetStore,
+  limits: ResourceLimits,
+}
+
+impl<'a> HostAssetResolver<'a> {
+  effect fn fetch(
+    self: &mut Self,
+    url: &Url,
+    _kind: ResourceKind,
+  ) -> Response ! ResourceError | OutOfMemoryError ? &mut Allocator {
+    let fullUrl = Url.bytes(url)
+    let stripped = Url.withoutFragment(url)
+    match self.store.lookup(fullUrl, stripped) {
+      Option<&HostAssetEntry>.Some { value: entry } => {
+        if Bytes.length(&entry.bytes) > self.limits.maxResourceBytes {
+          fail ResourceError.TooLarge
+        }
+        let body = run Bytes.copy(Bytes.asSlice(&entry.bytes))
+        let mt = if Bytes.length(&entry.mediaType) > 0 {
+          Option<Bytes>.some(move run Bytes.copy(Bytes.asSlice(&entry.mediaType)))
+        } else {
+          Option<Bytes>.None
+        }
+        return Response {
+          bytes: move body,
+          finalUrl: Option<Url>.None,
+          mediaType: move mt,
+          charset: Option<Bytes>.None,
+        }
+      }
+      Option<&HostAssetEntry>.None => {
+        fail ResourceError.BlockedLocation
+      }
+    }
+  }
+}
+
+impl<'a> Resolver for HostAssetResolver<'a> {
+  fetch: HostAssetResolver.fetch
+}
+
+pub union SvgHostError {
+  EmptyMarkup,
+  InvalidSize,
+  InvalidDocument,
+  Render { pub inner: RenderError },
+  Gfx { pub inner: GfxError },
+}
+
+struct CachedHostStyles {
+  fontEpoch: u64,
+  width: u32,
+  height: u32,
+  media: MediaEnvironment,
+  fontShorthand: Bytes,
+  styles: HostStyles,
+  lastUsed: u64,
+}
+
+fn defaultPalette() -> ColorContext {
+  return ColorContext.make(
+    Color.srgb(0.0, 0.0, 0.0, 1.0),
+    [
+      Color.srgb(0.0, 0.25, 0.65, 1.0),
+      Color.srgb(1.0, 1.0, 1.0, 1.0),
+      Color.srgb(0.75, 0.0, 0.0, 1.0),
+      Color.srgb(0.3, 0.3, 0.3, 1.0),
+      Color.srgb(0.94, 0.94, 0.94, 1.0),
+      Color.srgb(0.0, 0.0, 0.0, 1.0),
+      Color.srgb(1.0, 1.0, 1.0, 1.0),
+      Color.srgb(0.0, 0.0, 0.0, 1.0),
+      Color.srgb(1.0, 1.0, 1.0, 1.0),
+      Color.srgb(0.0, 0.0, 0.0, 1.0),
+      Color.srgb(0.4, 0.4, 0.4, 1.0),
+      Color.srgb(0.0, 0.25, 0.65, 1.0),
+      Color.srgb(1.0, 1.0, 1.0, 1.0),
+      Color.srgb(0.0, 0.2, 0.7, 1.0),
+      Color.srgb(1.0, 0.9, 0.0, 1.0),
+      Color.srgb(0.0, 0.0, 0.0, 1.0),
+      Color.srgb(0.0, 0.25, 0.65, 1.0),
+      Color.srgb(1.0, 1.0, 1.0, 1.0),
+      Color.srgb(0.4, 0.1, 0.55, 1.0),
+    ],
+  )
+}
+
+effect fn fontShorthandFor(family: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let mut font = Bytes.make()
+  run Bytes.append(&mut font, b"16px \"")
+  let mut start: usize = 0
+  let mut index: usize = 0
+  while index < family.length {
+    let byte = family[index]
+    if byte == 34 || byte == 92 {
+      run Bytes.append(&mut font, Slice.view<u8>(family, start, index - start))
+      run Bytes.append(&mut font, b"\\")
+      start = index
+    }
+    index = index + 1
+  }
+  run Bytes.append(&mut font, Slice.view<u8>(family, start, family.length - start))
+  run Bytes.append(&mut font, b"\"")
+  return move font
+}
+
+effect fn liftRenderError(error: RenderError) -> never ! SvgHostError {
+  fail SvgHostError.Render { inner: move error }
+}
+
+effect fn liftUrlError(error: UrlError) -> never ! SvgHostError {
+  drop error
+  fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+}
+
+effect fn buildStyleCacheEntry(
+  fonts: &FontDatabase,
+  primaryFamily: &[u8],
+  fontEpoch: u64,
+  width: u32,
+  height: u32,
+  tick: u64,
+) -> CachedHostStyles ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+  let w = u32.toF64(width)
+  let h = u32.toF64(height)
+  let mut media = MediaEnvironment.headless(w, h)
+  let mut shorthand = Bytes.make()
+  if fonts.faceCount() > 0 && primaryFamily.length > 0 {
+    let mut sans = List<usize>.make()
+    run fonts.generic(Generic.SansSerif, &mut sans)
+    let seedIdx: usize = if sans.length() > 0 { sans.asSlice()[0] } else { 0 }
+    let faceData = fonts.data(seedIdx)
+    let faceMeta = fonts.face(seedIdx)
+    match move FontRef.fromIndex(faceData, faceMeta.index) {
+      Result<FontRef<'_>, ReadError>.Success { value: face } => {
+        match move run Effect.result(
+          font_metrics.fromFont(&face, &[], 16.0, w, h, Orientation.Horizontal),
+        ) {
+          Result<font_metrics.FontContext, FontMetricsError | OutOfMemoryError>.Success { value: fc } => {
+            media.initial = fc.dimensions
+            shorthand = move run fontShorthandFor(primaryFamily)
+          }
+          Result<font_metrics.FontContext, FontMetricsError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              FontMetricsError _ => {
+                run Bytes.append(&mut shorthand, b"16px sans-serif")
+              }
+            }
+          }
+        }
+      }
+      Result<FontRef<'_>, ReadError>.Failure { .. } => {
+        run Bytes.append(&mut shorthand, b"16px sans-serif")
+      }
+    }
+  } else {
+    run Bytes.append(&mut shorthand, b"16px sans-serif")
+  }
+
+  let limits = Limits.make()
+  let mut styles = run HostStyles.make(document_styles.uaSheet(), &media, &limits)
+  let shSlice = Bytes.asSlice(&shorthand)
+  let famSlice = Slice.view<u8>(shSlice, 5, shSlice.length - 5)
+  run environment.prepareFonts(
+    &mut styles,
+    famSlice,
+    &[shSlice, shSlice, shSlice, shSlice, shSlice, shSlice],
+    &media.initial,
+    &defaultPalette(),
+    &limits,
+  )
+  return CachedHostStyles {
+    fontEpoch: fontEpoch,
+    width: width,
+    height: height,
+    media: media,
+    fontShorthand: move shorthand,
+    styles: move styles,
+    lastUsed: tick,
+  }
+}
+
+effect fn parseAndRecordSvg(
+  baseRef: &Url,
+  cached: &CachedHostStyles,
+  fonts: &FontDatabase,
+  markup: &[u8],
+  width: u32,
+  height: u32,
+) -> GpuScene ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+  let shSlice = Bytes.asSlice(&cached.fontShorthand)
+  let famSlice = Slice.view<u8>(shSlice, 5, shSlice.length - 5)
+
+  let mut structOpts = StructureOptions.defaults()
+  structOpts.policy = Policy {
+    mode: ProcessingMode.SecureStatic,
+    limits: ResourceLimits.defaults(),
+  }
+
+  let policyLimits = structOpts.policy.limits
+  let env = Environment {
+    base: baseRef,
+    media: cached.media,
+    colors: defaultPalette(),
+    fontFamily: famSlice,
+    systemFonts: [shSlice, shSlice, shSlice, shSlice, shSlice, shSlice],
+    cssLimits: Limits.make(),
+    structure: move structOpts,
+    fonts: fonts,
+    styles: Option<&HostStyles>.some(&cached.styles),
+  }
+
+  let mut ro = RenderOptions.make()
+  ro.width = width
+  ro.height = height
+
+  let mut resolver = DataOnly.make(policyLimits)
+  let tree = run Effect.catch<RenderError>(
+    svg_render.parse(markup, &ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+    liftRenderError,
+  )
+  let list = run Effect.catch<RenderError>(svg_render.record(move tree), liftRenderError)
+
+  let mut gpuScene = GpuScene.make(list.width, list.height)
+  drop run Effect.catch<RenderError>(svg_gpu_scene.record(&list, &mut gpuScene), liftRenderError)
+  return move gpuScene
+}
+
+effect fn renderSceneToHandle(
+  renderer: &mut SceneRenderer,
+  gfx: &GfxDevice,
+  resources: &ResourceStore,
+  gpuScene: &GpuScene,
+  targetHandle: TextureHandle,
+) -> () ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+  let texRec = match move run Effect.result(resources.getTexture(gfx, targetHandle)) {
+    Result<&GpuTexture, GfxError>.Success { value } => value
+    Result<&GpuTexture, GfxError>.Failure { error } => {
+      fail SvgHostError.Gfx { inner: move error }
+    }
+  }
+  let renderRes = move run Effect.result(
+    renderer.render(&gfx.device, &gfx.queue, gpuScene, &texRec.view, Rgba8.make(0, 0, 0, 0)),
+  )
+  match move renderRes {
+    Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError ge => { fail SvgHostError.Gfx { inner: GfxError.WebGpu { inner: move ge } } }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+}
+
+/// Retained lazy SVG GPU renderer with synchronized fonts and an 8-entry `(fontEpoch, w, h)` style LRU.
+struct SvgDocumentSlot {
+  id: u32,
+  mode: SvgSecurityMode,
+  width: u32,
+  height: u32,
+  markup: Bytes,
+  animated: Animated,
+  hasCssAnimHint: bool,
+  lastDisplayList: Option<DisplayList>,
+  cachedTexture: TextureHandle,
+  cachedWidth: u32,
+  cachedHeight: u32,
+  bakedFontEpoch: u64,
+  bakedAssetEpoch: u64,
+  bakedTimeSec: f64,
+  dirty: bool,
+}
+
+fn containsAsciiCaseInsensitive(haystack: &[u8], lowerNeedle: &[u8]) -> bool {
+  if lowerNeedle.length == 0 || haystack.length < lowerNeedle.length {
+    return false
+  }
+  let limit = haystack.length - lowerNeedle.length + 1
+  let mut i: usize = 0
+  while i < limit {
+    let mut j: usize = 0
+    let mut matched = true
+    while j < lowerNeedle.length {
+      let mut b = haystack[i + j]
+      if b >= 65 && b <= 90 {
+        b = b + 32
+      }
+      if b != lowerNeedle[j] {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn detectCssAnimHint(markup: &[u8]) -> bool {
+  return containsAsciiCaseInsensitive(markup, b"keyframes")
+    || containsAsciiCaseInsensitive(markup, b"animation")
+}
+
+effect fn parseAnimatedDoc(
+  baseRef: &Url,
+  cached: &CachedHostStyles,
+  fonts: &FontDatabase,
+  markup: &[u8],
+  mode: SvgSecurityMode,
+  assets: &HostAssetStore,
+) -> Animated ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+  let shSlice = Bytes.asSlice(&cached.fontShorthand)
+  let famSlice = Slice.view<u8>(shSlice, 5, shSlice.length - 5)
+
+  let mut structOpts = StructureOptions.defaults()
+  structOpts.policy = Policy {
+    mode: processingModeFor(mode),
+    limits: ResourceLimits.defaults(),
+  }
+
+  let policyLimits = structOpts.policy.limits
+  let env = Environment {
+    base: baseRef,
+    media: cached.media,
+    colors: defaultPalette(),
+    fontFamily: famSlice,
+    systemFonts: [shSlice, shSlice, shSlice, shSlice, shSlice, shSlice],
+    cssLimits: Limits.make(),
+    structure: move structOpts,
+    fonts: fonts,
+    styles: Option<&HostStyles>.some(&cached.styles),
+  }
+
+  if usesHostAssetResolver(mode) {
+    let mut resolver = HostAssetResolver { store: assets, limits: policyLimits }
+    return run Effect.catch<RenderError>(
+      svg_render.parseAnimated(markup, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+      liftRenderError,
+    )
+  }
+  let mut resolver = DataOnly.make(policyLimits)
+  return run Effect.catch<RenderError>(
+    svg_render.parseAnimated(markup, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+    liftRenderError,
+  )
+}
+
+effect fn sampleAnimatedToListAndScene(
+  animated: &mut Animated,
+  baseRef: &Url,
+  cached: &CachedHostStyles,
+  fonts: &FontDatabase,
+  mode: SvgSecurityMode,
+  width: u32,
+  height: u32,
+  timeSec: f64,
+  assets: &HostAssetStore,
+  outScene: &mut GpuScene,
+) -> DisplayList ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+  let shSlice = Bytes.asSlice(&cached.fontShorthand)
+  let famSlice = Slice.view<u8>(shSlice, 5, shSlice.length - 5)
+
+  let mut structOpts = StructureOptions.defaults()
+  structOpts.policy = Policy {
+    mode: processingModeFor(mode),
+    limits: ResourceLimits.defaults(),
+  }
+
+  let policyLimits = structOpts.policy.limits
+  let env = Environment {
+    base: baseRef,
+    media: cached.media,
+    colors: defaultPalette(),
+    fontFamily: famSlice,
+    systemFonts: [shSlice, shSlice, shSlice, shSlice, shSlice, shSlice],
+    cssLimits: Limits.make(),
+    structure: move structOpts,
+    fonts: fonts,
+    styles: Option<&HostStyles>.some(&cached.styles),
+  }
+
+  let mut ro = RenderOptions.make()
+  ro.width = width
+  ro.height = height
+  ro.time = if isAnimatedSecurityMode(mode) { timeSec } else { 0.0 }
+
+  let list = if usesHostAssetResolver(mode) {
+    let mut resolver = HostAssetResolver { store: assets, limits: policyLimits }
+    move run Effect.catch<RenderError>(
+      animated.frame(&ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+      liftRenderError,
+    )
+  } else {
+    let mut resolver = DataOnly.make(policyLimits)
+    move run Effect.catch<RenderError>(
+      animated.frame(&ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+      liftRenderError,
+    )
+  }
+
+  let mut gpuScene = GpuScene.make(list.width, list.height)
+  drop run Effect.catch<RenderError>(svg_gpu_scene.record(&list, &mut gpuScene), liftRenderError)
+  outScene.* = move gpuScene
+  return move list
+}
+
+fn slotNeedsBake(
+  slot: &SvgDocumentSlot,
+  timeSec: f64,
+  fontEpoch: u64,
+  assetEpoch: u64,
+) -> bool {
+  let assetChanged = usesHostAssetResolver(slot.mode) && slot.bakedAssetEpoch != assetEpoch
+  let fontChanged = slot.bakedFontEpoch != fontEpoch
+  let docAnimated = isAnimatedSecurityMode(slot.mode)
+    && (slot.animated.animated() || slot.hasCssAnimHint)
+  let timeChanged = docAnimated && slot.bakedTimeSec != timeSec
+  return slot.dirty
+    || !slot.cachedTexture.handle.isValid()
+    || slot.cachedWidth != slot.width
+    || slot.cachedHeight != slot.height
+    || fontChanged
+    || assetChanged
+    || timeChanged
+}
+
+pub struct SvgHost {
+  renderer: Option<SceneRenderer>,
+  fonts: FontDatabase,
+  syncedEpoch: u64,
+  syncedFontCount: usize,
+  primaryFamily: Bytes,
+  baseUrl: Option<Url>,
+  styleCache: List<CachedHostStyles>,
+  lruTick: u64,
+  documents: List<SvgDocumentSlot>,
+  nextDocId: u32,
+}
+
+impl SvgHost {
+  /// Constructs a lazy SVG host with zero initial GPU allocations.
+  pub fn make() -> SvgHost {
+    return SvgHost {
+      renderer: Option<SceneRenderer>.none(),
+      fonts: FontDatabase.make(),
+      syncedEpoch: 0,
+      syncedFontCount: 0,
+      primaryFamily: Bytes.make(),
+      baseUrl: Option<Url>.None,
+      styleCache: List<CachedHostStyles>.make(),
+      lruTick: 0,
+      documents: List<SvgDocumentSlot>.make(),
+      nextDocId: 1,
+    }
+  }
+
+  /// Constructs a lazy SVG host seeded from an existing `FontDatabase` with zero font-byte
+  /// copies (`baseFontCount` avoids re-adding already-copied owned base fonts on `syncFonts`).
+  pub effect fn makeWithBase(
+    base: &FontDatabase,
+    baseFontCount: usize,
+  ) -> SvgHost ! OutOfMemoryError ? &mut Allocator {
+    let mut host = SvgHost.make()
+    run host.fonts.appendFrom(base)
+    host.syncedFontCount = baseFontCount
+    let mut sans = List<usize>.make()
+    run host.fonts.generic(Generic.SansSerif, &mut sans)
+    let seedIdx: usize = if sans.length() > 0 { sans.asSlice()[0] } else { 0 }
+    if host.fonts.faceCount() > seedIdx {
+      let families = &host.fonts.face(seedIdx).families
+      if families.length() > 0 {
+        run Bytes.append(&mut host.primaryFamily, Bytes.asSlice(&families.asSlice()[0]))
+        if sans.length() == 0 {
+          run host.fonts.addGeneric(Generic.SansSerif, Bytes.asSlice(&host.primaryFamily))
+          run host.fonts.addGeneric(Generic.Serif, Bytes.asSlice(&host.primaryFamily))
+        }
+      }
+    }
+    return move host
+  }
+
+  /// Borrows this host's `FontDatabase`.
+  pub fn fontDatabase(self: &Self) -> &FontDatabase {
+    return &self.fonts
+  }
+
+  pub fn isRendererInitialized(self: &Self) -> bool {
+    return self.renderer.isSome()
+  }
+
+  pub fn styleCacheLen(self: &Self) -> usize {
+    return self.styleCache.length()
+  }
+
+  pub fn fontEpoch(self: &Self) -> u64 {
+    return self.syncedEpoch
+  }
+
+  /// Synchronizes `self.fonts` with the engine's `fontEpoch` and validated font sources.
+  pub effect fn syncFonts(
+    self: &mut Self,
+    fontEpoch: u64,
+    fontSources: &[Bytes],
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if self.syncedEpoch == fontEpoch && self.syncedFontCount == fontSources.length {
+      return ()
+    }
+    while self.syncedFontCount < fontSources.length {
+      let copy = run Bytes.copy(Bytes.asSlice(&fontSources[self.syncedFontCount]))
+      let hadFaces = self.fonts.faceCount() > 0
+      let added = run self.fonts.add(move copy)
+      if added > 0 && !hadFaces && self.primaryFamily.length() == 0 {
+        let families = &self.fonts.face(0).families
+        if families.length() > 0 {
+          run Bytes.append(&mut self.primaryFamily, Bytes.asSlice(&families.asSlice()[0]))
+          run self.fonts.addGeneric(Generic.SansSerif, Bytes.asSlice(&self.primaryFamily))
+          run self.fonts.addGeneric(Generic.Serif, Bytes.asSlice(&self.primaryFamily))
+        }
+      }
+      self.syncedFontCount = self.syncedFontCount + 1
+    }
+    self.syncedEpoch = fontEpoch
+  }
+
+  effect fn ensureBaseUrl(self: &mut Self) -> () ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    if self.baseUrl.isNone() {
+      let url = run Effect.catch<UrlError>(Url.parseAbsolute(b"about:blank"), liftUrlError)
+      self.baseUrl = Option<Url>.some(move url)
+    }
+  }
+
+  effect fn ensureStyleEntry(
+    self: &mut Self,
+    fontEpoch: u64,
+    width: u32,
+    height: u32,
+  ) -> usize ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    self.lruTick = self.lruTick + 1
+    let tick = self.lruTick
+    let cache = self.styleCache.asMutSlice()
+    let mut i: usize = 0
+    while i < cache.length {
+      if cache[i].fontEpoch == fontEpoch && cache[i].width == width && cache[i].height == height {
+        cache[i].lastUsed = tick
+        return i
+      }
+      i = i + 1
+    }
+
+    let entry = move run buildStyleCacheEntry(
+      &self.fonts,
+      Bytes.asSlice(&self.primaryFamily),
+      fontEpoch,
+      width,
+      height,
+      tick,
+    )
+    if self.styleCache.length() < STYLE_CACHE_CAP {
+      let idx = self.styleCache.length()
+      run self.styleCache.append(move entry)
+      return idx
+    }
+
+    let items = self.styleCache.asSlice()
+    let mut victim: usize = 0
+    let mut oldest = items[0].lastUsed
+    let mut k: usize = 1
+    while k < items.length {
+      if items[k].lastUsed < oldest {
+        oldest = items[k].lastUsed
+        victim = k
+      }
+      k = k + 1
+    }
+    self.styleCache.set(victim, move entry)
+    return victim
+  }
+
+  /// Parses `markup` in `ProcessingMode.SecureStatic`, lowers to `gpu_scene.Scene`, lazily creates
+  /// `SceneRenderer`, allocates an `RGBA8Unorm` render target, and renders + submits a single frame.
+  pub effect fn bakeSvg(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    markup: &[u8],
+    width: u32,
+    height: u32,
+    fontEpoch: u64,
+    fontSources: &[Bytes],
+  ) -> TextureHandle ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    if markup.length == 0 {
+      fail SvgHostError.EmptyMarkup
+    }
+    if width == 0 || height == 0 {
+      fail SvgHostError.InvalidSize
+    }
+    run self.syncFonts(fontEpoch, fontSources)
+    run self.ensureBaseUrl()
+    let cacheIdx = run self.ensureStyleEntry(fontEpoch, width, height)
+
+    let gpuScene = match &self.baseUrl {
+      Option<Url>.Some { value: baseRef } => move run parseAndRecordSvg(
+        &baseRef,
+        &self.styleCache.asSlice()[cacheIdx],
+        &self.fonts,
+        markup,
+        width,
+        height,
+      )
+      Option<Url>.None => {
+        fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+      }
+    }
+
+    if self.renderer.isNone() {
+      let r = match move run Effect.result(SceneRenderer.make(&gfx.device)) {
+        Result<SceneRenderer, GpuError>.Success { value } => move value
+        Result<SceneRenderer, GpuError>.Failure { error } => {
+          fail SvgHostError.Gfx { inner: GfxError.WebGpu { inner: move error } }
+        }
+      }
+      self.renderer = Option<SceneRenderer>.some(move r)
+    }
+
+    let targetHandle = match move run Effect.result(
+      resources.createRenderTarget(gfx, b"gfx-svg-surface", width, height, sys.WGPUTextureFormat_RGBA8Unorm),
+    ) {
+      Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+      Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail SvgHostError.Gfx { inner: move ge } }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+
+    match &mut self.renderer {
+      Option<SceneRenderer>.Some { value: r } => {
+        let rr = move run Effect.result(
+          renderSceneToHandle(&mut r, gfx, &resources.*, &gpuScene, targetHandle),
+        )
+        match move rr {
+          Result<(), SvgHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), SvgHostError | OutOfMemoryError>.Failure { error } => {
+            drop run Effect.result(resources.destroyTexture(gfx, targetHandle))
+            match move error {
+              SvgHostError se => { fail move se }
+              OutOfMemoryError oom => { fail move oom }
+            }
+          }
+        }
+      }
+      Option<SceneRenderer>.None => {}
+    }
+
+    return targetHandle
+  }
+
+  effect fn findDocumentIndex(self: &Self, docId: u32) -> usize ! SvgHostError {
+    let slice = self.documents.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      if slice[i].id == docId {
+        return i
+      }
+      i = i + 1
+    }
+    fail SvgHostError.InvalidDocument
+  }
+
+  /// Parses & retains an SVG document slot (with SMIL/CSS animation and host-asset support).
+  pub effect fn createDocument(
+    self: &mut Self,
+    markup: &[u8],
+    mode: SvgSecurityMode,
+    width: u32,
+    height: u32,
+    fontEpoch: u64,
+    fontSources: &[Bytes],
+    assets: &HostAssetStore,
+  ) -> u32 ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    if markup.length == 0 {
+      fail SvgHostError.EmptyMarkup
+    }
+    if width == 0 || height == 0 {
+      fail SvgHostError.InvalidSize
+    }
+    run self.syncFonts(fontEpoch, fontSources)
+    run self.ensureBaseUrl()
+    let cacheIdx = run self.ensureStyleEntry(fontEpoch, width, height)
+
+    let animated = match &self.baseUrl {
+      Option<Url>.Some { value: baseRef } => move run parseAnimatedDoc(
+        &baseRef,
+        &self.styleCache.asSlice()[cacheIdx],
+        &self.fonts,
+        markup,
+        mode,
+        assets,
+      )
+      Option<Url>.None => {
+        fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+      }
+    }
+
+    let id = self.nextDocId
+    self.nextDocId = self.nextDocId + 1
+    let markupCopy = run Bytes.copy(markup)
+    let cssAnim = isAnimatedSecurityMode(mode) && detectCssAnimHint(markup)
+    run self.documents.append(SvgDocumentSlot {
+      id: id,
+      mode: mode,
+      width: width,
+      height: height,
+      markup: move markupCopy,
+      animated: move animated,
+      hasCssAnimHint: cssAnim,
+      lastDisplayList: Option<DisplayList>.None,
+      cachedTexture: TextureHandle.invalid(),
+      cachedWidth: 0,
+      cachedHeight: 0,
+      bakedFontEpoch: fontEpoch,
+      bakedAssetEpoch: assets.assetEpoch(),
+      bakedTimeSec: -1.0,
+      dirty: true,
+    })
+    return id
+  }
+
+  /// Destroys retained SVG document `docId` and releases its cached GPU render target.
+  pub effect fn destroyDocument(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    docId: u32,
+  ) -> () ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findDocumentIndex(docId)
+    let slot = self.documents.remove(idx)
+    if slot.cachedTexture.handle.isValid() {
+      drop run Effect.result(resources.destroyTexture(gfx, slot.cachedTexture))
+    }
+    drop slot
+  }
+
+  /// Updates logical output size of retained SVG document `docId` and marks it dirty.
+  pub effect fn resizeDocument(
+    self: &mut Self,
+    docId: u32,
+    width: u32,
+    height: u32,
+  ) -> () ! SvgHostError {
+    if width == 0 || height == 0 {
+      fail SvgHostError.InvalidSize
+    }
+    let idx = run self.findDocumentIndex(docId)
+    let slot = &mut self.documents.asMutSlice()[idx]
+    if slot.width != width || slot.height != height {
+      slot.width = width
+      slot.height = height
+      slot.dirty = true
+    }
+  }
+
+  /// Explicitly marks retained SVG document `docId` dirty.
+  pub effect fn markDocumentDirty(self: &mut Self, docId: u32) -> () ! SvgHostError {
+    let idx = run self.findDocumentIndex(docId)
+    let slot = &mut self.documents.asMutSlice()[idx]
+    slot.dirty = true
+  }
+
+  /// Returns `true` if `docId` is currently dirty.
+  pub effect fn isDocumentDirty(self: &Self, docId: u32) -> bool ! SvgHostError {
+    let idx = run self.findDocumentIndex(docId)
+    return self.documents.asSlice()[idx].dirty
+  }
+
+  /// Returns `true` if `bakeDocumentIfDirty` would re-bake `docId` at `(timeSec, fontEpoch, assets)`.
+  pub effect fn needsBakeDocument(
+    self: &Self,
+    docId: u32,
+    timeSec: f64,
+    fontEpoch: u64,
+    assets: &HostAssetStore,
+  ) -> bool ! SvgHostError {
+    let idx = run self.findDocumentIndex(docId)
+    return slotNeedsBake(&self.documents.asSlice()[idx], timeSec, fontEpoch, assets.assetEpoch())
+  }
+
+  /// Number of retained SVG documents on this host.
+  pub fn documentCount(self: &Self) -> usize {
+    return self.documents.length()
+  }
+
+  /// Bakes retained SVG document `docId` when dirty, resized, font/asset-epoch changed, or animated time moved.
+  pub effect fn bakeDocumentIfDirty(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    docId: u32,
+    timeSec: f64,
+    fontEpoch: u64,
+    fontSources: &[Bytes],
+    assets: &HostAssetStore,
+  ) -> TextureHandle ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    run self.syncFonts(fontEpoch, fontSources)
+    let idx = run self.findDocumentIndex(docId)
+
+    let docMode = self.documents.asSlice()[idx].mode
+    let w = self.documents.asSlice()[idx].width
+    let h = self.documents.asSlice()[idx].height
+    let existingTex = self.documents.asSlice()[idx].cachedTexture
+    let existingW = self.documents.asSlice()[idx].cachedWidth
+    let existingH = self.documents.asSlice()[idx].cachedHeight
+    let curAssetEpoch = assets.assetEpoch()
+    let assetChanged = usesHostAssetResolver(docMode)
+      && self.documents.asSlice()[idx].bakedAssetEpoch != curAssetEpoch
+
+    if !slotNeedsBake(&self.documents.asSlice()[idx], timeSec, fontEpoch, curAssetEpoch) {
+      return existingTex
+    }
+
+    run self.ensureBaseUrl()
+    let cacheIdx = run self.ensureStyleEntry(fontEpoch, w, h)
+
+    if assetChanged {
+      let reparsed = match &self.baseUrl {
+        Option<Url>.Some { value: baseRef } => move run parseAnimatedDoc(
+          &baseRef,
+          &self.styleCache.asSlice()[cacheIdx],
+          &self.fonts,
+          Bytes.asSlice(&self.documents.asSlice()[idx].markup),
+          docMode,
+          assets,
+        )
+        Option<Url>.None => {
+          fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+        }
+      }
+      let docSlot = &mut self.documents.asMutSlice()[idx]
+      docSlot.animated = move reparsed
+    }
+
+    let mut gpuScene = GpuScene.make(w, h)
+    let recordedList = match &self.baseUrl {
+      Option<Url>.Some { value: baseRef } => move run sampleAnimatedToListAndScene(
+        &mut self.documents.asMutSlice()[idx].animated,
+        &baseRef,
+        &self.styleCache.asSlice()[cacheIdx],
+        &self.fonts,
+        docMode,
+        w,
+        h,
+        timeSec,
+        assets,
+        &mut gpuScene,
+      )
+      Option<Url>.None => {
+        fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+      }
+    }
+
+    if self.renderer.isNone() {
+      let r = match move run Effect.result(SceneRenderer.make(&gfx.device)) {
+        Result<SceneRenderer, GpuError>.Success { value } => move value
+        Result<SceneRenderer, GpuError>.Failure { error } => {
+          fail SvgHostError.Gfx { inner: GfxError.WebGpu { inner: move error } }
+        }
+      }
+      self.renderer = Option<SceneRenderer>.some(move r)
+    }
+
+    let mut targetTex = existingTex
+    if !targetTex.handle.isValid() || existingW != w || existingH != h {
+      if targetTex.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, targetTex))
+      }
+      targetTex = match move run Effect.result(
+        resources.createRenderTarget(gfx, b"gfx-svg-surface", w, h, sys.WGPUTextureFormat_RGBA8Unorm),
+      ) {
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail SvgHostError.Gfx { inner: move ge } }
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+    }
+
+    match &mut self.renderer {
+      Option<SceneRenderer>.Some { value: r } => {
+        run renderSceneToHandle(&mut r, gfx, &resources.*, &gpuScene, targetTex)
+      }
+      Option<SceneRenderer>.None => {}
+    }
+
+    let docSlot = &mut self.documents.asMutSlice()[idx]
+    docSlot.cachedTexture = targetTex
+    docSlot.cachedWidth = w
+    docSlot.cachedHeight = h
+    docSlot.bakedFontEpoch = fontEpoch
+    docSlot.bakedAssetEpoch = curAssetEpoch
+    docSlot.bakedTimeSec = timeSec
+    docSlot.lastDisplayList = Option<DisplayList>.some(move recordedList)
+    docSlot.dirty = false
+    return targetTex
+  }
+
+  /// Hit-tests `docId`'s most recently baked `DisplayList` at pixel coordinates `(x, y)`.
+  pub effect fn hitTestDocument(
+    self: &Self,
+    docId: u32,
+    x: f64,
+    y: f64,
+  ) -> SvgHitResult ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    let idx = run self.findDocumentIndex(docId)
+    return match &self.documents.asSlice()[idx].lastDisplayList {
+      Option<DisplayList>.None => SvgHitResult.miss()
+      Option<DisplayList>.Some { value: list } => {
+        let hitOpt = run Effect.catch<RenderError>(svg_render.hitTest(&list, x, y), liftRenderError)
+        match hitOpt {
+          Option<HitTarget>.None => SvgHitResult.miss()
+          Option<HitTarget>.Some { value: target } => {
+            match target.host {
+              Option<SourceId>.Some { value: hostId } => SvgHitResult {
+                hit: true,
+                documentId: usize.toU32(target.source.document.index),
+                nodeId: usize.toU32(target.source.node.index),
+                hasHost: true,
+                hostDocumentId: usize.toU32(hostId.document.index),
+                hostNodeId: usize.toU32(hostId.node.index),
+              }
+              Option<SourceId>.None => SvgHitResult {
+                hit: true,
+                documentId: usize.toU32(target.source.document.index),
+                nodeId: usize.toU32(target.source.node.index),
+                hasHost: false,
+                hostDocumentId: 0,
+                hostNodeId: 0,
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Parses `markup` under `mode` and records a backend-neutral `DisplayList` using synchronized
+  /// engine fonts and style cache, without rasterizing to a GPU texture.
+  pub effect fn parseAndRecordDisplayList(
+    self: &mut Self,
+    markup: &[u8],
+    mode: SvgSecurityMode,
+    width: u32,
+    height: u32,
+    fontEpoch: u64,
+    fontSources: &[Bytes],
+    assets: &HostAssetStore,
+  ) -> DisplayList ! SvgHostError | OutOfMemoryError ? &mut Allocator {
+    if markup.length == 0 {
+      fail SvgHostError.EmptyMarkup
+    }
+    if width == 0 || height == 0 {
+      fail SvgHostError.InvalidSize
+    }
+    run self.syncFonts(fontEpoch, fontSources)
+    run self.ensureBaseUrl()
+    let cacheIdx = run self.ensureStyleEntry(fontEpoch, width, height)
+    let baseRef = match &self.baseUrl {
+      Option<Url>.Some { value } => &value
+      Option<Url>.None => {
+        fail SvgHostError.Render { inner: RenderError.InvalidStyleContext }
+      }
+    }
+    let cached = &self.styleCache.asSlice()[cacheIdx]
+    let shSlice = Bytes.asSlice(&cached.fontShorthand)
+    let famSlice = Slice.view<u8>(shSlice, 5, shSlice.length - 5)
+
+    let mut structOpts = StructureOptions.defaults()
+    structOpts.policy = Policy {
+      mode: processingModeFor(mode),
+      limits: ResourceLimits.defaults(),
+    }
+    let policyLimits = structOpts.policy.limits
+    let env = Environment {
+      base: baseRef,
+      media: cached.media,
+      colors: defaultPalette(),
+      fontFamily: famSlice,
+      systemFonts: [shSlice, shSlice, shSlice, shSlice, shSlice, shSlice],
+      cssLimits: Limits.make(),
+      structure: move structOpts,
+      fonts: &self.fonts,
+      styles: Option<&HostStyles>.some(&cached.styles),
+    }
+
+    let mut ro = RenderOptions.make()
+    ro.width = width
+    ro.height = height
+    if isAnimatedSecurityMode(mode) {
+      let mut animated = move run parseAnimatedDoc(baseRef, cached, &self.fonts, markup, mode, assets)
+      if usesHostAssetResolver(mode) {
+        let mut resolver = HostAssetResolver { store: assets, limits: policyLimits }
+        return move run Effect.catch<RenderError>(
+          animated.frame(&ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+          liftRenderError,
+        )
+      }
+      let mut resolver = DataOnly.make(policyLimits)
+      return move run Effect.catch<RenderError>(
+        animated.frame(&ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+        liftRenderError,
+      )
+    }
+
+    if usesHostAssetResolver(mode) {
+      let mut resolver = HostAssetResolver { store: assets, limits: policyLimits }
+      let tree = run Effect.catch<RenderError>(
+        svg_render.parse(markup, &ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+        liftRenderError,
+      )
+      return move run Effect.catch<RenderError>(svg_render.record(move tree), liftRenderError)
+    }
+    let mut resolver = DataOnly.make(policyLimits)
+    let tree = run Effect.catch<RenderError>(
+      svg_render.parse(markup, &ro, &env) |> Effect.provideMut<Resolver>(&mut resolver),
+      liftRenderError,
+    )
+    return move run Effect.catch<RenderError>(svg_render.record(move tree), liftRenderError)
+  }
+
+  /// Releases all retained SVG document GPU textures.
+  pub effect fn destroy(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+  ) -> () ? &mut Allocator {
+    while self.documents.length() > 0 {
+      let n = self.documents.length()
+      let slot = self.documents.remove(n - 1)
+      if slot.cachedTexture.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, slot.cachedTexture))
+      }
+      drop slot
+    }
+  }
+}

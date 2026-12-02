@@ -1,0 +1,263 @@
+//! Mode 1 post-tonemap 2D overlay composite pass over a target surface or offscreen view.
+//!
+//! Draws ordered premultiplied `RGBA8Unorm` 2D overlay textures onto the already tonemapped
+//! target (`WGPULoadOp_Load` + `One / OneMinusSrcAlpha` source-over blending). Handles both
+//! non-sRGB (`RGBA8Unorm`, `BGRA8Unorm`) and hardware `-srgb` (`RGBA8UnormSrgb`,
+//! `BGRA8UnormSrgb`) targets. Zero GPU pipelines or samplers are allocated until at least
+//! one overlay handle is submitted.
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.pipeline_cache { compileShaderModule, createRenderPipeline }
+import gfx_render.resources { ResourceStore, TextureHandle }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.u32
+import silk.num.usize
+import webgpu.descriptors {
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayoutDescriptor,
+  BindGroupLayoutEntry,
+  BlendComponent,
+  BlendState,
+  ColorTargetState,
+  FragmentState,
+  MultisampleState,
+  PipelineLayoutDescriptor,
+  PrimitiveState,
+  RenderPassColorAttachment,
+  RenderPassDescriptor,
+  RenderPipelineDescriptor,
+  SamplerBindingLayout,
+  SamplerDescriptor,
+  TextureBindingLayout,
+  VertexState,
+}
+import webgpu.resources as gpu
+import webgpu.resources {
+  BindGroup,
+  BindGroupLayout,
+  CommandEncoder,
+  PipelineLayout,
+  RenderPipeline,
+  Sampler,
+  TextureView,
+}
+import webgpu.runtime { GpuError }
+import webgpu_sys.generated_webgpu as sys
+
+const SURFACE_OVERLAY_WGSL: &[u8] = b"@group(0) @binding(0) var overlayTex: texture_2d<f32>;\n@group(0) @binding(1) var linSamp: sampler;\n\nstruct VsOut {\n  @builtin(position) clipPos: vec4<f32>,\n  @location(0) uv: vec2<f32>,\n}\n\n@vertex\nfn vs(@builtin(vertex_index) vid: u32) -> VsOut {\n  let u = f32((vid << 1u) & 2u);\n  let v = f32(vid & 2u);\n  var out: VsOut;\n  out.clipPos = vec4<f32>(u * 2.0 - 1.0, 1.0 - v * 2.0, 0.0, 1.0);\n  out.uv = vec2<f32>(u, v);\n  return out;\n}\n\nfn srgbToLinearChannel(c: f32) -> f32 {\n  let clamped = clamp(c, 0.0, 1.0);\n  if (clamped <= 0.04045) {\n    return clamped / 12.92;\n  }\n  return pow((clamped + 0.055) / 1.055, 2.4);\n}\n\n@fragment\nfn fs_raw(input: VsOut) -> @location(0) vec4<f32> {\n  return textureSampleLevel(overlayTex, linSamp, input.uv, 0.0);\n}\n\n@fragment\nfn fs_linear(input: VsOut) -> @location(0) vec4<f32> {\n  let premulSrgb = textureSampleLevel(overlayTex, linSamp, input.uv, 0.0);\n  let a = clamp(premulSrgb.a, 0.0, 1.0);\n  if (a <= 0.00001) {\n    return vec4<f32>(0.0, 0.0, 0.0, 0.0);\n  }\n  let straightSrgb = clamp(premulSrgb.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));\n  let linearRgb = vec3<f32>(\n    srgbToLinearChannel(straightSrgb.r),\n    srgbToLinearChannel(straightSrgb.g),\n    srgbToLinearChannel(straightSrgb.b),\n  );\n  return vec4<f32>(linearRgb * a, a);\n}\n"
+
+fn isSrgbFormat(format: u32) -> bool {
+  return format == sys.WGPUTextureFormat_RGBA8UnormSrgb
+    || format == sys.WGPUTextureFormat_BGRA8UnormSrgb
+}
+
+effect fn unwrapGpu<T>(res: Result<T, GpuError>) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+struct OverlayPipeline {
+  sampler: Sampler,
+  layout: BindGroupLayout,
+  pipeline: RenderPipeline,
+  activeBgs: List<BindGroup>,
+}
+
+/// Lazily initialized post-tonemap 2D composite pass retaining active per-frame bind groups.
+pub struct SurfaceOverlayPass {
+  surfaceFormat: u32,
+  ready: Option<OverlayPipeline>,
+}
+
+effect fn createOverlayPipeline(
+  gfx: &GfxDevice,
+  surfaceFormat: u32,
+) -> OverlayPipeline ! GfxError {
+  let mut tl = TextureBindingLayout.default()
+  tl.setSampleType(sys.WGPUTextureSampleType_Float)
+  tl.setViewDimension(sys.WGPUTextureViewDimension_2D)
+  let mut e0 = BindGroupLayoutEntry.default()
+  e0.setBinding(0)
+  e0.setVisibility(sys.WGPUShaderStage_Fragment)
+  e0.setTexture(tl)
+
+  let mut sl = SamplerBindingLayout.default()
+  sl.setType(sys.WGPUSamplerBindingType_Filtering)
+  let mut e1 = BindGroupLayoutEntry.default()
+  e1.setBinding(1)
+  e1.setVisibility(sys.WGPUShaderStage_Fragment)
+  e1.setSampler(sl)
+
+  let entries = [e0, e1]
+  let layout = run unwrapGpu<BindGroupLayout>(
+    move run Effect.result(
+      gpu.createBindGroupLayout(
+        &gfx.device,
+        &BindGroupLayoutDescriptor.default().withLabel(b"gfx-overlay-bgl").withEntries(&entries),
+      ),
+    ),
+  )
+
+  let mut sDesc = SamplerDescriptor.default().withLabel(b"gfx-overlay-samp")
+  sDesc.setAddressModeU(sys.WGPUAddressMode_ClampToEdge)
+  sDesc.setAddressModeV(sys.WGPUAddressMode_ClampToEdge)
+  sDesc.setMagFilter(sys.WGPUFilterMode_Linear)
+  sDesc.setMinFilter(sys.WGPUFilterMode_Linear)
+  let sampler = run unwrapGpu<Sampler>(move run Effect.result(gpu.createSampler(&gfx.device, &sDesc)))
+
+  let pipeLayout = run unwrapGpu<PipelineLayout>(
+    move run Effect.result(
+      gpu.createPipelineLayout(&gfx.device, &PipelineLayoutDescriptor.default().withBindGroupLayouts(&[layout.reference()])),
+    ),
+  )
+
+  let mod = run compileShaderModule(gfx, b"gfx-overlay-wgsl", SURFACE_OVERLAY_WGSL)
+  let vs = VertexState.default().withModule(&mod).withEntryPoint(b"vs")
+  let fsEntry: &[u8] = if isSrgbFormat(surfaceFormat) { b"fs_linear" } else { b"fs_raw" }
+
+  let mut comp = BlendComponent.default()
+  comp.setOperation(sys.WGPUBlendOperation_Add)
+  comp.setSrcFactor(sys.WGPUBlendFactor_One)
+  comp.setDstFactor(sys.WGPUBlendFactor_OneMinusSrcAlpha)
+  let mut blend = BlendState.default()
+  blend.setColor(comp)
+  blend.setAlpha(comp)
+
+  let mut ct = ColorTargetState.default().withBlend(&blend)
+  ct.setFormat(surfaceFormat)
+  ct.setWriteMask(sys.WGPUColorWriteMask_All)
+  let cts = [ct]
+  let fs = FragmentState.default().withModule(&mod).withEntryPoint(fsEntry).withTargets(&cts)
+
+  let mut prim = PrimitiveState.default()
+  prim.setTopology(sys.WGPUPrimitiveTopology_TriangleList)
+  prim.setFrontFace(sys.WGPUFrontFace_CCW)
+  prim.setCullMode(sys.WGPUCullMode_None)
+
+  let mut ms = MultisampleState.default()
+  ms.setCount(1)
+  ms.setMask(0xFFFFFFFF)
+
+  let mut desc = RenderPipelineDescriptor.default()
+    .withLabel(b"gfx-overlay-pipe")
+    .withLayout(&pipeLayout)
+    .withVertex(vs)
+    .withFragment(&fs)
+  desc.setPrimitive(prim)
+  desc.setMultisample(ms)
+
+  let pipeline = run createRenderPipeline(gfx, &desc)
+  return OverlayPipeline {
+    sampler: move sampler,
+    layout: move layout,
+    pipeline: move pipeline,
+    activeBgs: List<BindGroup>.make(),
+  }
+}
+
+effect fn encodeOverlaysWithPipeline(
+  gfx: &GfxDevice,
+  resources: &ResourceStore,
+  state: &mut OverlayPipeline,
+  enc: &mut CommandEncoder,
+  targetView: &TextureView,
+  overlays: &[TextureHandle],
+) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+  state.activeBgs.clear()
+  // Validate all overlay handles and retain all BindGroups before beginning the render pass.
+  let mut i: usize = 0
+  while i < overlays.length {
+    let texRec = run resources.getTexture(gfx, overlays[i])
+    let mut e0 = BindGroupEntry.default().withTextureView(&texRec.view)
+    e0.setBinding(0)
+    let mut e1 = BindGroupEntry.default().withSampler(&state.sampler)
+    e1.setBinding(1)
+    let entries = [e0, e1]
+    let bg = run unwrapGpu<BindGroup>(
+      move run Effect.result(
+        gpu.createBindGroup(
+          &gfx.device,
+          &BindGroupDescriptor.default().withLayout(&state.layout).withEntries(&entries),
+        ),
+      ),
+    )
+    run state.activeBgs.append(move bg)
+    i = i + 1
+  }
+
+  let mut ca = RenderPassColorAttachment.default().withView(targetView)
+  ca.setLoadOp(sys.WGPULoadOp_Load)
+  ca.setStoreOp(sys.WGPUStoreOp_Store)
+  let colors = [ca]
+  let mut pass = run unwrapGpu<gpu.RenderPassEncoder>(
+    move run Effect.result(enc.beginRenderPass(&RenderPassDescriptor.default().withColorAttachments(&colors))),
+  )
+  pass.setPipeline(&state.pipeline)
+  let bgs = state.activeBgs.asSlice()
+  let mut bi: usize = 0
+  while bi < bgs.length {
+    pass.setBindGroup(0, &bgs[bi], &[])
+    pass.draw(3, 1, 0, 0)
+    bi = bi + 1
+  }
+  pass.end()
+}
+
+impl SurfaceOverlayPass {
+  /// Constructs a lazy overlay composite pass matching `surfaceFormat` without GPU allocation.
+  pub fn make(surfaceFormat: u32) -> SurfaceOverlayPass {
+    return SurfaceOverlayPass {
+      surfaceFormat: surfaceFormat,
+      ready: Option<OverlayPipeline>.none(),
+    }
+  }
+
+  /// Returns whether the overlay GPU pipeline has been initialized yet.
+  pub fn isInitialized(self: &Self) -> bool {
+    return self.ready.isSome()
+  }
+
+  /// Drops retained bind groups from previous submissions.
+  pub fn clearRetained(self: &mut Self) -> () {
+    match &mut self.ready {
+      Option<OverlayPipeline>.Some { value } => {
+        value.activeBgs.clear()
+      }
+      Option<OverlayPipeline>.None => {}
+    }
+  }
+
+  /// Composites `overlays` (in array order, premultiplied source-over) onto `targetView` using
+  /// `WGPULoadOp_Load`. Returns immediately without GPU allocation when `overlays` is empty.
+  pub effect fn encodeOverlays(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    enc: &mut CommandEncoder,
+    targetView: &TextureView,
+    overlays: &[TextureHandle],
+  ) -> () ! GfxError | OutOfMemoryError ? &mut Allocator {
+    if overlays.length == 0 {
+      self.clearRetained()
+      return ()
+    }
+    if self.ready.isNone() {
+      let built = move run createOverlayPipeline(gfx, self.surfaceFormat)
+      self.ready = Option<OverlayPipeline>.some(move built)
+    }
+    match &mut self.ready {
+      Option<OverlayPipeline>.Some { value } => {
+        run encodeOverlaysWithPipeline(gfx, resources, &mut value, &mut enc, targetView, overlays)
+      }
+      Option<OverlayPipeline>.None => {}
+    }
+  }
+}

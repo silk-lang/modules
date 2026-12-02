@@ -1,0 +1,1515 @@
+//! Phase 1a native verification gates for `gfx` and `gfx-ui-bridge.canvas_target` (`CanvasEngine`):
+//! - Gate A: Example 1 end-to-end headless flow (UI surface, scale, wire, UI extrusion, sparse + overlay render, readback).
+//! - Gate B: Collection-only `Engine.headlessWithFonts` with ZERO `registerFont` calls across all 4 text/SVG paths.
+//! - Gate C: Cold-index zero-copy SVG `<text>` verification (`Owned` + `Mapped` + cold `Lazy` `Arc<Source>` pointer identity).
+//! - Gate D: `CanvasEngine` cross-device `SharedImage` negotiation, `opaque` default, resize, CPU fallback, and teardown order.
+//! - Gate E: Device-loss simulation and `GfxApiError.DeviceLost` latching.
+//! - Gate F: `uiDispatchInput` + `uiTakeEvents` interactive pointer/click round-trip.
+//! - Gate G: `raycastGeometry` (Sphere hit/miss, Box, Plane) and `raycastLocalBounds`.
+import font_collection.lib { FontCollection }
+import font_faces.database { Face, FontDatabase, Generic, Range }
+import font_faces.mapped { MappedFont }
+import gfx.lib {
+  Aabb,
+  Camera,
+  CanonicalCamera,
+  DirectionalLight,
+  Engine,
+  EngineStats,
+  Frame,
+  GeometryKind,
+  GfxApiError,
+  Material,
+  MeshDraw,
+  Mood,
+  PostFxConfig,
+  PrismOrbConfig,
+  RaycastHit,
+  ShapedTextExtrudeOptions,
+  ShapedTextMeshResult,
+  SparseDraw,
+  SurfaceHandle,
+  SvgExtrudeOptions,
+  SvgExtrudeResult,
+  Transform,
+  UiExtrudeOptions,
+  UiExtrudeResult,
+  Vec3,
+  canonicalizeCamera,
+  mat4Identity,
+  raycastGeometry,
+  raycastLocalBounds,
+  screenRay,
+}
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.staging { readbackRgba8 }
+import gfx_motion.font_registry { FontRegistry, FontRegistryError }
+import gfx_motion.ui_host { UiHost, UiHostError }
+import gfx_motion.ui_wire {
+  OP_KEYFRAME,
+  OP_KEYFRAMES,
+  OP_LISTEN,
+  OP_LOAD,
+  RESERVED_KEYFRAME_SHEET_ID,
+}
+import gfx_render.resources { ResourceStore }
+import gfx_ui_bridge.canvas_target { CanvasEngine }
+import css_style.compile
+import css_style.compile { CompileError, Options }
+import css_style.sheet { Sheet }
+import css_style.tokens { CssError }
+import css_style.written
+import m0_fixtures {
+  appendWireAppend,
+  appendWireCreate,
+  appendWireFontFamily,
+  appendWireRoot,
+  appendWireSetText,
+  appendWireStyle,
+  appendWireU32,
+}
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.sync { Arc, Parker, Unparker }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.result { Result }
+import silk.io.writer { Writer }
+import silk.io.writer_native { StdoutWriter }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+static if Intrinsic.targetOperatingSystem() == "windows" {
+  import silk.platform.windows.host_input { WindowsHostInput }
+  import silk.system.host_input { HostInput }
+} else {
+  import silk.platform.native.host_input { NativeHostInput }
+}
+import silk.system.filesystem { FileError, FileSystem, Path }
+import silk.system.filesystem_native { OsFileSystem }
+import silk.system.host_input { HostInputError }
+import silk.testing.testing { AssertionError, Testing }
+import silk.text.string { String }
+import ui_assets.assets as assets
+import ui_protocol.batch { Batch }
+import ui_protocol.css
+import ui_protocol.css { Property as CssProperty }
+import ui_protocol.event { listenFlag }
+import ui_protocol.input { BUTTON_PRIMARY, Input }
+import ui_protocol.mutation {
+  Attribute,
+  FIRST_ROOT,
+  Keyframe,
+  LISTEN_BLUR,
+  LISTEN_ERROR,
+  LISTEN_FOCUS,
+  Mutation,
+  NodeKind,
+  StyleSource,
+}
+import ui_protocol.options { RootOptions }
+import ui_protocol.record { Event, EventKind }
+import ui_tree.interact { HitMirrorEntry }
+import ui_tree.style_load { LoadState as StyleLoadState }
+import ui_tree_window.canvas_frames { CanvasPresenter, ReturnedImage, SharedPicture, TakenCanvases }
+import ui_tree_window.gpu_canvas { sharingFeatures }
+import webgpu.descriptors { DeviceDescriptor }
+import webgpu.resources { Texture }
+import webgpu.runtime { Adapter, Device, GpuError, Instance, RequestAdapterOptions }
+import webgpu.shared_texture { AccessEnd, BeginAccess, SharedFence, SharedImage, SharedTextureMemory }
+import webgpu_sys.generated_webgpu as sys
+
+const ABSENT_TEXT_SLOT: u32 = 0xFFFFFFFF
+
+fn logGfxApiLine(msg: &[u8]) -> () {
+  let mut w = StdoutWriter.make()
+  drop run Effect.result(Writer.writeAll(msg) |> Effect.provideMut<Writer>(&mut w))
+}
+
+effect fn liftApi<T>(
+  res: Result<T, GfxApiError>,
+  label: string<'static>,
+) -> T ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  return match move res {
+    Result<T, GfxApiError>.Success { value } => move value
+    Result<T, GfxApiError>.Failure { error } => {
+      match move error {
+        GfxApiError.DeviceLost { reason } => {
+          fail GfxError.DeviceLost { reason: reason }
+        }
+        GfxApiError.StaleDeviceResource => {
+          fail GfxError.StaleDeviceResource { expectedGeneration: 0, actualGeneration: 0 }
+        }
+        GfxApiError.OutOfMemory => {
+          fail OutOfMemoryError {}
+        }
+        GfxApiError.Gpu { inner } => {
+          fail move inner
+        }
+        _ => {
+          logGfxApiLine(b"FAIL gfx-api unexpected GfxApiError\n")
+          run Testing.expect(false, label)
+          fail GfxError.ValidationFailed
+        }
+      }
+    }
+  }
+}
+
+effect fn liftApiOom<T>(
+  res: Result<T, GfxApiError | OutOfMemoryError>,
+  label: string<'static>,
+) -> T ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  return match move res {
+    Result<T, GfxApiError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GfxApiError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        GfxApiError ae => {
+          match move ae {
+            GfxApiError.DeviceLost { reason } => {
+              fail GfxError.DeviceLost { reason: reason }
+            }
+            GfxApiError.StaleDeviceResource => {
+              fail GfxError.StaleDeviceResource { expectedGeneration: 0, actualGeneration: 0 }
+            }
+            GfxApiError.OutOfMemory => {
+              fail OutOfMemoryError {}
+            }
+            GfxApiError.Gpu { inner } => {
+              fail move inner
+            }
+            _ => {
+              logGfxApiLine(b"FAIL gfx-api unexpected GfxApiError|OOM\n")
+              run Testing.expect(false, label)
+              fail GfxError.ValidationFailed
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+effect fn liftGpuErr<T>(res: Result<T, GpuError | OutOfMemoryError>, step: &[u8]) -> T ! GfxError | OutOfMemoryError {
+  return match move res {
+    Result<T, GpuError | OutOfMemoryError>.Success { value } => move value
+    Result<T, GpuError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        GpuError ge => {
+          logGfxApiLine(step)
+          fail GfxError.WebGpu { inner: move ge }
+        }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+  }
+}
+
+effect fn liftGpuOnlyErr<T>(res: Result<T, GpuError>, step: &[u8]) -> T ! GfxError {
+  return match move res {
+    Result<T, GpuError>.Success { value } => move value
+    Result<T, GpuError>.Failure { error } => {
+      logGfxApiLine(step)
+      fail GfxError.WebGpu { inner: move error }
+    }
+  }
+}
+
+fn defaultFrame(draws: &[MeshDraw]) -> Frame<'_> {
+  return Frame {
+    mood: Mood.Cyber,
+    timeSec: 0.25,
+    camera: Camera.defaults(),
+    sun: DirectionalLight.defaults(),
+    postfx: PostFxConfig.defaults().withShadows(false).withSmaa(false),
+    prismOrb: PrismOrbConfig.off(),
+    pointLights: &[],
+    draws: draws,
+  }
+}
+
+effect fn workingDirBytes() -> Bytes ! HostInputError | OutOfMemoryError ? &mut Allocator {
+  static if Intrinsic.targetOperatingSystem() == "windows" {
+    let mut inputs = run WindowsHostInput.capture()
+    return move run HostInput.workingDirectory() |> Effect.provideMut<HostInput>(&mut inputs)
+  } else {
+    return move run NativeHostInput.workingDirectory()
+  }
+}
+
+effect fn popParentDir(dir: &Bytes) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let slice = Bytes.asSlice(dir)
+  let mut end = slice.length
+  if end > 1 && (slice[end - 1] == 47 || slice[end - 1] == 92) {
+    end = end - 1
+  }
+  let mut i = end
+  while i > 0 {
+    i = i - 1
+    if slice[i] == 47 || slice[i] == 92 {
+      if i > 0 && !(i == 2 && slice[1] == 58) {
+        return Option<Bytes>.some(move run Bytes.copy(Slice.view<u8>(slice, 0, i)))
+      }
+    }
+  }
+  return Option<Bytes>.None
+}
+
+effect fn findWorkspaceRootBytes() -> Bytes ! FileError | HostInputError | OutOfMemoryError ? &mut Allocator {
+  let mut candidate = move run workingDirBytes()
+  let marker = run Path.make("/lib/gfx/modules/tests/silk.toml")
+  let mut steps: u32 = 0
+  while steps < 8 {
+    let mut fs = run OsFileSystem.makeBytes(Bytes.asSlice(&candidate))
+    let found = run FileSystem.exists(&marker) |> Effect.provideMut<FileSystem>(&mut fs)
+    drop fs
+    if found {
+      return move candidate
+    }
+    match move run popParentDir(&candidate) {
+      Option<Bytes>.Some { value } => {
+        candidate = move value
+      }
+      Option<Bytes>.None => {
+        return move candidate
+      }
+    }
+    steps = steps + 1
+  }
+  return move candidate
+}
+
+effect fn makeSyntheticFaces(familyName: &[u8]) -> List<Face> ! OutOfMemoryError ? &mut Allocator {
+  let mut fam = Bytes.make()
+  run Bytes.append(&mut fam, familyName)
+  let mut fams = List<Bytes>.make()
+  run fams.append(move fam)
+  let mut fullName = Bytes.make()
+  run Bytes.append(&mut fullName, familyName)
+  let mut names = List<Bytes>.make()
+  run names.append(move fullName)
+  let mut list = List<Face>.make()
+  run list.append(Face {
+    source: 0,
+    index: 0,
+    families: move fams,
+    names: move names,
+    weight: Range.point(400.0),
+    width: Range.point(100.0),
+    italic: Option<Range>.some(Range.point(0.0)),
+    oblique: Option<Range>.some(Range.point(0.0)),
+    axes: 0,
+  })
+  return move list
+}
+
+effect fn appendWireListen(out: &mut Bytes, id: u32, flags: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  run Bytes.append(&mut out, &[OP_LISTEN])
+  run appendWireU32(&mut out, id)
+  run appendWireU32(&mut out, flags)
+}
+
+effect fn gateAExampleFlow() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut engine = move run liftApi<Engine>(move run Effect.result(Engine.headless(320, 240)), "Gate A Engine.headless")
+  let fontId = run liftApi<u32>(move run Effect.result(engine.registerFont(assets.regularFont())), "Gate A registerFont")
+  run Testing.expect(fontId > 0 || engine.fontEpoch() > 0, "Gate A registerFont advances font state")
+
+  let uiSurf = run liftApi<SurfaceHandle>(move run Effect.result(engine.createUiSurface(256, 96)), "Gate A createUiSurface")
+  run liftApi<()>(move run Effect.result(engine.setSurfaceScale(uiSurf, 2.0)), "Gate A setSurfaceScale")
+
+  let mut wire = Bytes.make()
+  run appendWireCreate(&mut wire, 1, 0)
+  run appendWireRoot(&mut wire, 1)
+  run appendWireStyle(&mut wire, 1, b"width: 120px; height: 48px; padding: 6px; background: #1e293b; color: #f8fafc;")
+  run appendWireCreate(&mut wire, 2, 1)
+  run appendWireFontFamily(&mut wire, 2, b"Noto Sans")
+  run appendWireStyle(&mut wire, 2, b"font-size: 20px; color: #f8fafc;")
+  run appendWireSetText(&mut wire, 2, b"Silk")
+  run appendWireAppend(&mut wire, 1, 2)
+  run liftApi<()>(move run Effect.result(engine.uiApplyWire(uiSurf, Bytes.asSlice(&wire))), "Gate A uiApplyWire")
+
+  let extruded = run liftApi<UiExtrudeResult>(
+    move run Effect.result(engine.extrudeUiSurface(uiSurf, UiExtrudeOptions.defaults())),
+    "Gate A extrudeUiSurface",
+  )
+  run Testing.expect(extruded.triangleCount > 0 && extruded.glyphCount > 0, "Gate A UI text extrusion produces triangles")
+
+  let sphereModel = Transform.fromTranslation(Vec3.new(-1.5, 0.9, 0.0)).toMat4()
+  let textModel = Transform.fromTranslation(Vec3.new(0.0, 1.0, 0.0)).toMat4()
+  let draws: [MeshDraw; 1] = [
+    MeshDraw {
+      geometry: GeometryKind.Sphere,
+      textSlot: ABSENT_TEXT_SLOT,
+      model: sphereModel,
+      material: Material.metal(0.3, 0.65, 1.0, 0.25),
+    },
+  ]
+  let sparse: [SparseDraw; 1] = [
+    SparseDraw.mesh(extruded.mesh, textModel, Material.emissive(1.0, 0.85, 0.25, 1.4)),
+  ]
+  run liftApi<()>(move run Effect.result(engine.setSparseDraws(&sparse)), "Gate A setSparseDraws")
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[uiSurf])), "Gate A setOverlaySurfaces")
+
+  let frame = defaultFrame(&draws)
+  run liftApi<()>(move run Effect.result(engine.render(&frame)), "Gate A render")
+  let rgba = move run liftApi<Bytes>(move run Effect.result(engine.readbackRgba()), "Gate A readbackRgba")
+  let raw = Bytes.asSlice(&rgba)
+  run Testing.expect(raw.length == 320 * 240 * 4, "Gate A readback byte count matches 320x240 RGBA8")
+
+  let mut brightPixels: u32 = 0
+  let mut p: usize = 0
+  while p + 3 < raw.length {
+    if raw[p] > 180 || raw[p + 1] > 180 || raw[p + 2] > 180 {
+      brightPixels = brightPixels + 1
+    }
+    p = p + 4
+  }
+  run Testing.expect(brightPixels > 200, "Gate A rendered frame has visible scene and overlay pixels")
+
+  run liftApi<()>(move run Effect.result(engine.setSparseDraws(&[])), "Gate A clearSparseDraws")
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[])), "Gate A clearOverlaySurfaces")
+  run liftApi<()>(move run Effect.result(engine.destroyCustomMesh(extruded.mesh)), "Gate A destroyCustomMesh")
+  run liftApi<()>(move run Effect.result(engine.destroySurface(uiSurf)), "Gate A destroySurface")
+  let st = run liftApi<EngineStats>(move run Effect.result(engine.stats()), "Gate A stats")
+  run Testing.expect(st.customMeshCount == 0 && st.surfaceCount == 0, "Gate A destroyed resources leave zero counts")
+  engine.dispose()
+  logGfxApiLine(b"PASS gfx-api Gate A: Example 1 headless UI + extrusion + sparse + overlay flow\n")
+}
+
+effect fn gateBCollectionOnlyZeroRegisterFont() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut col = FontCollection.make()
+  let mut notoBytes = Bytes.make()
+  run Bytes.append(&mut notoBytes, assets.regularFont())
+  let addedFaces = run col.add(move notoBytes)
+  run Testing.expect(addedFaces > 0, "Gate B FontCollection adds Noto Sans")
+  run col.addGeneric(Generic.SansSerif, b"Noto Sans")
+  let arcCol = run Arc<FontCollection>.make(move col)
+
+  let mut engine = move run liftApi<Engine>(
+    move run Effect.result(Engine.headlessWithFonts(160, 120, move arcCol)),
+    "Gate B headlessWithFonts",
+  )
+
+  // 1. Shaped 3D text extrusion with zero registerFont calls.
+  let shapedOpts = ShapedTextExtrudeOptions {
+    text: b"Silk",
+    family: b"Noto Sans",
+    fontSizePx: 28.0,
+    maxWidthPx: 0.0,
+    rtl: false,
+    weight: 400.0,
+    variations: &[],
+    depth: 0.24,
+    bevelSize: 0.02,
+    bevelSegments: 2,
+    scale: 0.025,
+  }
+  let shapedRes = run liftApi<ShapedTextMeshResult>(
+    move run Effect.result(engine.extrudeShapedText(&shapedOpts)),
+    "Gate B extrudeShapedText",
+  )
+  run Testing.expect(shapedRes.triangleCount > 0 && shapedRes.glyphCount > 0, "Gate B shaped text extrudes without registerFont")
+  run liftApi<()>(move run Effect.result(engine.destroyCustomMesh(shapedRes.mesh)), "Gate B destroy shaped mesh")
+
+  // 2. UI surface + UI text extrusion with zero registerFont calls.
+  let uiSurf = run liftApi<SurfaceHandle>(move run Effect.result(engine.createUiSurface(128, 64)), "Gate B createUiSurface")
+  let mut wire = Bytes.make()
+  run appendWireCreate(&mut wire, 1, 0)
+  run appendWireRoot(&mut wire, 1)
+  run appendWireStyle(&mut wire, 1, b"width: 120px; height: 60px;")
+  run appendWireCreate(&mut wire, 2, 1)
+  run appendWireFontFamily(&mut wire, 2, b"Noto Sans")
+  run appendWireStyle(&mut wire, 2, b"font-size: 20px; color: #ffffff;")
+  run appendWireSetText(&mut wire, 2, b"Hi")
+  run appendWireAppend(&mut wire, 1, 2)
+  run liftApi<()>(move run Effect.result(engine.uiApplyWire(uiSurf, Bytes.asSlice(&wire))), "Gate B uiApplyWire")
+  let uiExt = run liftApi<UiExtrudeResult>(
+    move run Effect.result(engine.extrudeUiSurface(uiSurf, UiExtrudeOptions.defaults())),
+    "Gate B extrudeUiSurface",
+  )
+  run Testing.expect(uiExt.triangleCount > 0 && uiExt.glyphCount > 0, "Gate B UI extrusion succeeds without registerFont")
+  run liftApi<()>(move run Effect.result(engine.destroyCustomMesh(uiExt.mesh)), "Gate B destroy UI mesh")
+  run liftApi<()>(move run Effect.result(engine.destroySurface(uiSurf)), "Gate B destroy UI surface")
+
+  // 3. SVG `<text>` overlay rendered via `SvgHost.makeWithBase` with zero registerFont calls.
+  let svgTextDoc = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"160\" height=\"120\" viewBox=\"0 0 160 120\"><rect x=\"0\" y=\"0\" width=\"160\" height=\"120\" fill=\"#081020\"/><text x=\"16\" y=\"76\" font-family=\"Noto Sans\" font-size=\"48\" fill=\"#ffdd44\">Hi</text></svg>"
+  let svgSurf = run liftApi<SurfaceHandle>(
+    move run Effect.result(engine.createSvgSurface(svgTextDoc, 160, 120)),
+    "Gate B createSvgSurface",
+  )
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[svgSurf])), "Gate B setOverlaySurfaces")
+  let frame = defaultFrame(&[])
+  run liftApi<()>(move run Effect.result(engine.render(&frame)), "Gate B render SVG text overlay")
+  let rgba = move run liftApi<Bytes>(move run Effect.result(engine.readbackRgba()), "Gate B readback SVG overlay")
+  let raw = Bytes.asSlice(&rgba)
+  let mut yellowPixels: u32 = 0
+  let mut p: usize = 0
+  while p + 3 < raw.length {
+    if raw[p] > 180 && raw[p + 1] > 150 && raw[p + 2] < 130 {
+      yellowPixels = yellowPixels + 1
+    }
+    p = p + 4
+  }
+  run Testing.expect(yellowPixels > 20, "Gate B SVG <text> overlay rasterizes glyphs without registerFont")
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[])), "Gate B clear overlay")
+  run liftApi<()>(move run Effect.result(engine.destroySurface(svgSurf)), "Gate B destroy SVG surface")
+
+  // 4. SVG 3D text extrusion with zero registerFont calls.
+  let svgExtrudeDoc = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\"><text x=\"8\" y=\"52\" font-family=\"Noto Sans\" font-size=\"36\" fill=\"#ffffff\">Hi</text></svg>"
+  let svgRes = run liftApi<SvgExtrudeResult>(
+    move run Effect.result(engine.extrudeSvg(svgExtrudeDoc, SvgExtrudeOptions.defaults(120, 80))),
+    "Gate B extrudeSvg",
+  )
+  run Testing.expect(!svgRes.fellBackToPlane && svgRes.triangleCount > 0, "Gate B extrudeSvg produces 3D SVG <text> triangles without registerFont")
+  run liftApi<()>(move run Effect.result(engine.destroyCustomMesh(svgRes.mesh)), "Gate B destroy extruded SVG mesh")
+
+  engine.dispose()
+  logGfxApiLine(b"PASS gfx-api Gate B: Collection-only Engine.headlessWithFonts works across shaped/UI/SVG/svg3d without registerFont\n")
+}
+
+effect fn gateCColdZeroCopySvgFonts() -> () ! GfxError | FileError | HostInputError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let rootBytes = move run findWorkspaceRootBytes()
+  let mut amiriPathC = move run Bytes.copy(Bytes.asSlice(&rootBytes))
+  run Bytes.append(&mut amiriPathC, b"/silk-ui/modules/text/tests/fonts/Amiri-Regular.subset.ttf")
+  run Bytes.append(&mut amiriPathC, &[0])
+
+  let mut col = FontCollection.make()
+  // Source 0: Owned (Noto Sans)
+  let mut notoBytes = Bytes.make()
+  run Bytes.append(&mut notoBytes, assets.regularFont())
+  drop run col.add(move notoBytes)
+
+  // Source 1: Mapped (`Amiri-Regular.subset.ttf`, added via addMappedFaces so table bytes stay un-parsed / zero-copied)
+  static if Intrinsic.targetOperatingSystem() == "darwin" || Intrinsic.targetOperatingSystem() == "linux" {
+    let mapped = match move MappedFont.open(Bytes.asSlice(&amiriPathC)) {
+      Option<MappedFont>.Some { value } => move value
+      Option<MappedFont>.None => {
+        run Testing.expect(false, "Gate C MappedFont.open failed on Amiri-Regular.subset.ttf")
+        fail GfxError.InvalidHandle
+      }
+    }
+    let mappedFaces = move run makeSyntheticFaces(b"Amiri")
+    let addedMapped = run col.database.addMappedFaces(move mapped, move mappedFaces)
+    run Testing.expect(addedMapped == 1, "Gate C addMappedFaces registers Mapped source")
+  } else {
+    let mappedFaces = move run makeSyntheticFaces(b"ColdMappedFallback")
+    drop run col.database.addLazyFaces(b"/cold/mapped_fallback.ttf", move mappedFaces)
+  }
+
+  // Source 2: Cold Lazy (never opened or read; unique family)
+  let lazyFaces = move run makeSyntheticFaces(b"ColdLazyFace")
+  let addedLazy = run col.database.addLazyFaces(b"/cold/nonexistent_lazy.ttf", move lazyFaces)
+  run Testing.expect(addedLazy == 1, "Gate C addLazyFaces registers cold Lazy source")
+
+  run col.addGeneric(Generic.SansSerif, b"Noto Sans")
+  let arcCol = run Arc<FontCollection>.make(move col)
+
+  let mut engine = move run liftApi<Engine>(
+    move run Effect.result(Engine.headlessWithFonts(128, 128, arcCol.clone())),
+    "Gate C headlessWithFonts",
+  )
+
+  let svgDoc = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\"128\" viewBox=\"0 0 128 128\"><rect x=\"0\" y=\"0\" width=\"128\" height=\"128\" fill=\"#040812\"/><text x=\"12\" y=\"72\" font-family=\"Noto Sans\" font-size=\"40\" fill=\"#38bdf8\">Hi</text></svg>"
+  let svgSurf = run liftApi<SurfaceHandle>(
+    move run Effect.result(engine.createSvgSurface(svgDoc, 128, 128)),
+    "Gate C createSvgSurface",
+  )
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[svgSurf])), "Gate C setOverlaySurfaces")
+  let frame = defaultFrame(&[])
+  run liftApi<()>(move run Effect.result(engine.render(&frame)), "Gate C render")
+  let rgba = move run liftApi<Bytes>(move run Effect.result(engine.readbackRgba()), "Gate C readback")
+  let raw = Bytes.asSlice(&rgba)
+  let mut cyanPixels: u32 = 0
+  let mut p: usize = 0
+  while p + 3 < raw.length {
+    if raw[p + 1] > 120 && raw[p + 2] > 180 {
+      cyanPixels = cyanPixels + 1
+    }
+    p = p + 4
+  }
+  run Testing.expect(cyanPixels > 15, "Gate C SVG <text> renders cyan glyphs with cold Mapped/Lazy sources untouched")
+
+  let origDb = &arcCol.get().database
+  let reg = run liftApi<&FontRegistry>(move run Effect.result(engine.fontRegistry()), "Gate C fontRegistry")
+  let regDb = reg.baseDatabase()
+  let svgDb = match run liftApi<Option<&FontDatabase>>(move run Effect.result(engine.svgFontDatabase()), "Gate C svgFontDatabase") {
+    Option<&FontDatabase>.Some { value } => value
+    Option<&FontDatabase>.None => {
+      run Testing.expect(false, "Gate C svgHost must be initialized after createSvgSurface")
+      fail GfxError.InvalidHandle
+    }
+  }
+
+  let count = origDb.sourceCount()
+  run Testing.expect(count == 3, "Gate C FontCollection has 3 sources (Owned + Mapped + Lazy)")
+  run Testing.expect(regDb.sourceCount() == count && svgDb.sourceCount() == count, "Gate C FontRegistry and SvgHost preserve exact sourceCount without copying")
+  let mut si: usize = 0
+  while si < count {
+    let origId = origDb.sourceIdentity(si)
+    let regId = regDb.sourceIdentity(si)
+    let svgId = svgDb.sourceIdentity(si)
+    run Testing.expect(
+      origId != 0 && origId == regId && origId == svgId,
+      "Gate C Arc<Source> identity matches zero-copy across FontCollection, FontRegistry, and SvgHost",
+    )
+    si = si + 1
+  }
+
+  run liftApi<()>(move run Effect.result(engine.setOverlaySurfaces(&[])), "Gate C clear overlay")
+  run liftApi<()>(move run Effect.result(engine.destroySurface(svgSurf)), "Gate C destroySvgSurface")
+  engine.dispose()
+  logGfxApiLine(b"PASS gfx-api Gate C: Cold-index zero-copy Arc<Source> pointer identity across FontCollection/FontRegistry/SvgHost\n")
+}
+
+effect fn consumeCanvasFrame(
+  presenter: &CanvasPresenter,
+  rDevice: &Device,
+  taken: TakenCanvases,
+  expectedW: u32,
+  expectedH: u32,
+  expectedZeroCopy: bool,
+) -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let frames = taken.frames.asSlice()
+  run Testing.expect(frames.length == 1, "Gate D CanvasPresenter received exactly 1 frame")
+  let cf = &frames[0]
+  run Testing.expect(cf.width == expectedW && cf.height == expectedH, "Gate D CanvasFrame matches expected dimensions")
+  match &cf.shared {
+    Option<SharedPicture>.Some { value: pic } => {
+      run Testing.expect(expectedZeroCopy, "Gate D shared frame only emitted when both devices support SharedImage")
+      let mem = run liftGpuOnlyErr<SharedTextureMemory>(
+        move run Effect.result(SharedTextureMemory.importImage(rDevice, b"gate-d-import", &pic.image.get().image)),
+        b"FAIL Gate D step: importImage\n",
+      )
+      let tex = run liftGpuOnlyErr<Texture>(
+        move run Effect.result(mem.createTexture(b"gate-d-tex")),
+        b"FAIL Gate D step: createTexture\n",
+      )
+      let mut rFences = List<SharedFence>.make()
+      let given = pic.fences.asSlice()
+      let mut fi: usize = 0
+      while fi < given.length {
+        let info = given[fi].exportInfo()
+        let rf = run liftGpuOnlyErr<SharedFence>(
+          move run Effect.result(SharedFence.importMtlSharedEvent(rDevice, info.handle)),
+          b"FAIL Gate D step: importMtlSharedEvent\n",
+        )
+        run rFences.append(move rf)
+        fi = fi + 1
+      }
+      run liftGpuOnlyErr<()>(
+        move run Effect.result(mem.beginAccessAfter(&tex, BeginAccess.ready(), rFences.asSlice(), pic.values.asSlice())),
+        b"FAIL Gate D step: beginAccessAfter\n",
+      )
+      drop rFences
+      let end = move run liftGpuErr<AccessEnd>(
+        move run Effect.result(mem.endAccess(&tex, false)),
+        b"FAIL Gate D step: endAccess\n",
+      )
+      drop tex
+      drop mem
+      run presenter.giveBack(ReturnedImage {
+        surface: cf.surface,
+        chain: pic.chain,
+        index: pic.index,
+        fences: move end.fences,
+        values: move end.signaledValues,
+      })
+    }
+    Option<SharedPicture>.None => {
+      run Testing.expect(!expectedZeroCopy, "Gate D CPU frame emitted only when zero-copy is disabled/unsupported")
+      run Testing.expect(
+        cf.pixels.length() == u32.toUsize(expectedW * expectedH * 4),
+        "Gate D CPU fallback CanvasFrame carries expected RGBA8 pixel count",
+      )
+    }
+  }
+  drop taken
+}
+
+effect fn gateDCanvasEngine() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let rInstance = move run liftGpuErr<Instance>(move run Effect.result(Instance.create()), b"FAIL Gate D: Instance.create\n")
+  let rAdapter = move run liftGpuErr<Adapter>(
+    move run Effect.result(rInstance.requestAdapter(&RequestAdapterOptions.default())),
+    b"FAIL Gate D: requestAdapter\n",
+  )
+  let rDevice = move run liftGpuErr<Device>(
+    move run Effect.result(rAdapter.requestDevice(&DeviceDescriptor.default().withRequiredFeatures(sharingFeatures(&rAdapter)))),
+    b"FAIL Gate D: requestDevice\n",
+  )
+  rDevice.pushErrorScope(sys.WGPUErrorFilter_Validation)
+
+  let parker = run Parker.make()
+  let presenter = run CanvasPresenter.make(Option<Unparker>.some(parker.unparker()))
+  presenter.setSharing(SharedImage.supported(&rDevice))
+
+  let frame = defaultFrame(&[])
+
+  // 1. preferZeroCopy = true
+  let mut ce = move run liftApiOom<CanvasEngine>(
+    move run Effect.result(CanvasEngine.create(&presenter, 64, 48, true)),
+    "Gate D CanvasEngine.create",
+  )
+  let ceEng = run liftApi<&Engine>(move run Effect.result(ce.engineRef()), "Gate D engineRef")
+  let prodDev = run liftApi<&GfxDevice>(move run Effect.result(ceEng.device()), "Gate D engine.device")
+  let prodShares = SharedImage.supported(&prodDev.device)
+  let expectedZeroCopy = prodShares && SharedImage.supported(&rDevice)
+  run Testing.expect(ce.isZeroCopy() == expectedZeroCopy, "Gate D CanvasEngine.isZeroCopy matches device sharing negotiation")
+  run Testing.expect(ce.isOpaque(), "Gate D CanvasEngine defaults canvas.opaque to true")
+  run Testing.expect(ce.width() == 64 && ce.height() == 48, "Gate D CanvasEngine reports initial size")
+
+  run liftApiOom<()>(move run Effect.result(ce.renderAndPresent(&frame)), "Gate D renderAndPresent 1")
+  let taken1 = presenter.take()
+  run consumeCanvasFrame(&presenter, &rDevice, move taken1, 64, 48, expectedZeroCopy)
+
+  // Resize + renderAndPresent 2
+  run liftApiOom<()>(move run Effect.result(ce.resize(96, 64)), "Gate D resize")
+  run Testing.expect(ce.width() == 96 && ce.height() == 64, "Gate D CanvasEngine resized size updated")
+  run liftApiOom<()>(move run Effect.result(ce.renderAndPresent(&frame)), "Gate D renderAndPresent 2")
+  let taken2 = presenter.take()
+  run consumeCanvasFrame(&presenter, &rDevice, move taken2, 96, 64, expectedZeroCopy)
+
+  // Strict teardown (`GpuCanvas` dropped before `Engine.dispose()`)
+  ce.dispose()
+
+  // 2. preferZeroCopy = false (CPU readback fallback path)
+  let mut ceCpu = move run liftApiOom<CanvasEngine>(
+    move run Effect.result(CanvasEngine.create(&presenter, 48, 32, false)),
+    "Gate D CanvasEngine.create CPU",
+  )
+  run Testing.expect(!ceCpu.isZeroCopy() && ceCpu.isOpaque(), "Gate D CPU CanvasEngine has zeroCopy=false and opaque=true")
+  run liftApiOom<()>(move run Effect.result(ceCpu.renderAndPresent(&frame)), "Gate D CPU renderAndPresent")
+  let takenCpu = presenter.take()
+  run consumeCanvasFrame(&presenter, &rDevice, move takenCpu, 48, 32, false)
+  ceCpu.dispose()
+
+  run liftGpuErr<()>(move run Effect.result(rDevice.popErrorScope()), b"FAIL Gate D: popErrorScope\n")
+  rDevice.destroy()
+  drop rDevice
+  drop rAdapter
+  drop rInstance
+  drop presenter
+  drop parker
+  logGfxApiLine(b"PASS gfx-api Gate D: CanvasEngine SharedImage negotiation, opaque default, resize, CPU fallback, and teardown order\n")
+}
+
+effect fn gateEDeviceLoss() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut engine = move run liftApi<Engine>(move run Effect.result(Engine.headless(64, 64)), "Gate E Engine.headless")
+  let dev = run liftApi<&GfxDevice>(move run Effect.result(engine.device()), "Gate E engine.device")
+  dev.simulateUnexpectedLossForTest(42, b"simulated device loss")
+  run Testing.expect(engine.pollDeviceLost(), "Gate E pollDeviceLost detects unexpected loss")
+  run Testing.expect(engine.isDeviceLost(), "Gate E isDeviceLost latches true")
+
+  let frame = defaultFrame(&[])
+  let renderRes = move run Effect.result(engine.render(&frame))
+  let lostCaught = match move renderRes {
+    Result<(), GfxApiError>.Success { .. } => false
+    Result<(), GfxApiError>.Failure { error } => {
+      match move error {
+        GfxApiError.DeviceLost { reason } => reason == 42
+        _ => false
+      }
+    }
+  }
+  run Testing.expect(lostCaught, "Gate E Engine.render after loss fails with GfxApiError.DeviceLost")
+  engine.dispose()
+  logGfxApiLine(b"PASS gfx-api Gate E: Engine unexpected device loss detection and latching\n")
+}
+
+effect fn gateFUiDispatchInput() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut engine = move run liftApi<Engine>(move run Effect.result(Engine.headless(160, 120)), "Gate F Engine.headless")
+  let surf = run liftApi<SurfaceHandle>(move run Effect.result(engine.createUiSurface(160, 120)), "Gate F createUiSurface")
+
+  let flags = listenFlag(EventKind.PointerDown) | listenFlag(EventKind.PointerUp) | listenFlag(EventKind.Click)
+  let mut wire = Bytes.make()
+  run appendWireCreate(&mut wire, 1, 0)
+  run appendWireRoot(&mut wire, 1)
+  run appendWireStyle(&mut wire, 1, b"width: 120px; height: 120px; background: #334155;")
+  run appendWireListen(&mut wire, 1, flags)
+  run liftApi<()>(move run Effect.result(engine.uiApplyWire(surf, Bytes.asSlice(&wire))), "Gate F uiApplyWire")
+
+  // Exercise Engine.uiApplyMutations -> SurfaceRuntime.uiApplyMutations smoke path on same warm surface
+  // (10x10 at top-left so hitTest at (20, 20) still hits root node 1).
+  let mut mutBatch = Batch.make()
+  run mutBatch.create(2, NodeKind.Box)
+  let childStyle = run declsOk(b"width: 10px; height: 10px;")
+  run mutBatch.style(2, childStyle.asSlice())
+  run mutBatch.append(1, 2)
+  run liftApi<()>(
+    move run Effect.result(engine.uiApplyMutations(surf, move run mutBatch.take())),
+    "Gate F uiApplyMutations",
+  )
+
+  let hit = run liftApi<Option<u32>>(
+    move run Effect.result(engine.uiHitTest(surf, 20.0, 20.0, 0.0)),
+    "Gate F uiHitTest pre-layout",
+  )
+  let hitRoot = match hit {
+    Option<u32>.Some { value } => value == 1
+    Option<u32>.None => false
+  }
+  run Testing.expect(hitRoot, "Gate F uiHitTest hits root node 1 after layout")
+
+  run liftApi<()>(
+    move run Effect.result(
+      engine.uiDispatchInput(surf, Input.PointerDown { x: 20.0, y: 20.0, button: BUTTON_PRIMARY, modifiers: 0, clickCount: 1 }),
+    ),
+    "Gate F PointerDown",
+  )
+  run liftApi<()>(
+    move run Effect.result(
+      engine.uiDispatchInput(surf, Input.PointerUp { x: 20.0, y: 20.0, button: BUTTON_PRIMARY, modifiers: 0 }),
+    ),
+    "Gate F PointerUp",
+  )
+
+  let mut events = List<Event>.make()
+  run liftApi<()>(move run Effect.result(engine.uiTakeEvents(surf, &mut events)), "Gate F uiTakeEvents")
+  let slice = events.asSlice()
+  let mut sawDown = false
+  let mut sawUp = false
+  let mut sawClick = false
+  let mut ei: usize = 0
+  while ei < slice.length {
+    let ev = &slice[ei]
+    if ev.target == 1 {
+      match ev.kind {
+        EventKind.PointerDown => { sawDown = true }
+        EventKind.PointerUp => { sawUp = true }
+        EventKind.Click => { sawClick = true }
+        _ => {}
+      }
+    }
+    ei = ei + 1
+  }
+  run Testing.expect(sawDown && sawUp && sawClick, "Gate F uiDispatchInput/uiTakeEvents delivers PointerDown, PointerUp, and Click on node 1")
+  engine.dispose()
+  logGfxApiLine(b"PASS gfx-api Gate F: Engine.uiDispatchInput and Engine.uiTakeEvents\n")
+}
+
+effect fn gateGRaycast() -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let camCfg = Camera.perspective(Vec3.new(0.0, 0.0, 5.0), Vec3.zero(), 0.8)
+  let cam = run liftApi<CanonicalCamera>(
+    move run Effect.result(canonicalizeCamera(&camCfg, 100, 100)),
+    "Gate G canonicalizeCamera",
+  )
+  let centerRay = screenRay(&cam, 0.0, 0.0)
+  let cornerRay = screenRay(&cam, 0.9, 0.9)
+  let id = mat4Identity()
+
+  // Sphere r = 0.5 at origin
+  let sphereHit = match raycastGeometry(&centerRay, &id, GeometryKind.Sphere) {
+    Option<RaycastHit>.Some { value } => {
+      value.distance > 4.3 && value.distance < 4.7 && value.point.z > 0.45 && value.point.z < 0.55
+    }
+    Option<RaycastHit>.None => false
+  }
+  run Testing.expect(sphereHit, "Gate G center ray hits unit Sphere (r=0.5) at z=0.5")
+  run Testing.expect(raycastGeometry(&cornerRay, &id, GeometryKind.Sphere).isNone(), "Gate G corner ray misses unit Sphere")
+
+  // Box at origin
+  let boxHit = match raycastGeometry(&centerRay, &id, GeometryKind.Box) {
+    Option<RaycastHit>.Some { value } => {
+      value.distance > 4.3 && value.distance < 4.7 && value.point.z > 0.45 && value.point.z < 0.55
+    }
+    Option<RaycastHit>.None => false
+  }
+  run Testing.expect(boxHit, "Gate G center ray hits unit Box at z=0.5")
+
+  // Plane viewed from above
+  let topCamCfg = Camera.perspective(Vec3.new(0.0, 3.0, 0.1), Vec3.zero(), 0.8)
+  let topCam = run liftApi<CanonicalCamera>(
+    move run Effect.result(canonicalizeCamera(&topCamCfg, 100, 100)),
+    "Gate G top camera",
+  )
+  let downRay = screenRay(&topCam, 0.0, 0.0)
+  run Testing.expect(raycastGeometry(&downRay, &id, GeometryKind.Plane).isSome(), "Gate G downward ray hits Plane")
+
+  // raycastLocalBounds
+  let shifted = Transform.fromTranslation(Vec3.new(0.0, 0.0, -2.0)).toMat4()
+  let bounds = Aabb.new(Vec3.new(-1.0, -1.0, -1.0), Vec3.new(1.0, 1.0, 1.0))
+  let localHit = match raycastLocalBounds(&centerRay, &shifted, bounds) {
+    Option<RaycastHit>.Some { value } => {
+      value.distance > 5.8 && value.distance < 6.2 && value.point.z > -1.05 && value.point.z < -0.95
+    }
+    Option<RaycastHit>.None => false
+  }
+  run Testing.expect(localHit, "Gate G raycastLocalBounds hits shifted AABB at z=-1.0")
+  logGfxApiLine(b"PASS gfx-api Gate G: screenRay, raycastGeometry, and raycastLocalBounds\n")
+}
+
+/// Executes all Phase 1a `gfx` API and `CanvasEngine` native gates.
+pub effect fn runGfxApiFixturesGate() -> ()
+  ! GfxError | FileError | HostInputError | OutOfMemoryError | AssertionError<'static>
+  ? &mut Allocator {
+  run gateAExampleFlow()
+  run gateBCollectionOnlyZeroRegisterFont()
+  run gateCColdZeroCopySvgFonts()
+  run gateDCanvasEngine()
+  run gateEDeviceLoss()
+  run gateFUiDispatchInput()
+  run gateGRaycast()
+}
+
+effect fn appendP4aWStr(out: &mut Bytes, s: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  run appendWireU32(&mut out, usize.toU32(s.length))
+  run Bytes.append(&mut out, s)
+}
+
+effect fn appendP4aWF64(out: &mut Bytes, v: f64) -> () ! OutOfMemoryError ? &mut Allocator {
+  let bits = f64.toBits(v)
+  let b: [u8; 8] = [
+    u64.toU8(bits & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 8) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 16) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 24) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 32) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 40) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 48) & 0xFF),
+    u64.toU8(u64.shiftRight(bits, 56) & 0xFF),
+  ]
+  run Bytes.append(&mut out, &b)
+}
+
+effect fn appendP4aWKeyframe(out: &mut Bytes, offset: f64, css: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [OP_KEYFRAME]
+  run Bytes.append(&mut out, &b)
+  run appendP4aWF64(&mut out, offset)
+  run appendP4aWStr(&mut out, css)
+}
+
+effect fn appendP4aWKeyframes(out: &mut Bytes, name: &[u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [OP_KEYFRAMES]
+  run Bytes.append(&mut out, &b)
+  run appendP4aWStr(&mut out, name)
+}
+
+effect fn appendP4aWLoad(out: &mut Bytes, resId: u32, url: &[u8], isIcon: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+  let b: [u8; 1] = [OP_LOAD]
+  run Bytes.append(&mut out, &b)
+  run appendWireU32(&mut out, resId)
+  run appendP4aWStr(&mut out, url)
+  let iconB: [u8; 1] = [isIcon]
+  run Bytes.append(&mut out, &iconB)
+}
+
+effect fn trapP4aUi(_e: UiHostError) -> never {
+  Intrinsic.trap("unexpected Phase 4a UiHost error")
+}
+
+effect fn trapP4aReg(_e: FontRegistryError) -> never {
+  Intrinsic.trap("unexpected Phase 4a FontRegistry error")
+}
+
+effect fn expectMutFail(
+  res: Result<(), UiHostError | OutOfMemoryError>,
+  label: string<'static>,
+) -> () ! OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let ok = match move res {
+    Result<(), UiHostError | OutOfMemoryError>.Success { .. } => false
+    Result<(), UiHostError | OutOfMemoryError>.Failure { error } => match move error {
+      OutOfMemoryError oom => { fail move oom }
+      UiHostError.MutationFailed { .. } => true
+      UiHostError _ => false
+    }
+  }
+  run Testing.expect(ok, label)
+}
+
+fn nearF32(a: f32, b: f32) -> bool {
+  return (a - b) < 0.05 && (b - a) < 0.05
+}
+
+fn hasErrorEventFor(events: &[Event], localId: u32) -> bool {
+  let mut i: usize = 0
+  while i < events.length {
+    if events[i].target == localId {
+      if let EventKind.Error = events[i].kind {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  return false
+}
+
+fn containsU32(slice: &[u32], needle: u32) -> bool {
+  let mut i: usize = 0
+  while i < slice.length {
+    if slice[i] == needle {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+const P4A_MISSING_ID: u32 = 0xFFFFFFFE
+
+effect fn declsOk(cssBytes: &[u8]) -> List<css.Declaration> ! OutOfMemoryError ? &mut Allocator {
+  return match move run Effect.result(written.declarations(cssBytes)) {
+    Result<List<css.Declaration>, CssError | OutOfMemoryError>.Success { value } => move value
+    Result<List<css.Declaration>, CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CssError _ => Intrinsic.trap("unexpected CssError in Phase 4a fixture")
+      }
+    }
+  }
+}
+
+effect fn compileSheetOk(cssBytes: &[u8]) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let sheet = match move run Effect.result(compile.compile(cssBytes, &Options.make())) {
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Success { value } => move value
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CompileError _ => Intrinsic.trap("unexpected CompileError in Phase 4a fixture")
+        CssError _ => Intrinsic.trap("unexpected CssError in Phase 4a fixture")
+      }
+    }
+  }
+  return move run sheet.encode()
+}
+
+fn containsBytes(haystack: &[u8], needle: &[u8]) -> bool {
+  if needle.length == 0 {
+    return true
+  }
+  if haystack.length < needle.length {
+    return false
+  }
+  let limit = haystack.length - needle.length
+  let mut i: usize = 0
+  while i <= limit {
+    let mut matched = true
+    let mut j: usize = 0
+    while j < needle.length {
+      if haystack[i + j] != needle[j] {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+effect fn keyframeFontFamilyText(
+  ui: &UiHost,
+  surfaceId: u32,
+  localNodeId: u32,
+) -> Bytes ! OutOfMemoryError ? &mut Allocator {
+  let gNode = match ui.localToGlobalNode(surfaceId, localNodeId) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => { return Bytes.make() }
+  }
+  let slot = ui.uiTree().slotOf(gNode)
+  if let Option.Some { value: resolved } = ui.uiTree().node(slot).sheetStyle() {
+    let rules = resolved.keyframes.asSlice()
+    let mut ri: usize = 0
+    while ri < rules.length {
+      let frames = rules[ri].frames.asSlice()
+      let mut fi: usize = 0
+      while fi < frames.length {
+        let decls = frames[fi].declarations.asSlice()
+        let mut di: usize = 0
+        while di < decls.length {
+          if decls[di].property == CssProperty.FontFamily {
+            return move run css.cssText(&decls[di].value)
+          }
+          di = di + 1
+        }
+        drop decls
+        fi = fi + 1
+      }
+      drop frames
+      ri = ri + 1
+    }
+    drop rules
+  }
+  return Bytes.make()
+}
+
+fn rootEventCountFor(ui: &UiHost, rootId: u32) -> usize {
+  let slice = ui.uiTree().rootEvents.asSlice()
+  let mut n: usize = 0
+  let mut i: usize = 0
+  while i < slice.length {
+    if slice[i].root == rootId {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  return n
+}
+
+effect fn gatePhase4aEquivalenceResourcesAndStylesheets(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+) -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fonts = run FontRegistry.make()
+  drop run Effect.catch<FontRegistryError>(fonts.registerFont(assets.regularFont()), trapP4aReg)
+  let mut ui = run Effect.catch<UiHostError>(UiHost.makeEmpty(&mut fonts), trapP4aUi)
+
+  let surfW = run Effect.catch<UiHostError>(ui.createSurface(128, 128), trapP4aUi)
+  let surfM = run Effect.catch<UiHostError>(ui.createSurface(128, 128), trapP4aUi)
+
+  // 1. Equivalence against applyWireTo on shared opcodes (Create, InsertBefore, OpenRoot,
+  // SetStyle, SetText, DefineFontFamily, DefineKeyframes, LoadImage / OP_LOAD; excluding OP_SOURCE).
+  let mut wire = Bytes.make()
+  run appendWireFontFamily(&mut wire, 1, b"Noto Sans")
+  run appendP4aWKeyframe(&mut wire, 0.0, b"opacity: 1;")
+  run appendP4aWKeyframe(&mut wire, 1.0, b"opacity: 1;")
+  run appendP4aWKeyframes(&mut wire, b"pulse")
+  run appendWireCreate(&mut wire, 1, 0)
+  run appendWireRoot(&mut wire, 1)
+  run appendWireStyle(&mut wire, 1, b"width: 128px; height: 128px; position: relative;")
+  run appendWireCreate(&mut wire, 2, 0)
+  run appendWireStyle(&mut wire, 2, b"position: absolute; left: 10px; top: 12px; width: 48px; height: 36px; background-color: #2080e0; font-size: 16px; color: #ffffff; animation: pulse 1s linear;")
+  run appendWireAppend(&mut wire, 1, 2)
+  run appendWireCreate(&mut wire, 3, 1)
+  run appendWireSetText(&mut wire, 3, b"Hi")
+  run appendWireAppend(&mut wire, 2, 3)
+  run appendWireCreate(&mut wire, 4, 2)
+  run appendWireStyle(&mut wire, 4, b"position: absolute; left: 70px; top: 12px; width: 16px; height: 16px;")
+  run appendWireListen(&mut wire, 4, LISTEN_ERROR)
+  run appendP4aWLoad(&mut wire, 9, b"https://example.invalid/eq.png", 0)
+  run appendWireAppend(&mut wire, 1, 4)
+
+  let mut eqBatch = Batch.make()
+  run eqBatch.fontFamily(1, "Noto Sans")
+  let mut kfs = List<Keyframe>.make()
+  run kfs.append(Keyframe { offset: 0.0, declarations: run declsOk(b"opacity: 1;") })
+  run kfs.append(Keyframe { offset: 1.0, declarations: run declsOk(b"opacity: 1;") })
+  run eqBatch.keyframes("pulse", move kfs)
+  run eqBatch.create(1, NodeKind.Box)
+  run eqBatch.openRoot(FIRST_ROOT, 1, RootOptions.default())
+  run eqBatch.style(1, (run declsOk(b"width: 128px; height: 128px; position: relative;")).asSlice())
+  run eqBatch.create(2, NodeKind.Box)
+  run eqBatch.style(2, (run declsOk(b"position: absolute; left: 10px; top: 12px; width: 48px; height: 36px; background-color: #2080e0; font-size: 16px; color: #ffffff; animation: pulse 1s linear;")).asSlice())
+  run eqBatch.append(1, 2)
+  run eqBatch.create(3, NodeKind.Text)
+  run eqBatch.setText(3, "Hi")
+  run eqBatch.append(2, 3)
+  run eqBatch.create(4, NodeKind.Image)
+  run eqBatch.style(4, (run declsOk(b"position: absolute; left: 70px; top: 12px; width: 16px; height: 16px;")).asSlice())
+  run eqBatch.listen(4, LISTEN_ERROR)
+  run eqBatch.loadImage(9, "https://example.invalid/eq.png")
+  run eqBatch.append(1, 4)
+
+  run Effect.catch<UiHostError>(ui.applyWireTo(surfW, Bytes.asSlice(&wire)), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfM, move run eqBatch.take()), trapP4aUi)
+  run Testing.expect(ui.localToGlobalResource(surfW, 9).isSome() && ui.localToGlobalResource(surfM, 9).isSome(), "P4a gate 1: OP_LOAD and LoadImage both map resource 9")
+
+  let mut mirrorW = List<HitMirrorEntry>.make()
+  let mut mirrorM = List<HitMirrorEntry>.make()
+  run Effect.catch<UiHostError>(ui.collectHitMirror(surfW, &fonts, 0.0, &mut mirrorW), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.collectHitMirror(surfM, &fonts, 0.0, &mut mirrorM), trapP4aUi)
+  run Testing.expect(mirrorW.length() == mirrorM.length() && mirrorW.length() >= 2, "P4a gate 1: wire vs mutations hit mirrors match length")
+  let mws = mirrorW.asSlice()
+  let mms = mirrorM.asSlice()
+  let mut mi: usize = 0
+  while mi < mws.length {
+    run Testing.expect(
+      mws[mi].nodeId == mms[mi].nodeId
+        && nearF32(mws[mi].minX, mms[mi].minX)
+        && nearF32(mws[mi].minY, mms[mi].minY)
+        && nearF32(mws[mi].maxX, mms[mi].maxX)
+        && nearF32(mws[mi].maxY, mms[mi].maxY),
+      "P4a gate 1: wire vs mutations layout bounds match exactly",
+    )
+    mi = mi + 1
+  }
+  drop mws
+  drop mms
+
+  let texW = run Effect.catch<UiHostError>(ui.bakeSurfaceIfDirty(gfx, &mut resources, &fonts, surfW, 0.0, &[]), trapP4aUi)
+  let texM = run Effect.catch<UiHostError>(ui.bakeSurfaceIfDirty(gfx, &mut resources, &fonts, surfM, 0.0, &[]), trapP4aUi)
+  let recW = run resources.getTexture(gfx, texW)
+  let recM = run resources.getTexture(gfx, texM)
+  let pxW = move run readbackRgba8(gfx, &recW.texture, 128, 128)
+  let pxM = move run readbackRgba8(gfx, &recM.texture, 128, 128)
+  run Testing.expect(pxW.asSlice().length == pxM.asSlice().length, "P4a gate 1: baked readback lengths match")
+  let rw = pxW.asSlice()
+  let rm = pxM.asSlice()
+  let mut pxSame = rw.length == rm.length
+  let mut pi: usize = 0
+  while pxSame && pi < rw.length {
+    if rw[pi] != rm[pi] {
+      pxSame = false
+    }
+    pi = pi + 1
+  }
+  run Testing.expect(pxSame, "P4a gate 1: wire vs mutations produce byte-identical UI textures")
+  drop rw
+  drop rm
+
+  // 2. SetSource-before-LoadImage / LoadIcon + ReleaseResource tombstone reuse.
+  let mut srcBatch1 = Batch.make()
+  run srcBatch1.create(10, NodeKind.Image)
+  run srcBatch1.listen(10, LISTEN_ERROR)
+  run srcBatch1.style(10, (run declsOk(b"width: 16px; height: 16px;")).asSlice())
+  run srcBatch1.append(1, 10)
+  run srcBatch1.source(10, 7)
+  run srcBatch1.loadImage(7, "https://example.invalid/a.png")
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfM, move run srcBatch1.take()), trapP4aUi)
+  let gRes1 = match ui.localToGlobalResource(surfM, 7) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => P4A_MISSING_ID
+  }
+  run Testing.expect(gRes1 != 0 && gRes1 != P4A_MISSING_ID, "P4a gate 1: SetSource before LoadImage allocates valid global resource ID")
+  let mut ev1 = List<Event>.make()
+  run Effect.catch<UiHostError>(ui.takeEvents(surfM, &mut ev1), trapP4aUi)
+  run Testing.expect(hasErrorEventFor(ev1.asSlice(), 10), "P4a gate 1: LoadImage failure emits EventKind.Error on node 10")
+
+  let mut srcBatch2 = Batch.make()
+  run srcBatch2.create(11, NodeKind.Icon)
+  run srcBatch2.listen(11, LISTEN_ERROR)
+  run srcBatch2.style(11, (run declsOk(b"width: 16px; height: 16px;")).asSlice())
+  run srcBatch2.append(1, 11)
+  run srcBatch2.releaseResource(7)
+  run srcBatch2.source(11, 7)
+  run srcBatch2.loadIcon(7, "https://example.invalid/b.svg")
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfM, move run srcBatch2.take()), trapP4aUi)
+  let gRes2 = match ui.localToGlobalResource(surfM, 7) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => P4A_MISSING_ID
+  }
+  run Testing.expect(gRes2 != 0 && gRes2 != P4A_MISSING_ID && gRes2 != gRes1, "P4a gate 1: ReleaseResource tombstone lets subsequent SetSource/LoadIcon allocate fresh global ID")
+  let mut ev2 = List<Event>.make()
+  run Effect.catch<UiHostError>(ui.takeEvents(surfM, &mut ev2), trapP4aUi)
+  run Testing.expect(hasErrorEventFor(ev2.asSlice(), 11), "P4a gate 1: LoadIcon after ReleaseResource emits EventKind.Error on node 11")
+
+  // 3. LoadStyleSheet(StyleSource.Text) Ready + observable style/layout vs deterministic Failed.
+  let mut sheetBatch = Batch.make()
+  run sheetBatch.create(20, NodeKind.Box)
+  run sheetBatch.attribute(20, Attribute.ClassName { value: run String.copy("cssbox") })
+  run sheetBatch.append(1, 20)
+  run sheetBatch.loadStyleSheet(
+    FIRST_ROOT,
+    1,
+    StyleSource.Text { bytes: run Bytes.copy(b".cssbox { width: 96px; height: 44px; background-color: #10c040; }") },
+  )
+  let mut badCss = Bytes.make()
+  let mut ni: usize = 0
+  while ni < 129 {
+    run Bytes.append(&mut badCss, b"(")
+    ni = ni + 1
+  }
+  ni = 0
+  while ni < 129 {
+    run Bytes.append(&mut badCss, b")")
+    ni = ni + 1
+  }
+  run sheetBatch.loadStyleSheet(FIRST_ROOT, 2, StyleSource.Text { bytes: move badCss })
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfM, move run sheetBatch.take()), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.layoutSurface(surfM, &fonts, 0.0), trapP4aUi)
+
+  let rootM = match ui.surfaceRootId(surfM) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => 9999
+  }
+  let readyOk = match ui.uiTree().styleLoadState(rootM, 1) {
+    Option<StyleLoadState>.Some { value: StyleLoadState.Ready } => true
+    _ => false
+  }
+  let failedOk = match ui.uiTree().styleLoadState(rootM, 2) {
+    Option<StyleLoadState>.Some { value: StyleLoadState.Failed } => true
+    _ => false
+  }
+  run Testing.expect(readyOk && failedOk, "P4a gate 1: LoadStyleSheet(Text) settles Ready on valid CSS and Failed on nesting limit")
+
+  let mut cssMirror = List<HitMirrorEntry>.make()
+  run Effect.catch<UiHostError>(ui.collectHitMirror(surfM, &fonts, 0.0, &mut cssMirror), trapP4aUi)
+  let cmSlice = cssMirror.asSlice()
+  let mut gotBox20 = false
+  let mut ci: usize = 0
+  while ci < cmSlice.length {
+    if cmSlice[ci].nodeId == 20 {
+      let w = cmSlice[ci].maxX - cmSlice[ci].minX
+      let h = cmSlice[ci].maxY - cmSlice[ci].minY
+      if nearF32(w, 96.0) && nearF32(h, 44.0) {
+        gotBox20 = true
+      }
+    }
+    ci = ci + 1
+  }
+  drop cmSlice
+  run Testing.expect(gotBox20, "P4a gate 1: settled LoadStyleSheet(Text) drives computed layout dimensions")
+
+  // 4. Explicit rejection of the 4 unsupported font/stylesheet URL mutations.
+  let mut bFail1 = Batch.make()
+  run bFail1.fontFace(1, "Remote", "https://example.invalid/r.woff2", 400.0, 400.0)
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfM, move run bFail1.take())), "P4a gate 1: DeclareFontFace rejected")
+
+  let mut bFail2 = Batch.make()
+  run bFail2.push(Mutation.LoadFontFace { face: 1, url: run String.copy("https://example.invalid/r.woff2") })
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfM, move run bFail2.take())), "P4a gate 1: LoadFontFace rejected")
+
+  let mut bFail3 = Batch.make()
+  run bFail3.fontStylesheet("https://example.invalid/fonts.css")
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfM, move run bFail3.take())), "P4a gate 1: LoadFontStylesheet rejected")
+
+  let mut bFail4 = Batch.make()
+  run bFail4.loadStyleSheet(FIRST_ROOT, 3, StyleSource.Url { url: run String.copy("https://example.invalid/s.css") })
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfM, move run bFail4.take())), "P4a gate 1: LoadStyleSheet(Url) rejected")
+
+  // 5. Adopted stylesheet @font-face drains takeLoads() cleanly and falls back to registered Noto Sans.
+  let ffCss = b"@font-face { font-family: \"RemoteOnly\"; src: url(\"https://example.invalid/r.woff2\"); } .rbox { font-family: \"RemoteOnly\", \"Noto Sans\"; font-size: 16px; width: 64px; height: 24px; color: #ffffff; }"
+  let ffBytes = move run compileSheetOk(ffCss)
+  let mut ffBatch = Batch.make()
+  run ffBatch.adoptStyleSheet(FIRST_ROOT, 4, ffBytes.asSlice())
+  run ffBatch.create(21, NodeKind.Box)
+  run ffBatch.attribute(21, Attribute.ClassName { value: run String.copy("rbox") })
+  run ffBatch.append(1, 21)
+  run ffBatch.create(22, NodeKind.Text)
+  run ffBatch.setText(22, "Ok")
+  run ffBatch.append(21, 22)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfM, move run ffBatch.take()), trapP4aUi)
+  drop run Effect.catch<UiHostError>(ui.bakeSurfaceIfDirty(gfx, &mut resources, &fonts, surfM, 0.0, &[]), trapP4aUi)
+  run Testing.expect(ui.uiTree().loads.length() == 0, "P4a gate 1: @font-face url() in adopted stylesheet drains takeLoads() without queueing")
+
+  run Effect.catch<UiHostError>(ui.destroySurface(gfx, &mut resources, surfW), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.destroySurface(gfx, &mut resources, surfM), trapP4aUi)
+  run ui.destroy(gfx, &mut resources)
+  logGfxApiLine(b"PASS Phase 4a Gate 1: equivalence, SetSource/LoadImage/LoadIcon tombstone reuse, LoadStyleSheet(Text), rejections, @font-face drain\n")
+}
+
+effect fn gatePhase4aDualSurfaceIsolationBlurAndRootPurge(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+) -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  let mut fonts = run FontRegistry.make()
+  drop run Effect.catch<FontRegistryError>(fonts.registerFont(assets.regularFont()), trapP4aReg)
+  drop run Effect.catch<FontRegistryError>(fonts.registerFont(assets.geistMonoFont()), trapP4aReg)
+  let mut ui = run Effect.catch<UiHostError>(UiHost.makeEmpty(&mut fonts), trapP4aUi)
+
+  let surfA = run Effect.catch<UiHostError>(ui.createSurface(160, 120), trapP4aUi)
+  let surfB = run Effect.catch<UiHostError>(ui.createSurface(160, 120), trapP4aUi)
+
+  let okSheetBytes = move run compileSheetOk(b".card { border-radius: 2px; }")
+
+  // Populate surfA and surfB with colliding local node IDs (1..5), local font family 1,
+  // @keyframes "kf" (including numeric CssProperty.FontFamily + marginLeft), adopted sheet 1,
+  // SetStyleSheetOrder([1]), SubscribeGeometry([2]), SetPointerCapture(2), and local resource 1.
+  let mut setupA = Batch.make()
+  run setupA.fontFamily(1, "Noto Sans")
+  let mut kfDeclsA = List<css.Declaration>.make()
+  run kfDeclsA.append(css.fontFamily(1))
+  run kfDeclsA.append(css.marginLeft(css.px(16.0)))
+  let mut kfsA = List<Keyframe>.make()
+  run kfsA.append(Keyframe { offset: 0.0, declarations: move kfDeclsA })
+  run setupA.keyframes("kf", move kfsA)
+  run setupA.create(1, NodeKind.Box)
+  run setupA.openRoot(FIRST_ROOT, 1, RootOptions.default())
+  run setupA.adoptStyleSheet(FIRST_ROOT, 1, okSheetBytes.asSlice())
+  run setupA.styleSheetOrder(FIRST_ROOT, &[1])
+  run setupA.style(1, (run declsOk(b"width: 160px; height: 120px; position: relative;")).asSlice())
+  run setupA.create(2, NodeKind.Box)
+  run setupA.attribute(2, Attribute.TabIndex { value: 0 })
+  run setupA.attribute(2, Attribute.ClassName { value: run String.copy("card") })
+  run setupA.listen(2, LISTEN_FOCUS | LISTEN_BLUR)
+  run setupA.style(2, (run declsOk(b"position: absolute; left: 8px; top: 8px; width: 140px; height: 60px; display: flex; flex-direction: row; align-items: flex-start; background-color: #ff2020;")).asSlice())
+  run setupA.append(1, 2)
+  run setupA.create(3, NodeKind.Box)
+  let mut box3StyleA = run declsOk(b"font-size: 20px; animation: kf 1s linear both;")
+  run box3StyleA.append(css.fontFamily(1))
+  run setupA.style(3, box3StyleA.asSlice())
+  run setupA.append(2, 3)
+  run setupA.create(5, NodeKind.Text)
+  run setupA.setText(5, "iiiiii")
+  run setupA.append(3, 5)
+  let mut subA = List<u32>.make()
+  run subA.append(2)
+  run setupA.push(Mutation.SubscribeGeometry { ids: move subA })
+  run setupA.push(Mutation.SetPointerCapture { id: 2 })
+  run setupA.create(4, NodeKind.Image)
+  run setupA.append(1, 4)
+  run setupA.source(4, 1)
+  run setupA.loadImage(1, "https://example.invalid/res_a.png")
+
+  let mut setupB = Batch.make()
+  run setupB.fontFamily(1, "Geist Mono")
+  let mut kfDeclsB = List<css.Declaration>.make()
+  run kfDeclsB.append(css.fontFamily(1))
+  run kfDeclsB.append(css.marginLeft(css.px(2.0)))
+  let mut kfsB = List<Keyframe>.make()
+  run kfsB.append(Keyframe { offset: 0.0, declarations: move kfDeclsB })
+  run setupB.keyframes("kf", move kfsB)
+  run setupB.create(1, NodeKind.Box)
+  run setupB.openRoot(FIRST_ROOT, 1, RootOptions.default())
+  run setupB.adoptStyleSheet(FIRST_ROOT, 1, okSheetBytes.asSlice())
+  run setupB.styleSheetOrder(FIRST_ROOT, &[1])
+  run setupB.style(1, (run declsOk(b"width: 160px; height: 120px; position: relative;")).asSlice())
+  run setupB.create(2, NodeKind.Box)
+  run setupB.attribute(2, Attribute.TabIndex { value: 0 })
+  run setupB.attribute(2, Attribute.ClassName { value: run String.copy("card") })
+  run setupB.listen(2, LISTEN_FOCUS | LISTEN_BLUR)
+  run setupB.style(2, (run declsOk(b"position: absolute; left: 8px; top: 8px; width: 140px; height: 60px; display: flex; flex-direction: row; align-items: flex-start; background-color: #2040ff;")).asSlice())
+  run setupB.append(1, 2)
+  run setupB.create(3, NodeKind.Box)
+  let mut box3StyleB = run declsOk(b"font-size: 20px; animation: kf 1s linear both;")
+  run box3StyleB.append(css.fontFamily(1))
+  run setupB.style(3, box3StyleB.asSlice())
+  run setupB.append(2, 3)
+  run setupB.create(5, NodeKind.Text)
+  run setupB.setText(5, "iiiiii")
+  run setupB.append(3, 5)
+  let mut subB = List<u32>.make()
+  run subB.append(2)
+  run setupB.push(Mutation.SubscribeGeometry { ids: move subB })
+  run setupB.push(Mutation.SetPointerCapture { id: 2 })
+  run setupB.create(4, NodeKind.Image)
+  run setupB.append(1, 4)
+  run setupB.source(4, 1)
+  run setupB.loadImage(1, "https://example.invalid/res_b.png")
+
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfA, move run setupA.take()), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfB, move run setupB.take()), trapP4aUi)
+
+  // Verify RESERVED_KEYFRAME_SHEET_ID cannot be overwritten or passed in SetStyleSheetOrder.
+  let mut resCol1 = Batch.make()
+  run resCol1.adoptStyleSheet(FIRST_ROOT, RESERVED_KEYFRAME_SHEET_ID, okSheetBytes.asSlice())
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfA, move run resCol1.take())), "P4a gate 2: AdoptStyleSheet rejects RESERVED_KEYFRAME_SHEET_ID")
+  let mut resCol2 = Batch.make()
+  run resCol2.styleSheetOrder(FIRST_ROOT, &[RESERVED_KEYFRAME_SHEET_ID])
+  run expectMutFail(move run Effect.result(ui.applyMutationsTo(surfA, move run resCol2.take())), "P4a gate 2: SetStyleSheetOrder rejects RESERVED_KEYFRAME_SHEET_ID")
+
+  // Verify SubscribeGeometry union contains both surfA and surfB global nodes for local 2, and local resources are distinct.
+  let gA2 = match ui.localToGlobalNode(surfA, 2) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  let gB2 = match ui.localToGlobalNode(surfB, 2) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  let gRA = match ui.localToGlobalResource(surfA, 1) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  let gRB = match ui.localToGlobalResource(surfB, 1) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  run Testing.expect(gA2 != 0 && gB2 != 0 && gA2 != gB2 && gRA != 0 && gRB != 0 && gRA != gRB, "P4a gate 2: distinct global node and resource IDs")
+  run Testing.expect(
+    containsU32(ui.uiTree().subscribedGeometry.asSlice(), gA2) && containsU32(ui.uiTree().subscribedGeometry.asSlice(), gB2),
+    "P4a gate 2: SubscribeGeometry union tracks both live surfaces",
+  )
+
+  // Verify DefineFontFamily + keyframe CssProperty.FontFamily + isolated @keyframes "kf"
+  // (SetStyleSheetOrder([1]) keeps RESERVED_KEYFRAME_SHEET_ID active, marginLeft 16px vs 2px, Noto Sans vs Geist Mono "iiiiii").
+  let mut mirrorA = List<HitMirrorEntry>.make()
+  let mut mirrorB = List<HitMirrorEntry>.make()
+  run Effect.catch<UiHostError>(ui.collectHitMirror(surfA, &fonts, 0.0, &mut mirrorA), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.collectHitMirror(surfB, &fonts, 0.0, &mut mirrorB), trapP4aUi)
+  let mut minXA: f32 = 0.0
+  let mut minXB: f32 = 0.0
+  let mut widthA: f32 = 0.0
+  let mut widthB: f32 = 0.0
+  let msa = mirrorA.asSlice()
+  let mut i: usize = 0
+  while i < msa.length {
+    if msa[i].nodeId == 3 {
+      minXA = msa[i].minX
+      widthA = msa[i].maxX - msa[i].minX
+    }
+    i = i + 1
+  }
+  drop msa
+  let msb = mirrorB.asSlice()
+  i = 0
+  while i < msb.length {
+    if msb[i].nodeId == 3 {
+      minXB = msb[i].minX
+      widthB = msb[i].maxX - msb[i].minX
+    }
+    i = i + 1
+  }
+  drop msb
+  run Testing.expect(nearF32(minXA, 24.0) && nearF32(minXB, 10.0), "P4a gate 2: isolated @keyframes + SetStyleSheetOrder([1]) keeps RESERVED_KEYFRAME_SHEET_ID active")
+  run Testing.expect(widthB > widthA + 5.0, "P4a gate 2: DefineFontFamily stays isolated (Noto Sans vs Geist Mono)")
+  let kfFamA = move run keyframeFontFamilyText(&ui, surfA, 3)
+  let kfFamB = move run keyframeFontFamilyText(&ui, surfB, 3)
+  run Testing.expect(
+    containsBytes(kfFamA.asSlice(), b"Noto Sans") && !containsBytes(kfFamA.asSlice(), b"Geist"),
+    "P4a gate 2: keyframe FontFamily resolves to Noto Sans on surfA",
+  )
+  run Testing.expect(
+    containsBytes(kfFamB.asSlice(), b"Geist Mono") && !containsBytes(kfFamB.asSlice(), b"Noto"),
+    "P4a gate 2: keyframe FontFamily resolves to Geist Mono on surfB",
+  )
+
+  let texA = run Effect.catch<UiHostError>(ui.bakeSurfaceIfDirty(gfx, &mut resources, &fonts, surfA, 0.0, &[]), trapP4aUi)
+  let texB = run Effect.catch<UiHostError>(ui.bakeSurfaceIfDirty(gfx, &mut resources, &fonts, surfB, 0.0, &[]), trapP4aUi)
+  let recA = run resources.getTexture(gfx, texA)
+  let recB = run resources.getTexture(gfx, texB)
+  let pxA = move run readbackRgba8(gfx, &recA.texture, 160, 120)
+  let pxB = move run readbackRgba8(gfx, &recB.texture, 160, 120)
+  let pA = pxA.asSlice()
+  let pB = pxB.asSlice()
+  let sampleIdx: usize = (56 * 160 + 110) * 4
+  run Testing.expect(pA[sampleIdx] > 200 && pA[sampleIdx + 2] < 50, "P4a gate 2: surfA baked red box isolated")
+  run Testing.expect(pB[sampleIdx + 2] > 200 && pB[sampleIdx] < 50, "P4a gate 2: surfB baked blue box isolated")
+  drop pA
+  drop pB
+
+  // Two-surface focus isolation + open/closed Mutation.Blur fence.
+  let rootA = match ui.surfaceRootId(surfA) { Option<u32>.Some { value } => value Option<u32>.None => 9999 }
+  let rootB = match ui.surfaceRootId(surfB) { Option<u32>.Some { value } => value Option<u32>.None => 9999 }
+  let mut focA = Batch.make()
+  run focA.focus(2)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfA, move run focA.take()), trapP4aUi)
+  let mut focB = Batch.make()
+  run focB.focus(2)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfB, move run focB.take()), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.focusRoot(surfB), trapP4aUi)
+  let fB0 = match run Effect.catch<UiHostError>(ui.focusedLocalNode(surfB), trapP4aUi) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  run Testing.expect(fB0 == 2 && ui.uiTree().keyTarget() == rootB, "P4a gate 2: surfB focused and owns keyTarget")
+
+  let mut blurOpenA = Batch.make()
+  run blurOpenA.push(Mutation.Blur)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfA, move run blurOpenA.take()), trapP4aUi)
+  let fA1 = run Effect.catch<UiHostError>(ui.focusedLocalNode(surfA), trapP4aUi)
+  let fB1 = match run Effect.catch<UiHostError>(ui.focusedLocalNode(surfB), trapP4aUi) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  run Testing.expect(fA1.isNone() && fB1 == 2 && ui.uiTree().keyTarget() == rootB, "P4a gate 2: Blur on open surfA blurs only surfA, leaving surfB + keyTarget intact")
+
+  let mut blurClosedA = Batch.make()
+  run blurClosedA.closeRoot(FIRST_ROOT)
+  run blurClosedA.push(Mutation.Blur)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfA, move run blurClosedA.take()), trapP4aUi)
+  let fB2 = match run Effect.catch<UiHostError>(ui.focusedLocalNode(surfB), trapP4aUi) { Option<u32>.Some { value } => value Option<u32>.None => 0 }
+  run Testing.expect(fB2 == 2 && ui.uiTree().keyTarget() == rootB, "P4a gate 2: Blur on closed surfA preserves surfB focus and keyTarget")
+
+  // CloseRoot + destroySurface rootEvents purge + SubscribeGeometry cleanup.
+  run Testing.expect(rootEventCountFor(&ui, rootB) >= 1, "P4a gate 2: focusRoot queued root event for rootB")
+  let mut closeB = Batch.make()
+  run closeB.closeRoot(FIRST_ROOT)
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfB, move run closeB.take()), trapP4aUi)
+  run Testing.expect(rootEventCountFor(&ui, rootB) == 0, "P4a gate 2: CloseRoot purged pending rootEvents for rootB")
+
+  let mut reopenB = Batch.make()
+  run reopenB.openRoot(FIRST_ROOT, 1, RootOptions.default())
+  run Effect.catch<UiHostError>(ui.applyMutationsTo(surfB, move run reopenB.take()), trapP4aUi)
+  run Effect.catch<UiHostError>(ui.focusRoot(surfB), trapP4aUi)
+  run Testing.expect(rootEventCountFor(&ui, rootB) >= 1, "P4a gate 2: reopened rootB queued Focused event")
+  run Effect.catch<UiHostError>(ui.destroySurface(gfx, &mut resources, surfB), trapP4aUi)
+  run Testing.expect(rootEventCountFor(&ui, rootB) == 0, "P4a gate 2: destroySurface purged rootB rootEvents without draining")
+  run Testing.expect(
+    !containsU32(ui.uiTree().subscribedGeometry.asSlice(), gB2) && containsU32(ui.uiTree().subscribedGeometry.asSlice(), gA2),
+    "P4a gate 2: destroySurface(surfB) keeps surfA geometry subscription and drops surfB's",
+  )
+  run Effect.catch<UiHostError>(ui.destroySurface(gfx, &mut resources, surfA), trapP4aUi)
+  run Testing.expect(rootEventCountFor(&ui, rootA) == 0, "P4a gate 2: destroySurface(surfA) purged rootA rootEvents")
+  run Testing.expect(ui.uiTree().subscribedGeometry.length() == 0, "P4a gate 2: destroySurface(surfA) clears remaining geometry subscriptions")
+  run ui.destroy(gfx, &mut resources)
+  logGfxApiLine(b"PASS Phase 4a Gate 2: dual-surface isolation, RESERVED_KEYFRAME_SHEET_ID, Blur fence, CloseRoot/destroySurface purge\n")
+}
+
+/// Executes compact Phase 4a `UiHost.applyMutationsTo` gates reusing the shared warm `GfxDevice`.
+pub effect fn runPhase4aFixturesGate(
+  gfx: &GfxDevice,
+  resources: &mut ResourceStore,
+) -> () ! GfxError | OutOfMemoryError | AssertionError<'static> ? &mut Allocator {
+  run gatePhase4aEquivalenceResourcesAndStylesheets(gfx, &mut resources)
+  run gatePhase4aDualSurfaceIsolationBlurAndRootPurge(gfx, &mut resources)
+}

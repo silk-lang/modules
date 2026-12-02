@@ -1,0 +1,638 @@
+//! Full CSS-layout + HarfRust shaped text outline extraction & 3D PBR extrusion
+//! supporting bidirectional shaping (Arabic/RTL), line wrapping, font fallback,
+//! and up to `MAX_VARIATIONS` (`6`) OpenType variable-font axes.
+import css_layout.lib as Engine
+import css_layout.lib {
+  Direction,
+  FragmentKind,
+  FragmentationError,
+  InvalidNode,
+  LayoutTree,
+  NodeId,
+  OptionalSize,
+  SizeValue,
+  Style,
+  TextError,
+  TextFragmentKind,
+  Tree,
+  WritingMode,
+}
+import extrude_text { ExtrudeConfig, ExtrudedMeshData }
+import font_collection.lib { Family }
+import font_faces.database { Generic }
+import font_outline.outline { Outlines }
+import font_outline.vector_path { PathRecorder }
+import font_registry { FontRegistry }
+import font_types.lib { GlyphId }
+import planar_tess { ExtrudeUvMode, FillRule2D, extrudePlanarMesh, planarizePath }
+import read_fonts.lib { FontRef }
+import read_fonts.model.glyph.outline { PathSink }
+import read_fonts.model.metrics.glyph { GlyphMetrics }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u16
+import silk.num.u32
+import silk.num.usize
+import silk.text.string { InvalidUtf8, String }
+import ui_text.fonts { TextStyle }
+import ui_text.system { TextSystem }
+import ui_tree.legacy { NONE, UiTree }
+import ui_tree.paint { styleSlot }
+import vector.geometry { Affine }
+import vector.path { Path }
+import vector_text { AxisSetting, VectorTextError }
+
+/// Maximum OpenType `font-variation-settings` axes honored by `ui_text.fonts.Variations`.
+pub const MAX_VARIATIONS: usize = 6
+
+/// Options configuring full shaped-text layout and outline extraction.
+pub struct ShapedTextOptions<'t, 'f, 'v> {
+  pub text: &'t [u8],
+  pub family: &'f [u8],
+  pub fontSizePx: f32,
+  pub maxWidthPx: f32,
+  pub rtl: bool,
+  pub weight: f32,
+  pub variations: &'v [AxisSetting],
+}
+
+/// Classification for a glyph that could not supply a vector outline.
+pub enum NonOutlineGlyphReason {
+  ColorOrBitmapGlyph,
+  MissingOutline,
+}
+
+/// Per-glyph diagnostic when a glyph has no vector outline.
+pub struct ShapedTextDiagnostic {
+  pub glyphId: u32,
+  pub reason: NonOutlineGlyphReason,
+}
+
+impl Copy for ShapedTextDiagnostic {}
+
+/// Laid-out vector outlines plus layout and glyph diagnostics.
+pub struct ShapedTextOutlineResult {
+  pub path: Path,
+  pub width: f32,
+  pub height: f32,
+  pub glyphCount: u32,
+  pub lineCount: u32,
+  pub nonOutlineGlyphCount: u32,
+  pub truncatedVariations: bool,
+  pub diagnostics: List<ShapedTextDiagnostic>,
+}
+
+/// Extruded 3D PBR mesh from shaped/wrapped/bidirectional text.
+pub struct ShapedTextExtrudeResult {
+  pub mesh: ExtrudedMeshData,
+  pub width: f32,
+  pub height: f32,
+  pub glyphCount: u32,
+  pub lineCount: u32,
+  pub nonOutlineGlyphCount: u32,
+  pub truncatedVariations: bool,
+  pub diagnostics: List<ShapedTextDiagnostic>,
+}
+
+fn isColorOrBitmapFont(font: &FontRef<'_>) -> bool {
+  if let Result.Success { .. } = FontRef.colr(font) {
+    return true
+  }
+  if let Result.Success { .. } = FontRef.sbix(font) {
+    return true
+  }
+  if let Result.Success { .. } = FontRef.cbdt(font) {
+    return true
+  }
+  if let Result.Success { .. } = FontRef.svg(font) {
+    return true
+  }
+  return false
+}
+
+effect fn appendUniqueLine(seen: &mut List<usize>, lineId: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  let s = seen.asSlice()
+  let mut i: usize = 0
+  while i < s.length {
+    if s[i] == lineId {
+      return ()
+    }
+    i = i + 1
+  }
+  run seen.append(lineId)
+}
+
+/// Shapes, wraps, and extracts pixel-space vector outlines (`+Y` down) for UTF-8 text via
+/// `TextSystem` + `css-layout` (`OptionalSize.definite(maxWidthPx, 100000.0)`), honoring BiDi/RTL,
+/// OpenType shaping, font fallback, and up to `MAX_VARIATIONS = 6` variation axes.
+pub effect fn layoutShapedTextOutlines(
+  fonts: &mut FontRegistry,
+  opts: &ShapedTextOptions<'_, '_, '_>,
+) -> ShapedTextOutlineResult ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let mut outPath = Path.make()
+  let mut diagnostics = List<ShapedTextDiagnostic>.make()
+  let truncatedVars = opts.variations.length > MAX_VARIATIONS
+
+  if opts.text.length == 0 {
+    return ShapedTextOutlineResult {
+      path: move outPath,
+      width: 0.0,
+      height: 0.0,
+      glyphCount: 0,
+      lineCount: 0,
+      nonOutlineGlyphCount: 0,
+      truncatedVariations: truncatedVars,
+      diagnostics: move diagnostics,
+    }
+  }
+
+  let mut system = TextSystem.make(fonts.baseRef())
+  let sources = fonts.fontSources()
+  let baseCount = fonts.baseFontCount()
+  let mut fi = baseCount
+  while fi < sources.length {
+    let fontCopy = run Bytes.copy(Bytes.asSlice(&sources[fi]))
+    drop run system.fonts.set.addFont(move fontCopy)
+    fi = fi + 1
+  }
+
+  if system.fonts.set.faceCount() == 0 {
+    fail VectorTextError.InvalidFont
+  }
+
+  let mut families = List<Family>.make()
+  if opts.family.length > 0 {
+    run families.append(move run Family.named(opts.family))
+  }
+  run families.append(Family.generic(Generic.SansSerif))
+
+  let defSize: f32 = 16.0
+  let fontSize: f32 = if opts.fontSizePx > 1.0 && f32.isFinite(opts.fontSizePx) {
+    opts.fontSizePx
+  } else {
+    defSize
+  }
+  let mut style = TextStyle.make(move families, fontSize)
+  if opts.weight > 0.0 && f32.isFinite(opts.weight) {
+    style.request.weight = f32.toF64(opts.weight)
+  }
+  let varCount = if opts.variations.length > MAX_VARIATIONS {
+    MAX_VARIATIONS
+  } else {
+    opts.variations.length
+  }
+  let mut vi: usize = 0
+  while vi < varCount {
+    style.variations.tags[vi] = opts.variations[vi].tag
+    style.variations.values[vi] = f64.toF32(opts.variations[vi].value)
+    vi = vi + 1
+  }
+  style.variations.count = varCount
+
+  let styleKey = run system.addStyle(move style)
+  let defWidth: f32 = 100000.0
+  let hCap: f32 = 100000.0
+  let maxW: f32 = if opts.maxWidthPx > 0.0 && f32.isFinite(opts.maxWidthPx) {
+    opts.maxWidthPx
+  } else {
+    defWidth
+  }
+
+  let mut root = Style.make()
+  root.width = SizeValue.px(maxW)
+  root.fontKey = styleKey
+  root.direction = if opts.rtl { Direction.Rtl } else { Direction.Ltr }
+
+  let treeRes = move run Effect.result(Tree.make(move root))
+  let mut tree = match move treeRes {
+    Result<Tree, OutOfMemoryError>.Success { value } => move value
+    Result<Tree, OutOfMemoryError>.Failure { error } => { fail move error }
+  }
+  let textStr = match String.fromUtf8(opts.text) {
+    Result<string<'_>, InvalidUtf8>.Success { value } => value
+    Result<string<'_>, InvalidUtf8>.Failure { .. } => { fail VectorTextError.GeometryFailed }
+  }
+  let textCopy = run String.copy(textStr)
+  let rootId = tree.root()
+  let appRes = move run Effect.result(tree.appendText(rootId, move textCopy))
+  match move appRes {
+    Result<NodeId, InvalidNode | OutOfMemoryError>.Success { .. } => {}
+    Result<NodeId, InvalidNode | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        InvalidNode _ => { fail VectorTextError.GeometryFailed }
+      }
+    }
+  }
+
+  let mut output = LayoutTree.make()
+  let compRes = move run Effect.result(
+    Engine.compute(&tree, &mut output, &mut system, OptionalSize.definite(maxW, hCap)),
+  )
+  match move compRes {
+    Result<(), OutOfMemoryError | TextError | FragmentationError>.Success { .. } => {}
+    Result<(), OutOfMemoryError | TextError | FragmentationError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TextError _ => { fail VectorTextError.OutlineFailed }
+        FragmentationError _ => { fail VectorTextError.GeometryFailed }
+      }
+    }
+  }
+  output.fragments.resolveLocations()
+
+  let mut maxRight: f32 = 0.0
+  let mut maxBottom: f32 = 0.0
+  let mut glyphCount: u32 = 0
+  let mut nonOutlineCount: u32 = 0
+  let mut seenLines = List<usize>.make()
+
+  let fragments = output.fragments.values.asSlice()
+  let mut fragIdx: usize = 0
+  while fragIdx < fragments.length {
+    let frag = &fragments[fragIdx]
+    if frag.kind == FragmentKind.Text && frag.textData != usize.MAX {
+      let mut runs = output.fragments.textRuns(fragIdx)
+      while runs.next() {
+        let placed = runs.current
+        if placed.location.x + placed.size.width > maxRight {
+          maxRight = placed.location.x + placed.size.width
+        }
+        if placed.location.y + placed.size.height > maxBottom {
+          maxBottom = placed.location.y + placed.size.height
+        }
+        run appendUniqueLine(&mut seenLines, placed.line)
+
+        if placed.shapeKey < system.glyphs.length() {
+          let runMeta = system.glyphRun(placed.shapeKey)
+          let runFontKey = runMeta.fontKey
+          let runFace = runMeta.face
+          let metrics = system.fonts.metricsOf(runFontKey)
+          let coords = system.fonts.coords(runFontKey)
+          let glyphs = system.runGlyphs(placed.shapeKey)
+          let baselineY = f32.toF64(placed.location.y + metrics.ascent)
+          let runX = f32.toF64(placed.location.x)
+
+          if let Option<FontRef<'_>>.Some { value: fontRef } = system.fonts.set.font(runFace) {
+            let gMetrics = GlyphMetrics.new(&fontRef, coords)
+            let upem = GlyphMetrics.unitsPerEm(&gMetrics)
+            let numGlyphs = GlyphMetrics.numGlyphs(&gMetrics)
+            if upem > 0 && numGlyphs > 0 {
+              let outlines = Outlines.new(&fontRef, numGlyphs, upem)
+              let scale = f32.toF64(runMeta.size) / u16.toF64(upem)
+              let colorFont = isColorOrBitmapFont(&fontRef)
+              let mut gi: usize = 0
+              while gi < glyphs.length {
+                let pg = glyphs[gi]
+                glyphCount = glyphCount + 1
+                let gx = runX + f32.toF64(pg.x)
+                let gy = baselineY + f32.toF64(pg.y)
+                let verbsBefore = outPath.verbList().length
+                let mut rec = PathRecorder.new(&mut outPath, scale, gx, gy)
+                let drawn = run Outlines.draw(&outlines, GlyphId.new(pg.glyph), coords, &mut rec)
+                let recFailed = rec.failed
+                drop rec
+                if recFailed {
+                  fail VectorTextError.OutlineFailed
+                }
+                let drewVerbs = outPath.verbList().length > verbsBefore
+                if !drawn || !drewVerbs {
+                  let srcOff = placed.sourceStart + u32.toUsize(pg.cluster)
+                  let isWs = srcOff < opts.text.length && opts.text[srcOff] <= 32
+                  if !isWs {
+                    nonOutlineCount = nonOutlineCount + 1
+                    let reason = if colorFont {
+                      NonOutlineGlyphReason.ColorOrBitmapGlyph
+                    } else {
+                      NonOutlineGlyphReason.MissingOutline
+                    }
+                    run diagnostics.append(ShapedTextDiagnostic { glyphId: pg.glyph, reason: reason })
+                  }
+                }
+                gi = gi + 1
+              }
+            }
+          }
+        }
+      }
+    }
+    fragIdx = fragIdx + 1
+  }
+
+  let lineCount = usize.toU32(seenLines.length())
+  return ShapedTextOutlineResult {
+    path: move outPath,
+    width: maxRight,
+    height: maxBottom,
+    glyphCount: glyphCount,
+    lineCount: lineCount,
+    nonOutlineGlyphCount: nonOutlineCount,
+    truncatedVariations: truncatedVars,
+    diagnostics: move diagnostics,
+  }
+}
+
+struct TransformedPathRecorder<'p> {
+  path: &'p mut Path,
+  scale: f64,
+  xx: f64,
+  yx: f64,
+  xy: f64,
+  yy: f64,
+  originX: f64,
+  originY: f64,
+  failed: bool,
+}
+
+impl<'p> TransformedPathRecorder<'p> {
+  fn new(path: &'p mut Path, scale: f64, turn: u32, originX: f64, originY: f64) -> Self {
+    let xx = if turn == 0 { 1.0 } else { 0.0 }
+    let yx = if turn == 1 { 1.0 } else if turn == 3 { -1.0 } else { 0.0 }
+    let xy = if turn == 1 { -1.0 } else if turn == 3 { 1.0 } else { 0.0 }
+    let yy = if turn == 0 { 1.0 } else { 0.0 }
+    return Self {
+      path: move path,
+      scale: scale,
+      xx: xx,
+      yx: yx,
+      xy: xy,
+      yy: yy,
+      originX: originX,
+      originY: originY,
+      failed: false,
+    }
+  }
+
+  fn mapX(self: &Self, x: f32, y: f32) -> f64 {
+    let lx = f32.toF64(x) * self.scale
+    let ly = -f32.toF64(y) * self.scale
+    return self.originX + self.xx * lx + self.xy * ly
+  }
+
+  fn mapY(self: &Self, x: f32, y: f32) -> f64 {
+    let lx = f32.toF64(x) * self.scale
+    let ly = -f32.toF64(y) * self.scale
+    return self.originY + self.yx * lx + self.yy * ly
+  }
+
+  fn check(self: &mut Self, result: Result<(), OutOfMemoryError>) -> () {
+    if let Result<(), OutOfMemoryError>.Failure { error } = move result {
+      drop error
+      self.failed = true
+    }
+  }
+}
+
+impl<'p> PathSink for TransformedPathRecorder<'p> {
+  fn moveTo(self: &mut Self, x: f32, y: f32) {
+    if self.failed {
+      return
+    }
+    let px = TransformedPathRecorder.mapX(&self, x, y)
+    let py = TransformedPathRecorder.mapY(&self, x, y)
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let result = run Effect.result(Path.moveTo(&mut self.path, px, py))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    TransformedPathRecorder.check(&mut self, move result)
+  }
+
+  fn lineTo(self: &mut Self, x: f32, y: f32) {
+    if self.failed {
+      return
+    }
+    let px = TransformedPathRecorder.mapX(&self, x, y)
+    let py = TransformedPathRecorder.mapY(&self, x, y)
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let result = run Effect.result(Path.lineTo(&mut self.path, px, py))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    TransformedPathRecorder.check(&mut self, move result)
+  }
+
+  fn quadTo(self: &mut Self, cx: f32, cy: f32, x: f32, y: f32) {
+    if self.failed {
+      return
+    }
+    let pcx = TransformedPathRecorder.mapX(&self, cx, cy)
+    let pcy = TransformedPathRecorder.mapY(&self, cx, cy)
+    let px = TransformedPathRecorder.mapX(&self, x, y)
+    let py = TransformedPathRecorder.mapY(&self, x, y)
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let result = run Effect.result(Path.quadTo(&mut self.path, pcx, pcy, px, py))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    TransformedPathRecorder.check(&mut self, move result)
+  }
+
+  fn curveTo(self: &mut Self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+    if self.failed {
+      return
+    }
+    let p0x = TransformedPathRecorder.mapX(&self, cx0, cy0)
+    let p0y = TransformedPathRecorder.mapY(&self, cx0, cy0)
+    let p1x = TransformedPathRecorder.mapX(&self, cx1, cy1)
+    let p1y = TransformedPathRecorder.mapY(&self, cx1, cy1)
+    let px = TransformedPathRecorder.mapX(&self, x, y)
+    let py = TransformedPathRecorder.mapY(&self, x, y)
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let result = run Effect.result(Path.cubicTo(&mut self.path, p0x, p0y, p1x, p1y, px, py))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    TransformedPathRecorder.check(&mut self, move result)
+  }
+
+  fn close(self: &mut Self) {
+    if self.failed {
+      return
+    }
+    let mut allocator = Allocator.systemAllocatorProvider()
+    let result = run Effect.result(Path.close(&mut self.path))
+      |> Effect.provideMut<Allocator>(&mut allocator)
+    TransformedPathRecorder.check(&mut self, move result)
+  }
+}
+
+effect fn extrudeOutlinedResult(
+  layout: ShapedTextOutlineResult,
+  config: ExtrudeConfig,
+) -> ShapedTextExtrudeResult ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let scale = if config.scale > 0.0 && f32.isFinite(config.scale) {
+    f32.toF64(config.scale)
+  } else {
+    1.0
+  }
+  let tol = if config.curveTolerance > 1e-4 { config.curveTolerance } else { 0.25 }
+  let id = Affine.identity()
+  let planar = move run planarizePath(&layout.path, &id, scale, true, FillRule2D.NonZero, tol)
+  let mesh = move run extrudePlanarMesh(&planar, config, ExtrudeUvMode.BoundsNormalized, true)
+  return ShapedTextExtrudeResult {
+    mesh: move mesh,
+    width: layout.width,
+    height: layout.height,
+    glyphCount: layout.glyphCount,
+    lineCount: layout.lineCount,
+    nonOutlineGlyphCount: layout.nonOutlineGlyphCount,
+    truncatedVariations: layout.truncatedVariations,
+    diagnostics: move layout.diagnostics,
+  }
+}
+
+/// Extracts pixel-space (`+Y` down) vector glyph outlines from a laid-out `UiTree` across all
+/// visible text fragments (mixed inline styles, drop caps, floats, columns, RTL, vertical/sideways).
+pub effect fn extractUiTreeTextOutlines(
+  tree: &UiTree<'_>,
+) -> ShapedTextOutlineResult ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let mut outPath = Path.make()
+  let mut diagnostics = List<ShapedTextDiagnostic>.make()
+  let mut maxRight: f32 = 0.0
+  let mut maxBottom: f32 = 0.0
+  let mut glyphCount: u32 = 0
+  let mut nonOutlineCount: u32 = 0
+  let mut seenLines = List<usize>.make()
+
+  let fragments = tree.output.fragments.values.asSlice()
+  let mut fragIdx: usize = 0
+  while fragIdx < fragments.length {
+    let f = &fragments[fragIdx]
+    if f.kind == FragmentKind.Text && f.textData != usize.MAX {
+      let slot = styleSlot(&tree.slotOfCss, &tree.layout, &tree.nodes, f.source)
+      if slot != NONE {
+        let c = tree.nodes.asSlice()[u32.toUsize(slot)].computed()
+        let color = c.text.fill()
+        if c.text.visible && color.a > 0.0 {
+          let mode = c.text.writingMode
+          let vertical = mode != WritingMode.HorizontalTb
+          let reverse = mode == WritingMode.SidewaysLr
+          let mut runs = tree.output.fragments.textRuns(fragIdx)
+          while runs.next() {
+            let placed = runs.current
+            if placed.kind != TextFragmentKind.Glyphs {
+              continue
+            }
+            if placed.location.x + placed.size.width > maxRight {
+              maxRight = placed.location.x + placed.size.width
+            }
+            if placed.location.y + placed.size.height > maxBottom {
+              maxBottom = placed.location.y + placed.size.height
+            }
+            run appendUniqueLine(&mut seenLines, fragIdx * 65536 + placed.line)
+
+            if placed.shapeKey < tree.provider.text.glyphs.length() {
+              let baseline = placed.location.y + f.firstBaselines.alphabetic
+              let baselineX = placed.location.x
+                + (if mode == WritingMode.VerticalLr || reverse {
+                  f.firstBaselines.alphabetic
+                } else {
+                  placed.size.width - f.firstBaselines.alphabetic
+                })
+              let runMeta = tree.provider.text.glyphRun(placed.shapeKey)
+              let runFontKey = runMeta.fontKey
+              let runFace = runMeta.face
+              let coords = tree.provider.text.fonts.coords(runFontKey)
+              let glyphs = tree.provider.text.runGlyphs(placed.shapeKey)
+
+              if let Option<FontRef<'_>>.Some { value: fontRef } = tree.provider.text.fonts.set.font(runFace) {
+                let gMetrics = GlyphMetrics.new(&fontRef, coords)
+                let upem = GlyphMetrics.unitsPerEm(&gMetrics)
+                let numGlyphs = GlyphMetrics.numGlyphs(&gMetrics)
+                if upem > 0 && numGlyphs > 0 {
+                  let outlines = Outlines.new(&fontRef, numGlyphs, upem)
+                  let scale = f32.toF64(runMeta.size) / u16.toF64(upem)
+                  let colorFont = isColorOrBitmapFont(&fontRef)
+                  let mut gi: usize = 0
+                  while gi < glyphs.length {
+                    let pg = glyphs[gi]
+                    glyphCount = glyphCount + 1
+                    let turn: u32 = if !vertical || pg.upright {
+                      0
+                    } else if reverse {
+                      3
+                    } else {
+                      1
+                    }
+                    let originX = if !vertical {
+                      placed.location.x + pg.x
+                    } else if pg.upright {
+                      placed.location.x + placed.size.width * 0.5 + pg.y
+                    } else if reverse {
+                      baselineX + pg.y
+                    } else {
+                      baselineX - pg.y
+                    }
+                    let originY = if !vertical {
+                      baseline + pg.y
+                    } else if reverse {
+                      placed.location.y + placed.size.height - pg.x
+                    } else {
+                      placed.location.y + pg.x
+                    }
+                    let verbsBefore = outPath.verbList().length
+                    let mut rec = TransformedPathRecorder.new(
+                      &mut outPath,
+                      scale,
+                      turn,
+                      f32.toF64(originX),
+                      f32.toF64(originY),
+                    )
+                    let drawn = run Outlines.draw(&outlines, GlyphId.new(pg.glyph), coords, &mut rec)
+                    let recFailed = rec.failed
+                    drop rec
+                    if recFailed {
+                      fail VectorTextError.OutlineFailed
+                    }
+                    let drewVerbs = outPath.verbList().length > verbsBefore
+                    if !drawn || (colorFont && !drewVerbs) {
+                      nonOutlineCount = nonOutlineCount + 1
+                      let reason = if colorFont {
+                        NonOutlineGlyphReason.ColorOrBitmapGlyph
+                      } else {
+                        NonOutlineGlyphReason.MissingOutline
+                      }
+                      run diagnostics.append(ShapedTextDiagnostic { glyphId: pg.glyph, reason: reason })
+                    }
+                    gi = gi + 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    fragIdx = fragIdx + 1
+  }
+
+  return ShapedTextOutlineResult {
+    path: move outPath,
+    width: maxRight,
+    height: maxBottom,
+    glyphCount: glyphCount,
+    lineCount: usize.toU32(seenLines.length()),
+    nonOutlineGlyphCount: nonOutlineCount,
+    truncatedVariations: false,
+    diagnostics: move diagnostics,
+  }
+}
+
+/// Shapes, wraps, planarizes (`FillRule2D.NonZero`), and extrudes UTF-8 text into a centered 3D PBR mesh.
+pub effect fn extrudeShapedTextToPbrMesh(
+  fonts: &mut FontRegistry,
+  opts: &ShapedTextOptions<'_, '_, '_>,
+  config: ExtrudeConfig,
+) -> ShapedTextExtrudeResult ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let layout = move run layoutShapedTextOutlines(&mut fonts, opts)
+  return move run extrudeOutlinedResult(move layout, config)
+}
+
+/// Extrudes every visible text run in a laid-out `UiTree` into a centered 3D PBR mesh.
+pub effect fn extrudeUiTreeToPbrMesh(
+  tree: &UiTree<'_>,
+  config: ExtrudeConfig,
+) -> ShapedTextExtrudeResult ! VectorTextError | OutOfMemoryError ? &mut Allocator {
+  let layout = move run extractUiTreeTextOutlines(tree)
+  return move run extrudeOutlinedResult(move layout, config)
+}

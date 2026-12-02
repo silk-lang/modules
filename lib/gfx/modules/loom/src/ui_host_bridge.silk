@@ -1,0 +1,1119 @@
+//! Live hosted Loom child-runtime bridge (`HostedUi`, `HostedUiManager`, `applyHostedBatch`).
+//!
+//! Keeps hosted `Component<(), UM, never>` subtrees isolated inside `Engine` UI surfaces with
+//! `SnapshotBackend`, soft-filtering only the 4 unsupported font/stylesheet URL mutations while letting
+//! `LoadImage`/`LoadIcon` settle with `EventKind.Error`. Runs at most one `tickAnimationFrame` per host
+//! frame outside a bounded 8-pass layout/`syncVirtual` feedback loop (deferring overflow via `pendingFeedback`),
+//! exempts `extrudeOnly` (`uiText3d`) surfaces from `surfaceNeedsFrame` idle checks, and bridges
+//! `WakeTrigger`, `HostClock`, and `HostPools`.
+import gfx.engine { Engine }
+import gfx.error { GfxApiError }
+import gfx.handles { SurfaceHandle }
+import loom.backend { Backend, TreeError }
+import loom.component { Component }
+import loom.fibers { FiberScheduler, WakeTrigger }
+import loom.raw_slot { runAlloc }
+import loom.runtime { Runtime, scaleChanged, turn }
+import loom.snapshot_backend { SnapshotBackend }
+import loom_window.display_metrics { DisplayMetrics }
+import loom_window.host_clock { HostClock }
+import loom_window.host_pools { HostPools }
+import silk.collections.list { List }
+import silk.concurrency.execution { Execution }
+import silk.concurrency.scheduler { TaskIdExhaustedError }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy, Drop }
+import silk.core.reflect { Reflect, TypeId }
+import silk.core.result { Result }
+import silk.geometry.rect { Rect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.mem.shared { Shared }
+import silk.num.f32
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.text.string { String }
+import ui_protocol.mutation { FIRST_ROOT, Mutation }
+import ui_protocol.record { Event }
+import ui_protocol.root { RootEvent, RootSupport }
+import ui_protocol.stylesheet { StyleSource }
+import ui_transport.pool { WorkPoolHandle }
+
+/// Maximum layout/`syncVirtual` feedback iterations per host drive before vsync deferral.
+pub const MAX_HOSTED_FEEDBACK_PASSES: usize = 8
+
+fn invokeHostedSetup<F: for<'a> once fn(&'a mut FiberScheduler) -> ()>(
+  setupFn: F,
+  sched: &mut FiberScheduler,
+) -> () {
+  return (move setupFn)(&mut sched)
+}
+
+struct HostedMountOut {
+  res: Option<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>,
+}
+
+fn hostedMountReady(state: &()) -> () {
+  drop state
+  return ()
+}
+
+fn hostedMountCompleted(
+  out: &mut HostedMountOut,
+  value: Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>,
+) -> () {
+  out.res = Option<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>.some(move value)
+  return ()
+}
+
+fn hostedMountSuspended(
+  out: &mut HostedMountOut,
+  execution: Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>,
+) -> () {
+  drop out
+  drop execution
+  Intrinsic.trap("loom-gfx: HostedUi mount unexpectedly parked")
+}
+
+fn takeHostedSched(
+  schedPtrSlot: &Shared<Option<*mut Option<FiberScheduler>>>,
+) -> FiberScheduler {
+  let ptrOpt = Shared<Option<*mut Option<FiberScheduler>>>.withMut<Option<*mut Option<FiberScheduler>>>(
+    schedPtrSlot,
+    |slot: &mut Option<*mut Option<FiberScheduler>>| -> Option<*mut Option<FiberScheduler>> {
+      return Intrinsic.replace(slot.*, Option<*mut Option<FiberScheduler>>.none())
+    },
+  )
+  let mut taken = Option<FiberScheduler>.none()
+  if let Option<*mut Option<FiberScheduler>>.Some { value: ptr } = ptrOpt {
+    let mut anchor: u8 = 0
+    let mut cell = unsafe Pointer.borrowMut(&mut anchor, ptr)
+    taken = Intrinsic.replace(cell.*, Option<FiberScheduler>.none())
+  }
+  return match move taken {
+    Option<FiberScheduler>.Some { value } => move value
+    Option<FiberScheduler>.None => {
+      Intrinsic.trap("loom-gfx: HostedUi mount received empty scheduler")
+    }
+  }
+}
+
+fn mountHostedPlainSync<
+  UC: 'static + Component<(), UM, never>,
+  UM: 'static,
+>(
+  schedPtrSlot: &Shared<Option<*mut Option<FiberScheduler>>>,
+) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+  let sched = takeHostedSched(schedPtrSlot)
+  let mut alloc = Allocator.systemAllocatorProvider()
+  return move run Effect.result(Runtime.mountWithScheduler<UC, UM>(move sched))
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn runHostedPlainEff<
+  UC: 'static + Component<(), UM, never>,
+  UM: 'static,
+>(
+  schedPtrSlot: Shared<Option<*mut Option<FiberScheduler>>>,
+) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+  return move mountHostedPlainSync<UC, UM>(&schedPtrSlot)
+}
+
+fn mountHostedWithSetupSync<
+  UC: 'static + Component<(), UM, never>,
+  UM: 'static,
+  F: for<'a> once fn(&'a mut FiberScheduler) -> (),
+>(
+  setupFn: F,
+  schedPtrSlot: &Shared<Option<*mut Option<FiberScheduler>>>,
+) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+  let mut sched = takeHostedSched(schedPtrSlot)
+  invokeHostedSetup<F>(move setupFn, &mut sched)
+  let mut alloc = Allocator.systemAllocatorProvider()
+  return move run Effect.result(Runtime.mountWithScheduler<UC, UM>(move sched))
+    |> Effect.provideMut<Allocator>(&mut alloc)
+}
+
+effect fn runHostedWithSetupEff<
+  UC: 'static + Component<(), UM, never>,
+  UM: 'static,
+  F: for<'a> once fn(&'a mut FiberScheduler) -> (),
+>(
+  setupFn: F,
+  schedPtrSlot: Shared<Option<*mut Option<FiberScheduler>>>,
+) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+  return move mountHostedWithSetupSync<UC, UM, F>(move setupFn, &schedPtrSlot)
+}
+
+effect fn driveHostedMount(
+  schedPtrSlot: Shared<Option<*mut Option<FiberScheduler>>>,
+  execOpt: Option<Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>>,
+  sched: FiberScheduler,
+) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+  let mut schedOpt = Option<FiberScheduler>.some(move sched)
+  let schedOptPtr = Pointer.fromMutRef<Option<FiberScheduler>>(&mut schedOpt)
+  Shared<Option<*mut Option<FiberScheduler>>>.withMut<()>(
+    &schedPtrSlot,
+    |cell: &mut Option<*mut Option<FiberScheduler>>| -> () {
+      cell.* = Option<*mut Option<FiberScheduler>>.some(schedOptPtr)
+      return ()
+    },
+  )
+  let mut out = HostedMountOut {
+    res: Option<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>.none(),
+  }
+  if let Option<Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>>.Some { value: exec } = move execOpt {
+    run Execution.drive(move exec, &mut out, hostedMountCompleted, hostedMountSuspended)
+  }
+  drop schedOpt
+  return match move out.res {
+    Option<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>.Some { value } => move value
+    Option<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>.None => {
+      Intrinsic.trap("loom-gfx: HostedUi mount produced no result")
+    }
+  }
+}
+
+/// Type-erased mount factory for hosting any zero-prop Loom `Component<(), UM, never>`
+/// inside a 3D `uiPlane`, `uiOverlay`, or `uiText3d`.
+pub struct HostedUi {
+  typeId: TypeId,
+  schedPtrSlot: Shared<Option<*mut Option<FiberScheduler>>>,
+  exec: Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>,
+}
+
+impl HostedUi {
+  /// Constructs a `HostedUi` mounting component `UC` with default hosted services.
+  pub fn component<UC: 'static + Component<(), UM, never>, UM: 'static>() -> HostedUi {
+    let schedPtrSlot = runAlloc(
+      Shared<Option<*mut Option<FiberScheduler>>>.make(Option<*mut Option<FiberScheduler>>.none()),
+    )
+    let exec = runAlloc(Execution.make(
+      runHostedPlainEff<UC, UM>(Shared<Option<*mut Option<FiberScheduler>>>.clone(&schedPtrSlot)),
+      (),
+      hostedMountReady,
+    ))
+    return HostedUi {
+      typeId: Reflect.typeId<UC>(),
+      schedPtrSlot: move schedPtrSlot,
+      exec: move exec,
+    }
+  }
+
+  /// Constructs a `HostedUi` invoking `setup(&mut childSched)` before mounting `UC`.
+  pub fn componentWithSetup<
+    UC: 'static + Component<(), UM, never>,
+    UM: 'static,
+    F: 'static + for<'a> once fn(&'a mut FiberScheduler) -> () + Intrinsic.Detached,
+  >(
+    setup: F,
+  ) -> HostedUi {
+    let schedPtrSlot = runAlloc(
+      Shared<Option<*mut Option<FiberScheduler>>>.make(Option<*mut Option<FiberScheduler>>.none()),
+    )
+    let exec = runAlloc(Execution.make(
+      runHostedWithSetupEff<UC, UM, F>(
+        move setup,
+        Shared<Option<*mut Option<FiberScheduler>>>.clone(&schedPtrSlot),
+      ),
+      (),
+      hostedMountReady,
+    ))
+    return HostedUi {
+      typeId: Reflect.typeId<UC>(),
+      schedPtrSlot: move schedPtrSlot,
+      exec: move exec,
+    }
+  }
+
+  /// Returns `true` when this factory targets the same component `TypeId` as `other`.
+  pub fn sameType(self: &Self, other: &TypeId) -> bool {
+    return &self.typeId == other
+  }
+
+  /// Borrows the factory component `TypeId`.
+  pub fn componentTypeId(self: &Self) -> &TypeId {
+    return &self.typeId
+  }
+
+  /// Mounts the hosted root component onto pre-configured `sched`.
+  pub effect fn mount(
+    self: Self,
+    sched: FiberScheduler,
+  ) -> Result<Runtime, OutOfMemoryError | TaskIdExhaustedError> {
+    let HostedUi { typeId: tid, schedPtrSlot, exec } = move self
+    drop tid
+    return move run driveHostedMount(
+      move schedPtrSlot,
+      Option<Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>>.some(move exec),
+      move sched,
+    )
+  }
+}
+
+/// Parent environment passed into `Reconciler3d.reconcile` for mounting hosted child Loom UI.
+pub struct HostedMountEnv {
+  pub clock: HostClock,
+  pub pools: Option<HostPools>,
+  pub timeSec: f64,
+}
+
+/// Result of `filterHostedMutations`.
+pub struct HostedBatchFilterResult {
+  pub mutations: List<Mutation>,
+  pub warnings: List<String>,
+}
+
+/// Soft-filters the 4 unsupported font/stylesheet URL mutations while preserving all image,
+/// icon, source, inline CSS, style, keyframe, and node mutations cleanly.
+pub effect fn filterHostedMutations(
+  batch: List<Mutation>,
+) -> HostedBatchFilterResult ! OutOfMemoryError ? &mut Allocator {
+  let mut filtered = List<Mutation>.make()
+  let mut warnings = List<String>.make()
+  let mut incoming = move batch
+  while incoming.length() > 0 {
+    let item = incoming.remove(0)
+    match move item {
+      Mutation.DeclareFontFace { face, .. } => {
+        drop face
+        run warnings.append(run String.copy("loom-gfx hosted UI: stripped unsupported Mutation.DeclareFontFace (use HostFonts or cx.registerFont)"))
+      }
+      Mutation.LoadFontFace { face, url } => {
+        drop face
+        drop url
+        run warnings.append(run String.copy("loom-gfx hosted UI: stripped unsupported Mutation.LoadFontFace (use HostFonts or cx.registerFont)"))
+      }
+      Mutation.LoadFontStylesheet { url } => {
+        drop url
+        run warnings.append(run String.copy("loom-gfx hosted UI: stripped unsupported Mutation.LoadFontStylesheet"))
+      }
+      Mutation.LoadStyleSheet { root, sheet, source } => {
+        match move source {
+          StyleSource.Url { url } => {
+            drop url
+            run warnings.append(run String.copy("loom-gfx hosted UI: stripped unsupported Mutation.LoadStyleSheet(Url)"))
+          }
+          StyleSource.Text { bytes } => {
+            run filtered.append(Mutation.LoadStyleSheet {
+              root: root,
+              sheet: sheet,
+              source: StyleSource.Text { bytes: move bytes },
+            })
+          }
+        }
+      }
+      Mutation other => {
+        run filtered.append(move other)
+      }
+    }
+  }
+  return HostedBatchFilterResult {
+    mutations: move filtered,
+    warnings: move warnings,
+  }
+}
+
+/// Filters unsupported URL/font mutations, forwards warnings to `childRuntime`, and applies
+/// the remaining batch strictly to hosted surface `surface`.
+pub effect fn applyHostedBatch(
+  engine: &mut Engine,
+  surface: SurfaceHandle,
+  batch: List<Mutation>,
+  childRuntime: &mut Runtime,
+  strippedCount: &mut u64,
+) -> usize ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+  let res = run filterHostedMutations(move batch)
+  let mut warnings = move res.warnings
+  while warnings.length() > 0 {
+    let w = warnings.remove(0)
+    childRuntime.scheduler.recordWarning(String.view(&w))
+    strippedCount.* = strippedCount.* + 1
+  }
+  let filtered = move res.mutations
+  let count = filtered.length()
+  if count > 0 {
+    run engine.uiApplyMutations(surface, move filtered)
+  }
+  return count
+}
+
+/// Mounted hosted Loom surface entry synchronized by [`HostedUiManager`].
+pub struct HostedUiEntry {
+  pub key: u64,
+  pub typeId: TypeId,
+  pub surface: SurfaceHandle,
+  pub wakeToken: u64,
+  pub wakeTrigger: WakeTrigger,
+  pub width: u32,
+  pub height: u32,
+  pub scale: f32,
+  pub lastFocused: bool,
+  pub extrudeOnly: bool,
+  pub lastSeenEpoch: u64,
+  pub runtime: Runtime,
+  pub backend: SnapshotBackend,
+  pub clock: HostClock,
+  pub displayMetrics: DisplayMetrics,
+  pub appliedSeq: u64,
+  pub mutationRevision: u64,
+  pub pendingFeedback: bool,
+  pub strippedWarningCount: u64,
+}
+
+impl Drop for HostedUiEntry {
+  fn drop(self: &mut Self) -> () {
+    // Always close the external wake signal before Runtime/Backend teardown.
+    self.wakeTrigger.close()
+  }
+}
+
+/// Result returned from `HostedUiManager.syncEntry`.
+pub struct HostedSyncResult {
+  pub surface: SurfaceHandle,
+  pub mutationRevision: u64,
+}
+
+impl Copy for HostedSyncResult {}
+
+effect fn childStart(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(runtime.start(&mut backend.*))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Success { .. } => {}
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: Runtime.start TreeError")
+        }
+        TaskIdExhaustedError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: Runtime.start TaskIdExhaustedError")
+        }
+      }
+    }
+  }
+}
+
+effect fn childTurn(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+  clock: &mut HostClock,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(turn(&mut runtime.*, &mut backend.*, &mut clock.*))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Success { .. } => {}
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: Runtime.turn TreeError")
+        }
+        TaskIdExhaustedError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: Runtime.turn TaskIdExhaustedError")
+        }
+      }
+    }
+  }
+}
+
+effect fn childTickAnimationFrame(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+  clock: &mut HostClock,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(runtime.tickAnimationFrame(&mut backend.*, &mut clock.*))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Success { .. } => {}
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: tickAnimationFrame TreeError")
+        }
+        TaskIdExhaustedError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: tickAnimationFrame TaskIdExhaustedError")
+        }
+      }
+    }
+  }
+}
+
+effect fn childSyncVirtual(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(runtime.syncVirtual(&mut backend.*))
+  return match move res {
+    Result<bool, TreeError | OutOfMemoryError | TaskIdExhaustedError>.Success { value } => value
+    Result<bool, TreeError | OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: syncVirtual TreeError")
+          return false
+        }
+        TaskIdExhaustedError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: syncVirtual TaskIdExhaustedError")
+          return false
+        }
+      }
+    }
+  }
+}
+
+effect fn childScaleChanged(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+  root: u32,
+  scale: f32,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(scaleChanged(&mut runtime.*, &mut backend.*, root, scale))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Success { .. } => {}
+    Result<(), TreeError | OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: scaleChanged TreeError")
+        }
+        TaskIdExhaustedError _ => {
+          runtime.scheduler.recordWarning("loom-gfx hosted UI: scaleChanged TaskIdExhaustedError")
+        }
+      }
+    }
+  }
+}
+
+effect fn childUnmount(
+  runtime: &mut Runtime,
+  backend: &mut SnapshotBackend,
+) -> () ! OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(runtime.unmount(&mut backend.*))
+  match move res {
+    Result<(), TreeError | OutOfMemoryError>.Success { .. } => {}
+    Result<(), TreeError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        TreeError _ => {}
+      }
+    }
+  }
+}
+
+effect fn isDueAtClock(dueOpt: Option<u64>, clock: &mut HostClock) -> bool {
+  return match dueOpt {
+    Option<u64>.Some { value: due } => {
+      let now = run clock.nowNanos()
+      return due <= now
+    }
+    Option<u64>.None => false
+  }
+}
+
+/// Drives one hosted child entry through a single optional animation-frame tick (outside
+/// the feedback loop) followed by the bounded 8-pass layout + `syncVirtual` feedback loop.
+effect fn driveEntry(
+  entry: &mut HostedUiEntry,
+  engine: &mut Engine,
+  timeSec: f64,
+  isFrameTick: bool,
+  forceTurn: bool,
+) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+  let mut anyApplied = false
+  let wantFrame = entry.runtime.wantsFrames()
+  if isFrameTick && wantFrame {
+    run childTickAnimationFrame(&mut entry.runtime, &mut entry.backend, &mut entry.clock)
+  } else {
+    let runnable = entry.runtime.hasRunnableWork()
+    let dueOpt = entry.runtime.nextDeadline()
+    let deadlineDue = run isDueAtClock(dueOpt, &mut entry.clock)
+    if forceTurn || runnable || deadlineDue {
+      run childTurn(&mut entry.runtime, &mut entry.backend, &mut entry.clock)
+    }
+  }
+
+  if entry.backend.hasPendingMutations() {
+    let batch = entry.backend.takeMutations()
+    let applied = run applyHostedBatch(
+      &mut engine,
+      entry.surface,
+      move batch,
+      &mut entry.runtime,
+      &mut entry.strippedWarningCount,
+    )
+    entry.appliedSeq = entry.appliedSeq + 1
+    if applied > 0 {
+      entry.mutationRevision = entry.mutationRevision + 1
+      anyApplied = true
+    }
+  }
+
+  let mut pass: usize = 0
+  let mut cappedWithWork = false
+  while pass < MAX_HOSTED_FEEDBACK_PASSES {
+    run engine.uiLayoutSurface(entry.surface, timeSec)
+    let snap = run engine.uiCollectSnapshot(entry.surface, timeSec, entry.appliedSeq)
+    entry.backend.applySnapshot(move snap)
+
+    let mut evs = List<Event>.make()
+    run engine.uiTakeEvents(entry.surface, &mut evs)
+    if evs.length() > 0 {
+      run entry.backend.pushEvents(move evs)
+    }
+
+    let mut rootEvs = List<RootEvent>.make()
+    run engine.uiTakeRootEvents(entry.surface, &mut rootEvs)
+    if rootEvs.length() > 0 {
+      run entry.backend.pushRootEvents(move rootEvs)
+    }
+
+    let virt = run childSyncVirtual(&mut entry.runtime, &mut entry.backend)
+    run childTurn(&mut entry.runtime, &mut entry.backend, &mut entry.clock)
+
+    // Capture outbox presence strictly BEFORE draining `takeMutations()`.
+    let producedMutations = entry.backend.hasPendingMutations()
+    if producedMutations {
+      let batch = entry.backend.takeMutations()
+      let applied = run applyHostedBatch(
+        &mut engine,
+        entry.surface,
+        move batch,
+        &mut entry.runtime,
+        &mut entry.strippedWarningCount,
+      )
+      entry.appliedSeq = entry.appliedSeq + 1
+      if applied > 0 {
+        entry.mutationRevision = entry.mutationRevision + 1
+        anyApplied = true
+      }
+    }
+
+    if !(virt || producedMutations) {
+      entry.pendingFeedback = false
+      break
+    }
+    pass = pass + 1
+    if pass == MAX_HOSTED_FEEDBACK_PASSES {
+      cappedWithWork = true
+    }
+  }
+
+  entry.pendingFeedback = cappedWithWork
+  return anyApplied || cappedWithWork
+}
+
+/// Manages all live hosted Loom child runtimes owned by a [`Reconciler3d`].
+pub struct HostedUiManager {
+  entries: List<HostedUiEntry>,
+  nextWakeToken: u64,
+}
+
+impl HostedUiManager {
+  pub fn make() -> HostedUiManager {
+    return HostedUiManager {
+      entries: List<HostedUiEntry>.make(),
+      nextWakeToken: 1,
+    }
+  }
+
+  fn findIndexByKey(self: &Self, key: u64) -> Option<usize> {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].key == key {
+        return Option<usize>.some(i)
+      }
+      i = i + 1
+    }
+    return Option<usize>.None
+  }
+
+  /// Borrows the mounted component `TypeId` at `key`, if present.
+  pub fn findTypeByKey(self: &Self, key: u64) -> Option<&TypeId> {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].key == key {
+        return Option<&TypeId>.some(&sl[i].typeId)
+      }
+      i = i + 1
+    }
+    return Option<&TypeId>.None
+  }
+
+  /// Synchronizes a keyed hosted Loom UI slot (mounting, resizing/scaling, focusing, or
+  /// replacing if component type changed) and returns its GPU surface + mutation revision.
+  pub effect fn syncEntry(
+    self: &mut Self,
+    engine: &mut Engine,
+    key: u64,
+    factoryOpt: Option<HostedUi>,
+    matchesExistingType: bool,
+    width: u32,
+    height: u32,
+    scale: f32,
+    focused: bool,
+    extrudeOnly: bool,
+    epoch: u64,
+    allocWake: fn(u64) -> WakeTrigger,
+    env: &HostedMountEnv,
+  ) -> Option<HostedSyncResult> ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let w: u32 = if width > 0 { width } else { 1 }
+    let h: u32 = if height > 0 { height } else { 1 }
+    let effScale: f32 = if scale > 0.0 { scale } else { 1.0 }
+
+    let existingIdx = self.findIndexByKey(key)
+    if let Option<usize>.Some { value: idx } = existingIdx {
+      if matchesExistingType {
+        drop factoryOpt
+        let mut changed = false
+        let entry = &mut self.entries.asMutSlice()[idx]
+        entry.lastSeenEpoch = epoch
+        entry.extrudeOnly = extrudeOnly
+        if entry.width != w || entry.height != h {
+          run engine.resizeSurface(entry.surface, w, h)
+          entry.width = w
+          entry.height = h
+          changed = true
+        }
+        if entry.scale != effScale {
+          run engine.setSurfaceScale(entry.surface, effScale)
+          entry.scale = effScale
+          run entry.displayMetrics.setScale(FIRST_ROOT, effScale)
+          entry.backend.setScale(FIRST_ROOT, effScale)
+          run childScaleChanged(&mut entry.runtime, &mut entry.backend, FIRST_ROOT, effScale)
+          changed = true
+        }
+        if changed {
+          let logW = u32.toF32(w) / effScale
+          let logH = u32.toF32(h) / effScale
+          entry.backend.setViewport(Rect<f32>.new(0.0, 0.0, logW, logH))
+        }
+        if focused && !entry.lastFocused {
+          run engine.uiFocusSurface(entry.surface)
+          entry.lastFocused = true
+          changed = true
+        } else if !focused {
+          entry.lastFocused = false
+        }
+        if changed {
+          drop run driveEntry(&mut entry, &mut engine, env.timeSec, false, true)
+        }
+        return Option<HostedSyncResult>.some(HostedSyncResult {
+          surface: entry.surface,
+          mutationRevision: entry.mutationRevision,
+        })
+      }
+
+      // Component type changed at the same key: tear down old entry cleanly before remounting.
+      let mut oldEntry = self.entries.remove(idx)
+      oldEntry.wakeTrigger.close()
+      run childUnmount(&mut oldEntry.runtime, &mut oldEntry.backend)
+      drop run Effect.result(engine.destroySurface(oldEntry.surface))
+    }
+
+    let factory = match move factoryOpt {
+      Option<HostedUi>.Some { value } => move value
+      Option<HostedUi>.None => { return Option<HostedSyncResult>.None }
+    }
+
+    let surface = run engine.createUiSurface(w, h)
+    match move run Effect.result(engine.setSurfaceScale(surface, effScale)) {
+      Result<(), GfxApiError>.Success { .. } => {}
+      Result<(), GfxApiError>.Failure { error } => {
+        drop factory
+        drop run Effect.result(engine.destroySurface(surface))
+        fail move error
+      }
+    }
+    match move run Effect.result(engine.setUiSurfaceEmitResizeEvents(surface, true)) {
+      Result<(), GfxApiError>.Success { .. } => {}
+      Result<(), GfxApiError>.Failure { error } => {
+        drop factory
+        drop run Effect.result(engine.destroySurface(surface))
+        fail move error
+      }
+    }
+
+    let wakeToken = self.nextWakeToken
+    self.nextWakeToken = self.nextWakeToken + 1
+    let wakeTrigger = allocWake(wakeToken)
+
+    let mut childClock = env.clock.clone()
+    let appPool = match &env.pools {
+      Option<HostPools>.Some { value: hp } => Option<WorkPoolHandle>.some(hp.appPool())
+      Option<HostPools>.None => Option<WorkPoolHandle>.none()
+    }
+    let ioPool = match &env.pools {
+      Option<HostPools>.Some { value: hp } => Option<WorkPoolHandle>.some(hp.ioPool())
+      Option<HostPools>.None => Option<WorkPoolHandle>.none()
+    }
+
+    let mut sched = run FiberScheduler.makeHosted<HostClock>(
+      wakeTrigger.handle(),
+      move appPool,
+      move ioPool,
+      &mut childClock,
+    )
+    let childMetrics = run DisplayMetrics.make()
+    run childMetrics.setScale(FIRST_ROOT, effScale)
+    sched.provideService<DisplayMetrics>(childMetrics.clone())
+    sched.provideService<HostClock>(childClock.clone())
+    if let Option<HostPools>.Some { value: hp } = &env.pools {
+      sched.provideService<HostPools>(hp.clone())
+    }
+
+    let HostedUi { typeId: tid, schedPtrSlot, exec } = move factory
+    let mountRes = move run driveHostedMount(
+      move schedPtrSlot,
+      Option<Intrinsic.Execution<Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>>>.some(move exec),
+      move sched,
+    )
+    let mut runtime = match move mountRes {
+      Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>.Success { value } => move value
+      Result<Runtime, OutOfMemoryError | TaskIdExhaustedError>.Failure { error } => {
+        wakeTrigger.close()
+        drop run Effect.result(engine.destroySurface(surface))
+        match move error {
+          OutOfMemoryError oom => { fail move oom }
+          TaskIdExhaustedError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+
+    let logW = u32.toF32(w) / effScale
+    let logH = u32.toF32(h) / effScale
+    let mut backend = SnapshotBackend.make(1, RootSupport.single(), Rect<f32>.new(0.0, 0.0, logW, logH))
+    backend.setScale(FIRST_ROOT, effScale)
+
+    run childStart(&mut runtime, &mut backend)
+
+    let mut strippedCount: u64 = 0
+    let mut appliedSeq: u64 = 0
+    let mut mutationRev: u64 = 0
+    if backend.hasPendingMutations() {
+      let initBatch = backend.takeMutations()
+      let initRes = move run Effect.result(
+        applyHostedBatch(&mut engine, surface, move initBatch, &mut runtime, &mut strippedCount),
+      )
+      match move initRes {
+        Result<usize, GfxApiError | OutOfMemoryError>.Success { value: applied } => {
+          appliedSeq = appliedSeq + 1
+          if applied > 0 {
+            mutationRev = mutationRev + 1
+          }
+        }
+        Result<usize, GfxApiError | OutOfMemoryError>.Failure { error } => {
+          wakeTrigger.close()
+          run childUnmount(&mut runtime, &mut backend)
+          drop run Effect.result(engine.destroySurface(surface))
+          match move error {
+            GfxApiError ge => { fail move ge }
+            OutOfMemoryError oom => { fail move oom }
+          }
+        }
+      }
+    }
+
+    if focused {
+      match move run Effect.result(engine.uiFocusSurface(surface)) {
+        Result<(), GfxApiError>.Success { .. } => {}
+        Result<(), GfxApiError>.Failure { error } => {
+          wakeTrigger.close()
+          run childUnmount(&mut runtime, &mut backend)
+          drop run Effect.result(engine.destroySurface(surface))
+          fail move error
+        }
+      }
+    }
+
+    let mut entry = HostedUiEntry {
+      key: key,
+      typeId: move tid,
+      surface: surface,
+      wakeToken: wakeToken,
+      wakeTrigger: move wakeTrigger,
+      width: w,
+      height: h,
+      scale: effScale,
+      lastFocused: focused,
+      extrudeOnly: extrudeOnly,
+      lastSeenEpoch: epoch,
+      runtime: move runtime,
+      backend: move backend,
+      clock: move childClock,
+      displayMetrics: move childMetrics,
+      appliedSeq: appliedSeq,
+      mutationRevision: mutationRev,
+      pendingFeedback: false,
+      strippedWarningCount: strippedCount,
+    }
+    let initDriveRes = move run Effect.result(driveEntry(&mut entry, &mut engine, env.timeSec, false, false))
+    if let Result<bool, GfxApiError | OutOfMemoryError>.Failure { error } = move initDriveRes {
+      entry.wakeTrigger.close()
+      run childUnmount(&mut entry.runtime, &mut entry.backend)
+      drop run Effect.result(engine.destroySurface(entry.surface))
+      match move error {
+        GfxApiError ge => { fail move ge }
+        OutOfMemoryError oom => { fail move oom }
+      }
+    }
+
+    run self.entries.append(move entry)
+    let outIdx = self.entries.length() - 1
+    let stored = &self.entries.asSlice()[outIdx]
+    return Option<HostedSyncResult>.some(HostedSyncResult {
+      surface: stored.surface,
+      mutationRevision: stored.mutationRevision,
+    })
+  }
+
+  /// Drives the hosted child owning `surface` after 3D world-plane input delivery.
+  pub effect fn driveBySurface(
+    self: &mut Self,
+    engine: &mut Engine,
+    surface: SurfaceHandle,
+    timeSec: f64,
+  ) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let mut found = Option<usize>.None
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].surface.equals(&surface) {
+        found = Option<usize>.some(i)
+        break
+      }
+      i = i + 1
+    }
+    drop sl
+    if let Option<usize>.Some { value: idx } = found {
+      return run driveEntry(&mut self.entries.asMutSlice()[idx], &mut engine, timeSec, false, true)
+    }
+    return false
+  }
+
+  /// Drives the hosted child whose `wakeTrigger` fired with `wakeToken`.
+  pub effect fn driveByWakeToken(
+    self: &mut Self,
+    engine: &mut Engine,
+    wakeToken: u64,
+    timeSec: f64,
+  ) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let mut found = Option<usize>.None
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].wakeToken == wakeToken {
+        found = Option<usize>.some(i)
+        break
+      }
+      i = i + 1
+    }
+    drop sl
+    if let Option<usize>.Some { value: idx } = found {
+      return run driveEntry(&mut self.entries.asMutSlice()[idx], &mut engine, timeSec, false, true)
+    }
+    return false
+  }
+
+  /// Drives active hosted children once on a host `DriveTick` (at most 1 rAF tick each).
+  pub effect fn driveForFrameTick(
+    self: &mut Self,
+    engine: &mut Engine,
+    timeSec: f64,
+  ) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let mut anyChanged = false
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      let shouldDrive = self.entries.asSlice()[i].runtime.wantsFrames()
+        || self.entries.asSlice()[i].pendingFeedback
+        || self.entries.asSlice()[i].runtime.hasRunnableWork()
+      if shouldDrive {
+        if run driveEntry(&mut self.entries.asMutSlice()[i], &mut engine, timeSec, true, false) {
+          anyChanged = true
+        }
+      }
+      i = i + 1
+    }
+    return anyChanged
+  }
+
+  /// Drains one bounded turn on each hosted child with remaining `hasRunnableWork()`.
+  pub effect fn driveRunnable(
+    self: &mut Self,
+    engine: &mut Engine,
+    timeSec: f64,
+  ) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let mut anyChanged = false
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      let runnable = self.entries.asSlice()[i].runtime.hasRunnableWork()
+      if runnable {
+        if run driveEntry(&mut self.entries.asMutSlice()[i], &mut engine, timeSec, false, true) {
+          anyChanged = true
+        }
+      }
+      i = i + 1
+    }
+    return anyChanged
+  }
+
+  /// Fires due deadlines on hosted children when the coalesced parent `__hosted_deadline` fires.
+  pub effect fn driveDueDeadlines(
+    self: &mut Self,
+    engine: &mut Engine,
+    timeSec: f64,
+  ) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+    let mut anyChanged = false
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      let runnable = self.entries.asSlice()[i].runtime.hasRunnableWork()
+      let dueOpt = self.entries.asSlice()[i].runtime.nextDeadline()
+      let shouldRun = if runnable {
+        true
+      } else {
+        run isDueAtClock(dueOpt, &mut self.entries.asMutSlice()[i].clock)
+      }
+      if shouldRun {
+        if run driveEntry(&mut self.entries.asMutSlice()[i], &mut engine, timeSec, false, true) {
+          anyChanged = true
+        }
+      }
+      i = i + 1
+    }
+    return anyChanged
+  }
+
+  pub fn hasWantsFrames(self: &Self) -> bool {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].runtime.wantsFrames() {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  pub fn hasPendingFeedback(self: &Self) -> bool {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].pendingFeedback {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  pub fn hasRunnableWork(self: &Self) -> bool {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if sl[i].runtime.hasRunnableWork() {
+        return true
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  pub fn earliestDeadline(self: &Self) -> Option<u64> {
+    let mut best = Option<u64>.none()
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if let Option<u64>.Some { value: cand } = sl[i].runtime.nextDeadline() {
+        match best {
+          Option<u64>.None => { best = Option<u64>.some(cand) }
+          Option<u64>.Some { value: cur } => {
+            if cand < cur {
+              best = Option<u64>.some(cand)
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+    return best
+  }
+
+  pub fn totalStrippedWarnings(self: &Self) -> u64 {
+    let mut total: u64 = 0
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      total = total + sl[i].strippedWarningCount
+      i = i + 1
+    }
+    return total
+  }
+
+  pub effect fn anySurfaceNeedsFrame(self: &Self, engine: &mut Engine, timeSec: f64) -> bool {
+    let sl = self.entries.asSlice()
+    let mut i: usize = 0
+    while i < sl.length {
+      if !sl[i].extrudeOnly {
+        if let Result<bool, GfxApiError>.Success { value } = move run Effect.result(
+          engine.surfaceNeedsFrame(sl[i].surface, timeSec),
+        ) {
+          if value {
+            return true
+          }
+        }
+      }
+      i = i + 1
+    }
+    return false
+  }
+
+  /// Sweeps hosted entries not touched during `epoch`: closes wake triggers FIRST,
+  /// unmounts child runtimes, and destroys their GPU surfaces.
+  pub effect fn sweepExpired(
+    self: &mut Self,
+    engine: &mut Engine,
+    epoch: u64,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut i: usize = 0
+    while i < self.entries.length() {
+      if self.entries.asSlice()[i].lastSeenEpoch < epoch {
+        let mut entry = self.entries.remove(i)
+        entry.wakeTrigger.close()
+        run childUnmount(&mut entry.runtime, &mut entry.backend)
+        drop run Effect.result(engine.destroySurface(entry.surface))
+      } else {
+        i = i + 1
+      }
+    }
+  }
+
+  /// Closes wake triggers and unmounts hosted runtimes when the WebGPU device is already lost.
+  pub fn closeAllWithoutEngine(self: &mut Self) -> () {
+    let mut alloc = Allocator.systemAllocatorProvider()
+    while self.entries.length() > 0 {
+      let n = self.entries.length()
+      let mut entry = self.entries.remove(n - 1)
+      entry.wakeTrigger.close()
+      drop run Effect.result(childUnmount(&mut entry.runtime, &mut entry.backend))
+        |> Effect.provideMut<Allocator>(&mut alloc)
+    }
+  }
+
+  /// Synchronously unmounts and destroys all hosted child runtimes and surfaces before engine dispose.
+  pub effect fn disposeAll(self: &mut Self, engine: &mut Engine) -> () ! OutOfMemoryError ? &mut Allocator {
+    while self.entries.length() > 0 {
+      let n = self.entries.length()
+      let mut entry = self.entries.remove(n - 1)
+      entry.wakeTrigger.close()
+      run childUnmount(&mut entry.runtime, &mut entry.backend)
+      drop run Effect.result(engine.destroySurface(entry.surface))
+    }
+  }
+}

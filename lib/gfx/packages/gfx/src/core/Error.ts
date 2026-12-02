@@ -206,6 +206,97 @@ export class ShaderCompileFailed extends Error {
   }
 }
 
+export class UnsupportedProfile extends Error {
+  readonly _tag = 'UnsupportedProfile' as const
+  readonly feature: string
+  readonly requiredProfile: string
+
+  constructor(props: {
+    readonly feature: string
+    readonly requiredProfile?: string | undefined
+  }) {
+    const req = props.requiredProfile ?? 'full'
+    super(`Feature "${props.feature}" requires @silkui/gfx profile "${req}"`)
+    this.name = 'UnsupportedProfile'
+    this.feature = props.feature
+    this.requiredProfile = req
+  }
+}
+
+export class InvalidUiWire extends Error {
+  readonly _tag = 'InvalidUiWire' as const
+  readonly detail: string
+
+  constructor(props: { readonly detail: string }) {
+    super(`Invalid UI wire batch: ${props.detail}`)
+    this.name = 'InvalidUiWire'
+    this.detail = props.detail
+  }
+}
+
+export class InvalidSvg extends Error {
+  readonly _tag = 'InvalidSvg' as const
+  readonly detail: string
+
+  constructor(props: { readonly detail: string }) {
+    super(`Invalid SVG input: ${props.detail}`)
+    this.name = 'InvalidSvg'
+    this.detail = props.detail
+  }
+}
+
+export class InvalidSurfaceHandle extends Error {
+  readonly _tag = 'InvalidSurfaceHandle' as const
+  readonly detail: string
+
+  constructor(props: { readonly detail: string }) {
+    super(`Invalid surface handle: ${props.detail}`)
+    this.name = 'InvalidSurfaceHandle'
+    this.detail = props.detail
+  }
+}
+
+export class SurfaceCycle extends Error {
+  readonly _tag = 'SurfaceCycle' as const
+  readonly detail: string
+
+  constructor(props: { readonly detail: string }) {
+    super(`Surface composition cycle: ${props.detail}`)
+    this.name = 'SurfaceCycle'
+    this.detail = props.detail
+  }
+}
+
+export class UiMutationFailed extends Error {
+  readonly _tag = 'UiMutationFailed' as const
+  readonly mutationIndex: number
+  readonly detail: string
+
+  constructor(props: { readonly mutationIndex: number; readonly detail: string }) {
+    super(`UI mutation failed at index ${props.mutationIndex}: ${props.detail}`)
+    this.name = 'UiMutationFailed'
+    this.mutationIndex = props.mutationIndex
+    this.detail = props.detail
+  }
+}
+
+export class UnsupportedSvgExtrusionFeature extends Error {
+  readonly _tag = 'UnsupportedSvgExtrusionFeature' as const
+  readonly feature: string
+  readonly detail?: string | undefined
+
+  constructor(props: { readonly feature: string; readonly detail?: string | undefined }) {
+    super(
+      props.detail !== undefined && props.detail.length > 0
+        ? `SVG feature "${props.feature}" is unsupported by 3D extrusion: ${props.detail}`
+        : `SVG feature "${props.feature}" is unsupported by 3D extrusion`,
+    )
+    this.name = 'UnsupportedSvgExtrusionFeature'
+    this.feature = props.feature
+    this.detail = props.detail
+  }
+}
+
 export class ReactorCallFailed extends Error {
   readonly _tag = 'ReactorCallFailed' as const
   readonly operation: string
@@ -242,6 +333,13 @@ export type GfxErrorReason =
   | FontInvalid
   | FontExtrudeFailed
   | ShaderCompileFailed
+  | UnsupportedProfile
+  | InvalidUiWire
+  | InvalidSvg
+  | InvalidSurfaceHandle
+  | SurfaceCycle
+  | UiMutationFailed
+  | UnsupportedSvgExtrusionFeature
   | ReactorCallFailed
 
 /** Domain error raised by `@silkui/gfx` operations. */
@@ -296,6 +394,20 @@ export const mapReactorCode = (
       return gfxError(new ShaderCompileFailed({ stage: 'wgsl' }))
     case -9:
       return gfxError(new ShaderCompileFailed({ stage: 'pipeline' }))
+    case -10:
+      return gfxError(new UnsupportedProfile({ feature: operation, requiredProfile: 'full' }))
+    case -11:
+      return gfxError(new InvalidUiWire({ detail: operation }))
+    case -12:
+      return gfxError(new InvalidSvg({ detail: operation }))
+    case -13:
+      return gfxError(new InvalidSurfaceHandle({ detail: operation }))
+    case -14:
+      return gfxError(new SurfaceCycle({ detail: operation }))
+    case -15:
+      return gfxError(new UiMutationFailed({ mutationIndex: 0, detail: operation }))
+    case -16:
+      return gfxError(new UnsupportedSvgExtrusionFeature({ feature: operation }))
     default:
       return gfxError(new ReactorCallFailed({ operation, code }))
   }

@@ -6,6 +6,9 @@ export {
   serve,
   type RenderThread,
   type RenderThreadOptions,
+  type SyncHitTestResult,
+  type WorkerHitTestResult,
+  type WorkerSurfaceHitSnapshot,
 } from './engine/RenderThread.ts'
 
 export {

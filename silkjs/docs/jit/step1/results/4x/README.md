@@ -204,3 +204,9 @@ the test goes in as a baseline script rather than a `jit_engine_tests` case, bec
 build to change.
 
 Not checked: the interpreter budget (no engine file changed).
+
+After merging the branch at `8d1d708` (increment R3, the narrow regexp compiler) into the
+verification (`97e2289`), rebuilt (release shell and engine): `silk test` in `jit` 142 passed;
+`baseline_scripts.py` 82 scripts agree; `gen_ranges.py` 1000 programs, seeds 20000 to 20999,
+agree with the interpreter and node in the five configurations; differential, the eight
+configurations, 500, seeds 73001 to 73500: 500 agree.

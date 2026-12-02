@@ -98,7 +98,7 @@ only exit records and the dispatch's general call (handover below); `unbox.i32`'
 of its payload into itself, 1.9, which stays (an Int's payload is the low four bytes of the
 payload word, and the upper four are not defined by the value layout); edge moves, 1.6;
 `nonnull.ref` and `check.array` copying a pointer into their result's register while the
-operand lives on, about 1.3.
+operand lives on, about 1.3 (done in the second commit, below).
 
 Script [`t79`](../../../../modules/jit/tests/baseline/t79.js): equality of every kind in
 optimized code (int32s with a constant on either side or in memory, objects, null and
@@ -436,6 +436,65 @@ Checks on this commit:
 | regexp | 15,625,587,528 | 15,192,004,258 | -2.77% |
 | splay | 1,810,591,080 | 1,844,955,729 | +1.90% |
 | navier-stokes | 14,052,886,093 | 14,055,852,225 | +0.02% |
+
+## (b) Register moves, second commit: checks that only test
+
+On the branch after the compile cost commit and lane B's handover 2 (the arms' method values as
+constants), `ffc6a7f` (its shell built at `581a8d5`, the same code), Richards reads 841.4M optimized (219.6 an iteration in function 9, of
+which 16.03 register moves). The last item of (b)'s list was `nonnull.ref` and `check.array`:
+each copied its operand's pointer into its result's register when the operand lived on, and
+`nonnull.ref` stored the copy to its own home slot where the operand already had one.
+
+Both results are the operand's word, which the instruction only tests. The allocator now treats
+them as it treats a box (`x64_ra.SHAPE_ALIAS`): the result's root is the operand's root, so it
+has no unit, no interval and no home slot of its own; `placeAt` gives it the operand's place
+and an exit record at a safepoint names the operand's home. The templates test and write
+nothing, and ask for no hint.
+
+| | `ffc6a7f` | this commit |
+| --- | ---: | ---: |
+| Richards optimized code (`code:opt`) | 841.4M | 836.9M |
+| function 9, per schedule-loop iteration | 219.6 | 218.5 |
+| of which register moves | 16.03 | 14.95 |
+| `nonnull.ref`, an iteration | 3.78 | 2.64 |
+| `check.array`, an iteration | 2.43 | 1.94 |
+| JIT compiler (the compile cost measure) | 221.1M | 220.5M |
+
+One merged interval can hold a register longer than the two did, but the operand was live over
+the result's whole range already in every case measured: Crypto's `am3` allocation now spills
+10 values where it spilled 12, and its homes take 168 bytes where they took 184 (the golden
+text in `x64_ra_tests` is updated; `v29`, the array of `this.array`, stays in r9 through the
+loop). Tests: `checkedArraysShareTheirOperand` (the result has the operand's root and no
+interval; it fails with the alias off), script [`t109`](../../../../modules/jit/tests/baseline/t109.js)
+(array checks and null checks whose operand is read again after them, across back edges and
+calls, with a non-array, a holey array and a list that ends early taking the exits).
+
+Checks on this commit:
+
+| check | result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | clean |
+| `silk test --timeout 900` in `jit` | 153 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 88 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| memcheck, dev shell, `t79`, `t102` and `t109` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 9 runs, output equal across modes |
+| the eight `x20-<bench>.js` | all print `done` |
+| differential, the eight configurations, 1,500, seeds 4,001 to 5,500 | 1,500 agree; register backend in `opt` 9,773 compiles, `opt-eager` 14,997, `opt-stress` 20,121, `opt-reconcile` 15,007 |
+| flavours `elements,loop,fields,tests,equality`, 500, seeds 5,001 to 5,500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 2,899 compiles |
+| G3 | every benchmark within 5% of M0 (below) |
+| interpreter budget, `scripts/check.py` | not run: no engine file changed |
+
+**G3, by instruction count**, against the M0 readings above:
+
+| benchmark | M0 | this commit | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,104,677 | 1,289,235,757 | -28.34% |
+| deltablue | 6,731,993,439 | 5,023,623,918 | -25.38% |
+| crypto | 25,289,744,767 | 13,046,764,584 | -48.41% |
+| raytrace | 21,115,632,327 | 21,604,531,188 | +2.32% |
+| earley-boyer | 19,389,694,366 | 20,282,871,217 | +4.61% |
+| regexp | 15,625,587,528 | 15,146,797,357 | -3.06% |
+| splay | 1,810,591,080 | 1,845,487,403 | +1.93% |
+| navier-stokes | 14,052,886,093 | 14,055,869,141 | +0.02% |
 
 ## Handovers
 

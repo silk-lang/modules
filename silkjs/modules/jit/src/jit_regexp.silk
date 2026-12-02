@@ -1,0 +1,309 @@
+//! The regexp compiler's host (step 5 design 4.9): the storage it lends the engine's table of
+//! native regexp code (`CompiledTable.regexp`, js_regexp_native), the compile hook the engine
+//! calls when a program is hot, the slab its code lives in, check mode, statistics and dump.
+//!
+//! The hook runs on the system allocator, as jitHotFunction does, and touches the JavaScript
+//! heap only through `link`, which takes a count of the program. Code is never freed while
+//! the runtime lives: the slab drops with the Jit, after destroyRuntime released the programs.
+import asm_x64 { Assembler, Code, LinkError, Reg, UnboundLabelError }
+import code_memory { CodeMemory, CodeSlab, MemoryError }
+import jit_cost { now }
+import jit_text { decimal, hex }
+import regexp_x64 { Compiled }
+import regexp_x64 as compiler
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u16
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silkjs.byte_buffer { readU32 }
+import silkjs.cli_io as io
+import silkjs.js_heap { HeapCell, HeapHeader }
+import silkjs.js_string_types { FlatString }
+import silkjs.js_regexp_native as table
+import silkjs.regexp_native { RegExpNativeEntry, RegExpRun, RegExpCode, RUN_HIT, RUN_MISS }
+import silkjs.regexp_exec { RegExpExecutor }
+import silkjs.regexp_opcodes as op
+import silkjs.regexp_types { Captures, RegExpTimeout }
+
+/// Entries of the table lent to the engine (at most 75% used) and tier-up counters.
+pub const ENTRIES: usize = 4096
+pub const COUNTERS: usize = 4096
+/// Options.regexp when a JIT flag is given without --jit-regexp=N: a program is compiled on
+/// its second use, or its first on a subject of 256 units or more.
+pub const DEFAULT_THRESHOLD: u32 = 2
+
+/// One refusal reason and how often it was given.
+struct Refused { why: &'static [u8], count: u64 }
+impl Copy for Refused {}
+
+/// The host, inside the Jit (it never moves: the engine keeps a pointer to it).
+pub struct RegExpHost {
+  /// Options.regexp (0: no host) and Options.regexpCheck, Options.dump.
+  threshold: u32,
+  check: bool,
+  dump: bool,
+  runtime: ?*mut HeapHeader,
+  entries: List<RegExpNativeEntry>,
+  counters: List<u16>,
+  slab: Option<CodeSlab>,
+  /// Programs and widths compiled, bytes of their code, monotonic nanoseconds compiling.
+  pub compiled: u64,
+  pub bytes: u64,
+  pub nanoseconds: u64,
+  refusals: List<Refused>
+}
+
+impl RegExpHost {
+  pub fn make(threshold: u32, check: bool, dump: bool) -> RegExpHost {
+    return RegExpHost { threshold: threshold, check: check, dump: dump, runtime: Pointer.null<HeapHeader>(),
+      entries: List<RegExpNativeEntry>.make(), counters: List<u16>.make(), slab: Option<CodeSlab>.none(),
+      compiled: 0, bytes: 0, nanoseconds: 0, refusals: List<Refused>.make() }
+  }
+
+  /// Lends the engine the table's storage and the hook (nothing when the threshold is 0).
+  /// The code goes into a slab of memory, the JIT's code region.
+  pub unsafe effect fn attach(self: &mut Self, runtime: *mut HeapHeader, memory: &mut CodeMemory) -> () ! OutOfMemoryError ? &mut Allocator {
+    if self.threshold == 0 { return () }
+    self.runtime = runtime
+    run self.entries.appendRepeated(RegExpNativeEntry.empty(), ENTRIES)
+    run self.counters.appendRepeated(0, COUNTERS)
+    self.slab = Option<CodeSlab>.some(memory.slab())
+    let hook: extern "C" fn(?*mut u8, *mut HeapHeader, *mut HeapHeader, u32) -> () = jitRegExpHot
+    let address = unsafe Pointer.read<*const u8>(unsafe Intrinsic.pointerReinterpret<*const extern "C" fn(?*mut u8, *mut HeapHeader, *mut HeapHeader, u32) -> (), *const *const u8>(Pointer.fromRef(&hook)))
+    let opaque = unsafe Intrinsic.pointerReinterpret<*mut RegExpHost, *mut u8>(Pointer.fromMutRef<RegExpHost>(&mut self))
+    unsafe table.setCompiler(runtime, Pointer.fromMutRef<RegExpNativeEntry>(&mut self.entries.asMutSlice()[0]), ENTRIES,
+      Pointer.fromMutRef<u16>(&mut self.counters.asMutSlice()[0]), COUNTERS, self.threshold, address,
+      unsafe Intrinsic.pointerRequalify<*mut u8, ?*mut u8>(opaque))
+  }
+
+  effect fn refused(self: &mut Self, why: &'static [u8]) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut index: usize = 0
+    while index < self.refusals.length() {
+      let mut entry = self.refusals.get(index)
+      if same(entry.why, why) { entry.count = entry.count + 1 self.refusals.set(index, entry) return () }
+      index = index + 1
+    }
+    run self.refusals.append(Refused { why: why, count: 1 })
+  }
+
+  /// The counters (--jit-stats), appended to line: regexp-compiled, regexp-refused-<why>,
+  /// regexp-runs, regexp-bails (summed over the table's entries), regexp-bytes, regexp-ns.
+  pub effect fn statsInto(self: &Self, line: &mut List<u8>) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut runs: u64 = 0
+    let mut bails: u64 = 0
+    let mut index: usize = 0
+    while index < self.entries.length() {
+      let entry = self.entries.get(index)
+      runs = runs + entry.runs
+      bails = bails + u16.toU64(entry.bails[0]) + u16.toU64(entry.bails[1])
+      index = index + 1
+    }
+    run line.appendSlice(b" regexp-compiled ") run decimal(&mut line, self.compiled)
+    index = 0
+    while index < self.refusals.length() {
+      let entry = self.refusals.get(index)
+      run line.appendSlice(b" regexp-refused-") run line.appendSlice(entry.why) run line.append(32) run decimal(&mut line, entry.count)
+      index = index + 1
+    }
+    run line.appendSlice(b" regexp-runs ") run decimal(&mut line, runs)
+    run line.appendSlice(b" regexp-bails ") run decimal(&mut line, bails)
+    run line.appendSlice(b" regexp-bytes ") run decimal(&mut line, self.bytes)
+    run line.appendSlice(b" regexp-ns ") run decimal(&mut line, self.nanoseconds)
+  }
+
+  /// Compiles program for one width and links or refuses it.
+  unsafe effect fn compileHot(self: &mut Self, runtime: *mut HeapHeader, program: *mut HeapHeader, wide: bool) -> () ! OutOfMemoryError | UnboundLabelError | MemoryError | LinkError ? &mut Allocator {
+    let anchor = ()
+    let flat = unsafe HeapCell.shortPayload<FlatString, ()>(&anchor, program)
+    let bytes = flat.latin1.asSlice()
+    let compiled = run compiler.compile(bytes, wide)
+    match move compiled {
+      Compiled.Refused { reason } => {
+        run self.refused(reason.why)
+        unsafe table.refuse(runtime, program, wide)
+      }
+      Compiled.Code { value: compiledCode } => {
+        let mut code = move compiledCode
+        let mut entry = match &mut self.slab { Option<CodeSlab>.Some { value: slab } => run place(&mut slab, &mut code) Option<CodeSlab>.None => { return () } }
+        if self.dump { run dumpCode(entry, &code, program, bytes, wide) }
+        self.bytes = self.bytes + usize.toU64(code.bytes.length())
+        if self.check {
+          // Check mode links a trampoline that runs the code, then the interpreter.
+          let mut trampoline = run checkTrampoline(entry, wide)
+          entry = match &mut self.slab { Option<CodeSlab>.Some { value: slab } => run place(&mut slab, &mut trampoline) Option<CodeSlab>.None => { return () } }
+        }
+        if unsafe table.link(runtime, program, wide, entry) { self.compiled = self.compiled + 1 }
+        else { run self.refused(b"table-full") }
+      }
+    }
+  }
+}
+
+/// Links code for the next place in slab and publishes it there; its address.
+effect fn place(slab: &mut CodeSlab, code: &mut Code) -> *const u8 ! OutOfMemoryError | MemoryError | LinkError ? &mut Allocator {
+  let none: [usize; 1] = [0]
+  let piece = run slab.claim(code.bytes.length())
+  run code.link(piece.address(), Slice.view<usize>(&none, 0, 0))
+  return run slab.place(move piece, code.bytes.asSlice())
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+  if left.length != right.length { return false }
+  let mut index: usize = 0
+  while index < left.length { if left[index] != right[index] { return false } index = index + 1 }
+  return true
+}
+
+/// The engine's compile hook (regexp_native.RegExpCompile).
+export "C" fn jitRegExpHot(opaque: ?*mut u8, runtime: *mut HeapHeader, program: *mut HeapHeader, wide: u32) -> () {
+  let mut anchor = ()
+  let host = unsafe Pointer.borrowMut<(), RegExpHost>(&mut anchor, unsafe Intrinsic.pointerReinterpret<*mut u8, *mut RegExpHost>(unsafe Intrinsic.pointerRequalify<?*mut u8, *mut u8>(opaque)))
+  let mut system = Allocator.systemAllocatorProvider()
+  let started = now()
+  let outcome = run Effect.result(unsafe host.compileHot(runtime, program, wide != 0)) |> Effect.provideMut<Allocator>(&mut system)
+  host.nanoseconds = host.nanoseconds + (now() - started)
+  match move outcome {
+    Result<(), OutOfMemoryError | UnboundLabelError | MemoryError | LinkError>.Success { .. } => ()
+    Result<(), OutOfMemoryError | UnboundLabelError | MemoryError | LinkError>.Failure { .. } => {
+      // Out of memory, or code memory exhausted: this width stays interpreted.
+      drop run Effect.result(host.refused(b"memory")) |> Effect.provideMut<Allocator>(&mut system)
+      unsafe table.refuse(runtime, program, wide != 0)
+    }
+  }
+}
+
+// ---- Check mode (--jit-regexp-check) ----------------------------------------------------
+
+/// `mov rsi, code; mov edx, wide; mov rax, jitRegExpChecked; jmp rax`: the code linked in
+/// check mode, a tail call into jitRegExpChecked with the run block still in rdi.
+effect fn checkTrampoline(code: *const u8, wide: bool) -> Code ! OutOfMemoryError | UnboundLabelError ? &mut Allocator {
+  let mut a = Assembler.make()
+  run a.movImm64(Reg.Rsi, usize.toU64(Pointer.address<u8>(code)))
+  run a.movImm32(Reg.Rdx, if wide { 1 } else { 0 })
+  let checked: extern "C" fn(*mut RegExpRun, *const u8, u32) -> u32 = jitRegExpChecked
+  let address = unsafe Pointer.read<usize>(unsafe Intrinsic.pointerReinterpret<*const extern "C" fn(*mut RegExpRun, *const u8, u32) -> u32, *const usize>(Pointer.fromRef(&checked)))
+  run a.movImm64(Reg.Rax, usize.toU64(address))
+  run a.jmpReg(Reg.Rax)
+  return run a.finish()
+}
+
+/// Runs code on run; a final answer (RUN_HIT or RUN_MISS) is compared with the interpreter's
+/// for the same program, subject and start, and a difference is printed and traps. Exits
+/// and bails pass through unchanged.
+export "C" fn jitRegExpChecked(runBlock: *mut RegExpRun, code: *const u8, wide: u32) -> u32 {
+  let function = unsafe Pointer.read<RegExpCode>(unsafe Intrinsic.pointerReinterpret<*const *const u8, *const RegExpCode>(Pointer.fromRef<*const u8>(&code)))
+  let status = unsafe function(runBlock)
+  if status != RUN_HIT && status != RUN_MISS { return status }
+  let anchor = ()
+  let block = unsafe Pointer.borrow<(), RegExpRun>(&anchor, runBlock)
+  let header = unsafe Pointer.borrowMany<(), u8>(&anchor, unsafe Pointer.assumeMany<u8>(block.program), op.RE_HEADER_LEN)
+  let programLength = op.RE_HEADER_LEN + u32.toUsize(readU32(header, op.RE_HEADER_BYTECODE_LEN))
+  let program = unsafe Pointer.borrowMany<(), u8>(&anchor, unsafe Pointer.assumeMany<u8>(block.program), programLength)
+  let captures = u8.toUsize(program[op.RE_HEADER_CAPTURE_COUNT])
+  let mut out = Captures.empty()
+  let mut system = Allocator.systemAllocatorProvider()
+  let never = effect || -> bool ? &mut Allocator { return false }
+  let answer = if wide != 0 {
+    let units = unsafe Pointer.borrowMany<(), u16>(&anchor, unsafe Pointer.assumeMany<u16>(unsafe Intrinsic.pointerReinterpret<*const u8, *const u16>(block.input)), block.length)
+    run Effect.result(RegExpExecutor.match16(program, units, block.start, move never, &mut out)) |> Effect.provideMut<Allocator>(&mut system)
+  } else {
+    let units = unsafe Pointer.borrowMany<(), u8>(&anchor, unsafe Pointer.assumeMany<u8>(block.input), block.length)
+    run Effect.result(RegExpExecutor.match8(program, units, block.start, move never, &mut out)) |> Effect.provideMut<Allocator>(&mut system)
+  }
+  let mut agree = false
+  match move answer {
+    Result<bool, OutOfMemoryError | RegExpTimeout>.Success { value } => {
+      agree = value == (status == RUN_HIT)
+      if agree && value {
+        let offsets = out.asSlice()
+        let registers = unsafe Pointer.assumeMany<i64>(block.registers)
+        let mut index: usize = 0
+        while index < captures * 2 {
+          if i32.toI64(offsets[index]) != unsafe Pointer.read<i64>(unsafe Pointer.at<i64>(registers, index)) { agree = false }
+          index = index + 1
+        }
+      }
+    }
+    Result<bool, OutOfMemoryError | RegExpTimeout>.Failure { .. } => { agree = false }
+  }
+  if agree { return status }
+  let mut line = List<u8>.make()
+  drop run Effect.result(describeDifference(&mut line, program, block, wide != 0, status, &out, captures)) |> Effect.provideMut<Allocator>(&mut system)
+  io.stderr(line.asSlice())
+  Intrinsic.trap("regexp check")
+}
+
+/// The program in hex, the subject (non-printing units escaped), the start and both answers.
+effect fn describeDifference(line: &mut List<u8>, program: &[u8], block: &RegExpRun, wide: bool, status: u32, out: &Captures, captures: usize) -> () ! OutOfMemoryError ? &mut Allocator {
+  run line.appendSlice(b"jit: regexp check failed\nprogram ")
+  let mut index: usize = 0
+  while index < program.length { run hex(&mut line, program[index]) index = index + 1 }
+  run line.appendSlice(b"\nsubject \"")
+  index = 0
+  while index < block.length {
+    let unit = if wide { u16.toU32(unsafe Pointer.read<u16>(unsafe Pointer.at<u16>(unsafe Pointer.assumeMany<u16>(unsafe Intrinsic.pointerReinterpret<*const u8, *const u16>(block.input)), index))) }
+      else { u8.toU32(unsafe Pointer.read<u8>(unsafe Pointer.at<u8>(unsafe Pointer.assumeMany<u8>(block.input), index))) }
+    if unit >= 32 && unit < 127 && unit != 34 && unit != 92 { run line.append(u32.wrappingToU8(unit)) }
+    else {
+      run line.appendSlice(b"\\u")
+      run hex(&mut line, u32.wrappingToU8(u32.shiftRight(unit, 8)))
+      run hex(&mut line, u32.wrappingToU8(unit))
+    }
+    index = index + 1
+  }
+  run line.appendSlice(b"\"\nstart ") run decimal(&mut line, usize.toU64(block.start))
+  run line.appendSlice(b"\nnative ")
+  if status == RUN_HIT {
+    index = 0
+    while index < captures * 2 {
+      run signed(&mut line, unsafe Pointer.read<i64>(unsafe Pointer.at<i64>(unsafe Pointer.assumeMany<i64>(block.registers), index)))
+      run line.append(32)
+      index = index + 1
+    }
+  } else { run line.appendSlice(b"miss") }
+  run line.appendSlice(b"\ninterpreter ")
+  let offsets = out.asSlice()
+  if offsets.length == 0 { run line.appendSlice(b"miss") }
+  index = 0
+  while index < offsets.length { run signed(&mut line, i32.toI64(offsets[index])) run line.append(32) index = index + 1 }
+  run line.append(10)
+}
+
+effect fn signed(line: &mut List<u8>, value: i64) -> () ! OutOfMemoryError ? &mut Allocator {
+  if value < 0 { run line.append(45) run decimal(&mut line, i64.wrappingToU64(0 - value)) return () }
+  run decimal(&mut line, i64.wrappingToU64(value))
+}
+
+// ---- Dump (--jit-dump) -----------------------------------------------------------------
+
+/// `jit: regexp code at <address> <hex bytes>` (the form tools/breakdown.py reads), then
+/// `jit: regexp program 0x<cell> width narrow|wide captures C size N` and the bytecode, one
+/// instruction a line.
+effect fn dumpCode(entry: *const u8, code: &Code, program: *mut HeapHeader, bytes: &[u8], wide: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut line = List<u8>.make()
+  run line.appendSlice(b"jit: regexp code at ") run decimal(&mut line, usize.toU64(Pointer.address<u8>(entry))) run line.append(32)
+  let machine = code.bytes.asSlice()
+  let mut index: usize = 0
+  while index < machine.length { run hex(&mut line, machine[index]) index = index + 1 }
+  run line.appendSlice(b"\njit: regexp program 0x")
+  let cell = usize.toU64(Pointer.address<HeapHeader>(program))
+  let mut shift: u64 = 64
+  while shift > 0 { shift = shift - 8 run hex(&mut line, u64.wrappingToU8(u64.shiftRight(cell, shift))) }
+  run line.appendSlice(if wide { b" width wide captures " } else { b" width narrow captures " })
+  run decimal(&mut line, u8.toU64(bytes[op.RE_HEADER_CAPTURE_COUNT]))
+  run line.appendSlice(b" size ") run decimal(&mut line, usize.toU64(machine.length))
+  run line.append(10)
+  run compiler.describe(bytes, &mut line)
+  io.stderr(line.asSlice())
+}

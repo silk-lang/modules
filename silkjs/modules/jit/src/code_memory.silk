@@ -5,8 +5,13 @@
 //! publishes the written bytes as a `CodeBlock`, which is readable and executable but not writable.
 //! No page is ever writable and executable at once, and a page belongs to at most one writer or
 //! block, so publishing one block cannot change the protection of another writer's bytes.
+//! `CodeSlab` (`CodeMemory.slab`) packs small pieces of code into shared pages instead; placing a
+//! piece makes its page writable, not executable, while it copies, so none of the slab's code may
+//! run while a piece is placed (contract 6.2: the regexp compiler's code).
 import silk.core.ownership { Drop }
 import silk.core.option { Option }
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.mem.pointer { Pointer }
 import silk.mem.layout { Layout }
 import silk.num.usize
@@ -216,26 +221,33 @@ impl CodeMemory {
   /// `OUT_OF_MEMORY` when no run of free pages is long enough, and with the kernel's error code
   /// when the pages cannot be made writable.
   pub effect fn allocate(self: &mut Self, capacity: usize) -> CodeWriter ! MemoryError {
-    let mut anchor = ()
-    let s = unsafe Pointer.borrowMut(&mut anchor, self.state)
-    if capacity == 0 || capacity > s.bytes { fail MemoryError { code: INVALID_ARGUMENT } }
-    let pages = (capacity + s.page - 1) / s.page
-    let mut start: usize = 0
-    let mut found: usize = 0
-    let mut index: usize = 0
-    while index < s.pages {
-      if unsafe Pointer.read<u8>(unsafe Pointer.at<u8>(s.used, index)) == 0 { found = found + 1 }
-      else { found = 0 start = index + 1 }
-      if found == pages { break }
-      index = index + 1
-    }
-    if found != pages { fail MemoryError { code: OUT_OF_MEMORY } }
-    let address = unsafe pageAddress(self.state, start)
-    if unsafe mprotect(address, pages * s.page, PROT_READ_WRITE) != 0 { fail osError() }
-    drop unsafe memset(unsafe Pointer.atMut<u8>(s.used, start), 1, pages)
-    s.references = s.references + 1
-    return CodeWriter { lease: Lease { state: self.state, first: start, pages: pages }, count: 0, limit: capacity }
+    let lease = run lease(self.state, capacity)
+    return CodeWriter { lease: move lease, count: 0, limit: capacity }
   }
+}
+
+/// The first run of free pages of the region that holds `capacity` bytes, readable and
+/// writable and reading as zero (`CodeMemory.allocate`'s errors).
+effect fn lease(state: *mut State, capacity: usize) -> Lease ! MemoryError {
+  let mut anchor = ()
+  let s = unsafe Pointer.borrowMut(&mut anchor, state)
+  if capacity == 0 || capacity > s.bytes { fail MemoryError { code: INVALID_ARGUMENT } }
+  let pages = (capacity + s.page - 1) / s.page
+  let mut start: usize = 0
+  let mut found: usize = 0
+  let mut index: usize = 0
+  while index < s.pages {
+    if unsafe Pointer.read<u8>(unsafe Pointer.at<u8>(s.used, index)) == 0 { found = found + 1 }
+    else { found = 0 start = index + 1 }
+    if found == pages { break }
+    index = index + 1
+  }
+  if found != pages { fail MemoryError { code: OUT_OF_MEMORY } }
+  let address = unsafe pageAddress(state, start)
+  if unsafe mprotect(address, pages * s.page, PROT_READ_WRITE) != 0 { fail osError() }
+  drop unsafe memset(unsafe Pointer.atMut<u8>(s.used, start), 1, pages)
+  s.references = s.references + 1
+  return Lease { state: state, first: start, pages: pages }
 }
 
 impl Lease {
@@ -316,4 +328,110 @@ impl CodeBlock {
   /// the exact C ABI signature the code implements, and the code must preserve callee-saved
   /// registers, keep the stack aligned, and return normally. Nothing can unwind through it.
   pub fn entry(self: &Self) -> *const u8 { return self.lease.address() }
+}
+
+/// The granule of a `CodeSlab`: every piece starts at a multiple of it.
+pub const SLAB_GRANULE: usize = 16
+
+/// Pieces of code much smaller than a page, packed into shared pages (contract 6.2), where a
+/// `CodeBlock` per piece would take a page each. `claim` picks where the next piece goes, so
+/// its code can be linked for that address first; `place` writes it there and publishes it.
+///
+/// A slab page holds several pieces, so placing one makes its pages writable, and not
+/// executable, while it copies. No code in the slab may run while `place` runs: its users
+/// (the regexp compiler) compile only when none of their code is on the stack. Pieces live
+/// until the slab drops, which frees its pages; bytes no piece uses hold `int3`.
+pub struct CodeSlab { state: *mut State, runs: List<Lease>, used: usize }
+
+/// The place `CodeSlab.claim` chose for a piece of `length` bytes, used once by `place`.
+pub struct SlabPiece { pages: *mut u8, offset: usize, length: usize }
+
+impl CodeMemory {
+  /// An empty slab drawing pages from this region.
+  pub fn slab(self: &mut Self) -> CodeSlab {
+    let mut anchor = ()
+    let s = unsafe Pointer.borrowMut(&mut anchor, self.state)
+    s.references = s.references + 1
+    return CodeSlab { state: self.state, runs: List<Lease>.make(), used: 0 }
+  }
+}
+
+impl Drop for CodeSlab {
+  fn drop(self: &mut Self) -> () {
+    // The leases revoke their pages; then the slab's own hold on the region goes.
+    self.runs.clear()
+    unsafe release(self.state)
+  }
+}
+
+impl SlabPiece {
+  /// The address the piece's first byte will have.
+  pub fn address(self: &Self) -> usize { return Pointer.address<u8>(self.pages) + self.offset }
+}
+
+impl CodeSlab {
+  /// Where the next piece of length bytes goes: after the last piece, at a multiple of
+  /// SLAB_GRANULE, when it fits in the slab's last run of pages; else at the start of a new
+  /// run of pages (made executable at once, holding `int3`).
+  ///
+  /// Fails as `CodeMemory.allocate` does, and with OutOfMemoryError when the run list cannot
+  /// grow.
+  pub effect fn claim(self: &mut Self, length: usize) -> SlabPiece ! MemoryError | OutOfMemoryError ? &mut Allocator {
+    if length == 0 { fail MemoryError { code: INVALID_ARGUMENT } }
+    let page = self.pageSize()
+    let at = (self.used + SLAB_GRANULE - 1) / SLAB_GRANULE * SLAB_GRANULE
+    if self.runs.length() != 0 {
+      let last = self.runs.length() - 1
+      let lastRun = &self.runs.asSlice()[last]
+      if at <= lastRun.pages * page && length <= lastRun.pages * page - at {
+        self.used = at + length
+        return SlabPiece { pages: lastRun.address(), offset: at, length: length }
+      }
+    }
+    run self.runs.reserve(1)
+    let lease = run lease(self.state, length)
+    let base = lease.address()
+    let bytes = lease.pages * page
+    drop unsafe memset(base, TRAP_BYTE, bytes)
+    if unsafe mprotect(base, bytes, PROT_READ_EXECUTE) != 0 { fail osError() }
+    drop self.runs.appendWithinCapacity(move lease)
+    self.used = length
+    return SlabPiece { pages: base, offset: 0, length: length }
+  }
+
+  /// Writes bytes, which must be the piece's length, at the piece's address and publishes
+  /// them; returns that address. Fails with INVALID_ARGUMENT, writing nothing, for bytes of
+  /// another length, and with the kernel's error code when the protection cannot change.
+  pub effect fn place(self: &mut Self, piece: SlabPiece, bytes: &[u8]) -> *const u8 ! MemoryError {
+    if bytes.length != piece.length { fail MemoryError { code: INVALID_ARGUMENT } }
+    let page = self.pageSize()
+    let first = piece.offset / page * page
+    let end = (piece.offset + piece.length + page - 1) / page * page
+    let pages = unsafe Pointer.atMut<u8>(unsafe Pointer.assumeManyMut<u8>(piece.pages), first)
+    if unsafe mprotect(pages, end - first, PROT_READ_WRITE) != 0 { fail osError() }
+    let target = unsafe Pointer.atMut<u8>(unsafe Pointer.assumeManyMut<u8>(piece.pages), piece.offset)
+    match Pointer.nonNullMany<u8>(Pointer.fromSlice<u8>(bytes)) {
+      Option<[*]const u8>.Some { value: source } => { drop unsafe memcpy(target, unsafe Pointer.at<u8>(source, 0), bytes.length) }
+      Option<[*]const u8>.None => {}
+    }
+    if unsafe mprotect(pages, end - first, PROT_READ_EXECUTE) != 0 { fail osError() }
+    return target
+  }
+
+  /// The pages the slab holds.
+  pub fn pages(self: &Self) -> usize {
+    let mut total: usize = 0
+    let mut index: usize = 0
+    while index < self.runs.length() {
+      total = total + self.runs.asSlice()[index].pages
+      index = index + 1
+    }
+    return total
+  }
+
+  fn pageSize(self: &Self) -> usize {
+    let anchor = ()
+    let s = unsafe Pointer.borrow(&anchor, self.state)
+    return s.page
+  }
 }

@@ -95,3 +95,59 @@ After merging the branch (item 3c, R3, then the 4x verification), on the rebuilt
 - baseline scripts: 84 scripts agree (t103 included).
 - differential, 8 configurations x 500 (seed 74001): 500 agree; flavours x 500 (seed 75001): 500 agree.
 - `gen_watches` 300 programs (seeds 2001 to 2300): 0 failed.
+
+## Verification
+
+An adversarial review of `655f3dd1` at `2ea2ceeb`, on a release shell built from that tree with
+the two test additions below (`sjs-vdeps`). No bug found; no source changed.
+
+What was checked, by reading:
+
+- **Keyed and site stores into a watched prototype.** A `WRITE_KEYED` or `WRITE_SITE` store
+  compares the object's shape version with a constant: a key or a recorded shape, read from the
+  site at compile time (`ssa_shapes.fieldSite`). `watchHolder` always leaves the prototype on a
+  version no shape had before (`ownShape`: `renewVersion`, or `alone`, which unlinks or clones),
+  on a shape no other object holds or comes to hold. A store key or a store site's shape names
+  that version only after a store reached the object through `setSlot` or `setSlotUnchecked`,
+  which ends the watch (`setSlotKeyedUnchecked`'s comment, the same rule the interpreter uses),
+  and an add to a prototype ends it (`js_shapes`). `watchHolder` moves only read entries' holder
+  keys (`protoKey`, `midKey`, `farKey`, site `protoKeys`), and a store writes its receiver, never
+  a holder. `wasWatched` keeps a prototype from being watched twice. A fact that removes a
+  store's shape test (`FACT_SHAPE`, `FACT_PAIR`) is set only when the proven version equals the
+  store's own key. The old value's release goes to the deferred list, which runs no code.
+- **Forms.** `storeCalls` and `putField` both read `writeForm` on the same `Shapes`, which
+  `lowerOptimized` moves into `Opt` unchanged; a `put.field` is lowered only by `putField`.
+  A `put.field` of the function's own code with an exit is still `steppable`, so the change only
+  affects inlined bodies' stores, as described.
+- **Paths.** `walk` is a must-analysis started optimistic and lowered only (true to false), so it
+  converges; a back edge that ends untested makes its header untested. Only `jump` and `branch`
+  have edges; a call that throws leaves at its exit, so no handler block is entered from inside
+  the code, and a block the walk never reaches is dead. There is no on-stack entry into
+  optimized code: every entry goes through `x64_frame.enter`, which tests the validity byte, as
+  the walk's tested entry block assumes. `tests` judges the function that is lowered, after
+  every pass.
+- **Polls and safepoints.** A poll (and, with reconcile, every helper's safepoint) runs the
+  deferred releases and `interrupts.handle`: the hot report makes baseline code only
+  (`jit_runtime.compileHot`), and the host callback may not run JavaScript or change a shape.
+  Neither watches nor writes a prototype, so a poll ends no watch.
+- **An existing `check.deps` as a test** in `placements`: it tests the same validity byte at that
+  point, and `watches` runs after `fold` on the same function, so the code after it is tested.
+
+What was run:
+
+- A mutant that reports every `put.field` as one that cannot end a watch (the `stores` list in
+  `lowerOptimized` all false): `t80` fails at thresholds 1, 5 and 60 and with reconcile, and
+  `gen_watches` (seeds 9001 to 9200) fails 8 of 200. The tests see the boundary the change draws.
+- `tests/baseline/t106.js` (new): a prototype that is an object literal of the very shape a
+  keyed store's site saw before the watch; a store site warmed on the prototype itself; a store
+  through a setter on the receiver's prototype; a call on one arm of a join and a store on the
+  other; a loop whose call comes last and whose read comes first; a store into another class's
+  watched prototype.
+- `scripts/gen_watches.py`: object-literal prototypes, a join kind and a loop-call kind.
+- Results on `sjs-vdeps`:
+  - baseline scripts: 85 scripts agree at thresholds 1, 5, 60 and in both stress modes.
+  - differential, 8 configurations x 1000 (seed 78001): 1000 agree.
+  - flavours protos, method, globals, writes x 1000 (seed 79001): 1000 agree.
+  - `gen_watches` 1500 programs (seeds 9301 to 10800): 0 failed (18493 register compiles).
+  - `gen_calls` 300 programs: 0 failed.
+  - `silk test` in jit: 145 passed, 0 failed.

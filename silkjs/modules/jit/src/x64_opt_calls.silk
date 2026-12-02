@@ -1,0 +1,565 @@
+//! The register backend's calls (step 1 design 3.5, 6.9 and 7; increment 5b): `call.arg`,
+//! `call`, `call.result`, and the steps that have the interpreter run one bytecode instruction
+//! on the frame (x64_backend's stepOnFrame, ported).
+//!
+//! A call (a plain call, a method call, `new`) is a hard safepoint (x64_ra): every value that
+//! lives on past it was stored to its home slot at its definition, and the segments after it
+//! are loaded back from there right after it. The callee, the receiver (new.target for `new`)
+//! and the arguments are written to the outgoing cells at rsp (contract 1.1: the receiver at
+//! [rsp], the callee at [rsp + 16], argument i at [rsp + 32 + 16 i]; `new` has the function
+//! at [rsp] and new.target at [rsp + 16]), which the baseline call stubs lend to the callee as
+//! the interpreter's operand cells (STUB_CALL_KEEP, STUB_CALL_METHOD_KEEP, STUB_CONSTRUCT).
+//! The order is D21's: the homes (stored at definition), the pins, the link (whose map names
+//! the homes of what lives on and the outgoing cells), the call, the unlink, the unpins, the
+//! answer's test, the adoption of the owned result (design 3.1), its place, the reloads.
+//!
+//! Pins (contract 2.2.2): every value of unknown tag that lives on past the call, in its home
+//! slot, and every outgoing cell whose value has an unknown tag and does not live on past it,
+//! get a count for the call's duration; the unpins run before the answer is looked at, so a
+//! throw or a declined call drops none. `new`'s arguments carry a count of their own instead
+//! (the engine moves an argument into the object it makes, js_vm.baselineConstruct), which
+//! each cell the call left full drops afterwards, as baseline code's construct does.
+//!
+//! A call an inlined body makes runs on the body's record (`bodyRecords`, as x64_backend's
+//! callInBody): each body around it gets a js_baseline.FRAME_BARE_INLINED record in the
+//! frame's body area, whose frame pointer word leads to the one around it, and rbp is the
+//! innermost one's during the call (x64_safepoints.Around). Its exit names the bodies' frames
+//! (ssa.Exit.frames), where the code leaves when the stub declines or the callee threw. A
+//! poll in an inlined body runs its slow path the same way (x64_opt.pollCall).
+//!
+//! A step is a soft safepoint (the instruction's live registers to their homes, x64_opt.spill):
+//! the instruction's exit state goes into the frame's cells with a count of the cells' own
+//! each (jitFrameExit, HOW_STEP), pins, link, the baseline step stub, unlink, unpins; then the
+//! cells give their counts back (HOW_STEPPED), the caller-saved registers come back from their
+//! homes, and the instruction's first value, owned, is adopted. A step that ended the
+//! activation or moved the frame to a handler goes to the baseline code's step-ended tail. The
+//! instructions that step: a generic call (`call.result` takes the further values it left in
+//! the frame's operand cells, owned, and adopts them), an equality or a field store the helper
+//! declines (SITE_EQUAL, SITE_PUT_FIELD), a field read that left compiled code before
+//! (FIELD_STEPS) and a field store that needs a larger slot list (x64_opt_objects).
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silkjs.js_baseline as frames
+import silkjs.js_compiled_objects as engineObjects
+import asm_x64 { Alu, Cond, Label, Mem, Reg, Width }
+import ssa { Function, Inst, Op, Type, NONE }
+import ssa
+import ssa_calls as calls
+import ssa_calls { SITE_CALL, SITE_PUT_FIELD, SITE_EQUAL }
+import x64_moves { Word, WORD_GPR, WORD_XMM, WORD_CONST }
+import x64_moves
+import x64_ra { Need, SAFEPOINT_SOFT, SAFEPOINT_HARD, HINT_NONE }
+import x64_opt { Opt, Place, TAG_UNKNOWN }
+import x64_opt_objects as objects
+import x64_frame { signed }
+import x64_frame
+import x64_frame_exit as leaving
+import x64_exits { LEAVE_WITH }
+import x64_safepoints { Target, Around, Leaf }
+import x64_safepoints
+import link { LinkSymbol, LINK_STUB, LINK_TAIL, TAIL_STEP_ENDED }
+import baseline as stubs
+import jit_helpers as helpers
+
+/// The outgoing cells (contract 1.1), in bytes from rsp: the receiver (or `new`'s function),
+/// the callee (or new.target), then the arguments.
+pub const CELL_RECEIVER: u32 = 0
+pub const CELL_CALLEE: u32 = 16
+pub const CELL_ARGUMENTS: u32 = 32
+/// Out-of-line pieces (x64_opt.OUT_CALL): a call's owned result whose count reached zero
+/// (jitDisplaced, rax:rdx kept), a step that ended the activation.
+const LATER_ADOPTED: u8 = 1
+const LATER_ENDED: u8 = 2
+
+/// Whether these templates lower `op`.
+pub fn templated(op: Op) -> bool { return op == Op.CallArg || op == Op.Call || op == Op.CallResult }
+
+/// Whether a call of the translated form (x64_opt.covers) is one these templates make, `code`
+/// its function's bytecode: a plain or method call or a `new` (not the array natives NATIVE_PUSH
+/// and NATIVE_POP, which increment 6 ports, nor a lazy arguments object's apply), a generic
+/// instruction the interpreter can step on the frame, an equality or a field store that left
+/// compiled code before. A concatenation (SITE_ADD) waits for increment 6.
+pub fn covered(function: &Function, code: &[u8], inst: Inst) -> bool {
+  if inst.op != Op.Call { return true }
+  let kind = calls.kindOf(inst)
+  if kind == SITE_PUT_FIELD || kind == SITE_EQUAL { return true }
+  if kind != SITE_CALL { return false }
+  if (inst.k & calls.LAZY_ARGUMENTS) != 0 || calls.nativeOf(inst) != 0 { return false }
+  if (inst.k & calls.GENERIC) != 0 { return inst.frame == 0 && x64_frame.stepFor(&function, inst, code) != 0 }
+  return true
+}
+/// Whether `inst` needs the CompiledFrame of the body it is in (x64_opt.covers): a field
+/// store's helper.
+pub fn framed(inst: Inst) -> bool { return inst.op == Op.Call && calls.kindOf(inst) == SITE_PUT_FIELD }
+/// Whether `inst` is a call these templates make as a hard safepoint (a call stub on the main
+/// path): every call but a generic instruction's step and an equality or field store's helper.
+pub fn hard(inst: Inst) -> bool {
+  return inst.op == Op.Call && calls.kindOf(inst) == SITE_CALL && (inst.k & calls.GENERIC) == 0
+}
+/// What `inst` asks of the allocator.
+pub fn needOf(inst: Inst) -> Need {
+  if inst.op != Op.Call { return Need.none() }
+  if hard(inst) { return Need { safepoint: SAFEPOINT_HARD, temps: 0, blocked: 0, hint: HINT_NONE } }
+  return Need { safepoint: SAFEPOINT_SOFT, temps: 0, blocked: 0, hint: HINT_NONE }
+}
+/// The bytes of outgoing cells `inst` writes (0 for anything but a hard call).
+pub fn cellBytes(inst: Inst) -> u32 {
+  if !hard(inst) { return 0 }
+  return CELL_ARGUMENTS + calls.countOf(inst) * 16
+}
+
+/// Lowers one call instruction.
+pub effect fn instruction(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  if inst.op == Op.CallArg { run callArg(&mut o, &function, inst) return () }
+  if inst.op == Op.CallResult { run callResult(&mut o, &function, inst) return () }
+  if hard(inst) { run call(&mut o, &function, inst) return () }
+  let kind = calls.kindOf(inst)
+  if kind == SITE_PUT_FIELD { run putField(&mut o, &function, inst) return () }
+  if kind == SITE_EQUAL { run equal(&mut o, &function, inst) return () }
+  run generic(&mut o, &function, inst)
+}
+
+/// The `call` the `call.arg` at `index` belongs to: the next one in its block.
+fn callOf(function: &Function, index: u32) -> Inst {
+  let mut at = index + 1
+  while function.inst(at).op != Op.Call { at = at + 1 }
+  return function.inst(at)
+}
+
+/// `call.arg a, k`: `a` boxed into argument cell k, with a count of the cell's own for `new`
+/// (the engine may move it into the object). A generic instruction's operands go with the
+/// rest of its state (step).
+effect fn callArg(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let call = callOf(&function, o.cursor)
+  if !hard(call) { return () }
+  let at = CELL_ARGUMENTS + i32.wrappingToU32(inst.k) * 16
+  let pos = o.places.order.pos(o.cursor)
+  run valueCell(&mut o, &function, inst.a, pos, at)
+  if (call.k & calls.CONSTRUCT) != 0 { run countCell(&mut o, &function, inst.a, at) }
+}
+
+/// [rsp + at] = the ValueBits of value v at position `pos`: an `i32`, `bool`, `f64`, `ref` or
+/// `optref` boxed, a `value` as it is. Clobbers r11 and xmm15.
+pub effect fn valueCell(o: &mut Opt, function: &Function, v: u32, pos: u32, at: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  let place = o.placeAt(&function, v, pos)
+  let cell = signed(at)
+  if place.words == 2 {
+    run storeWord(&mut o, place.w0, Mem.at(Reg.Rsp, cell))
+    run storeWord(&mut o, place.w1, Mem.at(Reg.Rsp, cell + 8))
+    return ()
+  }
+  let ty = function.value(v).ty
+  if ty == Type.OptRef {
+    // 0 is null, anything else an Object.
+    let w = place.w0
+    if w.kind == WORD_CONST {
+      run o.a.movImm64(Reg.R11, layout.tagWord(layout.null()))
+      run o.a.store(Width.W64, Mem.at(Reg.Rsp, cell), Reg.R11)
+      run o.a.storeImm(Width.W64, Mem.at(Reg.Rsp, cell + 8), 0)
+      return ()
+    }
+    let pointer = run objects.refIn(&mut o, w, Reg.R11)
+    run o.a.store(Width.W64, Mem.at(Reg.Rsp, cell + 8), pointer)
+    let object = run o.a.label()
+    let done = run o.a.label()
+    run o.a.test(Width.W64, pointer, pointer)
+    run o.a.jcc(Cond.NotEqual, object)
+    run o.a.movImm64(Reg.R11, layout.tagWord(layout.null()))
+    run o.a.jmp(done)
+    o.a.bind(object)
+    run o.a.movImm64(Reg.R11, layout.tagWord(layout.object()))
+    o.a.bind(done)
+    run o.a.store(Width.W64, Mem.at(Reg.Rsp, cell), Reg.R11)
+    return ()
+  }
+  let mut tag: i32 = 0
+  if ty == Type.Bool { tag = 1 } else if ty == Type.F64 { tag = 8 } else if ty == Type.Ref { tag = -1 }
+  run storeWord(&mut o, place.w0, Mem.at(Reg.Rsp, cell + 8))
+  run o.a.movImm64(Reg.R11, layout.tagWord(layout.tagOf(tag)))
+  run o.a.store(Width.W64, Mem.at(Reg.Rsp, cell), Reg.R11)
+}
+/// [mem] = the word w (mem rsp-based). Clobbers r11 and xmm15.
+effect fn storeWord(o: &mut Opt, w: Word, mem: Mem) -> () ! OutOfMemoryError ? &mut Allocator {
+  if w.kind == WORD_GPR { run o.a.store(Width.W64, mem, x64_moves.gprOf(w.reg)) return () }
+  if w.kind == WORD_XMM { run o.a.storeDouble(mem, x64_moves.xmmOf(w.reg)) return () }
+  run objects.load64(&mut o, Reg.R11, w)
+  run o.a.store(Width.W64, mem, Reg.R11)
+}
+/// Whether value v's tag is unknown to the code (its place may hold a heap reference of any
+/// kind): a `value` that is no box and no constant.
+fn unknownTag(o: &Opt, function: &Function, v: u32, pos: u32) -> bool {
+  if function.value(v).ty != Type.Value { return false }
+  return o.placeAt(&function, v, pos).tag == TAG_UNKNOWN
+}
+/// +1 on the ValueBits in [rsp + at] when it is a heap reference, of value v (its tag tells
+/// when the code knows it). Clobbers r11.
+effect fn countCell(o: &mut Opt, function: &Function, v: u32, at: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let place = o.place(&function, v)
+  let ty = function.value(v).ty
+  if ty == Type.I32 || ty == Type.Bool || ty == Type.F64 { return () }
+  if ty == Type.Value && place.tag != TAG_UNKNOWN && !objects.heapTag(&o, place.tag) { return () }
+  run countAt(&mut o, at, true)
+}
+/// +1 (`up`) or -1 on the ValueBits at [rsp + at] when it is a heap reference; a count that
+/// reaches zero goes to jitDisplaced, a leaf call with nothing live in a register. Clobbers
+/// r11 and the caller-saved registers.
+effect fn countAt(o: &mut Opt, at: u32, up: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let cell = signed(at)
+  let skip = run o.a.label()
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, cell))
+  run o.heapTest(Reg.R11, skip)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, cell + 8))
+  if up { run o.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(Reg.R11, 0), 1) }
+  else {
+    run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, 0), 1)
+    run o.a.jcc(Cond.NotEqual, skip)
+    let argv = o.argv
+    run x64_safepoints.callLeaf(&mut o.a, Leaf.Displaced, 0, 0, 0, Word.stack(cell), Word.stack(cell + 8), argv)
+  }
+  o.a.bind(skip)
+}
+
+/// A hard call: a plain or method call (STUB_CALL_KEEP, STUB_CALL_METHOD_KEEP) or a `new`
+/// (STUB_CONSTRUCT), in the order of the file comment.
+effect fn call(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let pos = o.places.order.pos(index)
+  let exit = function.exit(inst.exit)
+  let count = calls.countOf(inst)
+  let construct = (inst.k & calls.CONSTRUCT) != 0
+  let mut method = false
+  if exit.frames != 0 { method = (inst.k & calls.METHOD) != 0 } else { method = o.methodAt(inst.pc) }
+  // The callee and the receiver, or `new`'s function and new.target.
+  let mut first = CELL_RECEIVER
+  if construct {
+    run valueCell(&mut o, &function, inst.a, pos, CELL_RECEIVER)
+    run valueCell(&mut o, &function, inst.b, pos, CELL_CALLEE)
+  } else {
+    run valueCell(&mut o, &function, inst.a, pos, CELL_CALLEE)
+    if method { run valueCell(&mut o, &function, inst.b, pos, CELL_RECEIVER) } else { first = CELL_CALLEE }
+  }
+  // What lives on past the call is in its home slot (stored at its definition).
+  let across = run o.places.liveAcross(pos + 1)
+  // The cells whose value has an unknown tag and does not live on take a pin of their own.
+  let mut pinned = List<u32>.make()
+  let mut c: u32 = 0
+  while c < 2 + count {
+    let at = c * 16
+    if at >= first {
+      let mut v = NONE
+      if c == 0 { if construct { v = inst.a } else { v = inst.b } }
+      else if c == 1 { if construct { v = inst.b } else { v = inst.a } }
+      else if !construct { v = function.inst(index - count + c - 2).a }
+      if v != NONE && unknownTag(&o, &function, v, pos) && !livesOn(&across, o.places.roots.get(u32.toUsize(v))) { run pinned.append(at) }
+    }
+    c = c + 1
+  }
+  // A call inside inlined bodies runs on the innermost body's record.
+  let mut around = Around.plain()
+  if exit.frames != 0 {
+    let innermost = run bodyRecords(&mut o, &function, exit, NONE, pos)
+    around.body = innermost
+    around.outermost = o.bodyAt
+  }
+  if o.settings.reconcile {
+    // The poll reconciles with the frame where the call has it.
+    if exit.frames != 0 { around.reconcile = exit.pc + 1 } else { around.reconcile = exit.pc }
+  }
+  run o.pins(&function, &across, true)
+  let mut p: usize = 0
+  while p < pinned.length() { run countAt(&mut o, pinned.get(p), true) p = p + 1 }
+  let map = run o.mapOf(&function, &across, first, CELL_ARGUMENTS + count * 16)
+  let mut stub = stubs.STUB_CALL_KEEP
+  if construct { stub = stubs.STUB_CONSTRUCT } else if method { stub = stubs.STUB_CALL_METHOD_KEEP }
+  let symbol = run stubSymbol(&mut o, stub)
+  let mut r14 = CELL_CALLEE
+  if construct { r14 = CELL_RECEIVER }
+  let record = o.exits.records.get(u32.toUsize(inst.exit))
+  run o.callOut(Target.Stub { symbol: symbol, rax: inst.pc + 1, rcx: 0, rdx: count, r14: r14 }, map, exit.pc, record, true, around)
+  // ecx: 0 returned, HOW_DECLINED, HOW_CALL_THREW (or the reconciling poll's HOW_POLL_THREW,
+  // HOW_OBSERVED); the result in rax:rdx. The unpins and `new`'s argument counts first.
+  let releases = across.length() != 0 && o.anyPinned(&function, &across)
+  let saved = releases || pinned.length() != 0 || (construct && count != 0)
+  if saved {
+    run o.a.store(Width.W64, Mem.at(Reg.Rsp, o.areas.result), Reg.Rax)
+    run o.a.store(Width.W64, Mem.at(Reg.Rsp, o.areas.result + 8), Reg.Rdx)
+    run o.a.store(Width.W32, Mem.at(Reg.Rsp, o.areas.status), Reg.Rcx)
+    run o.pins(&function, &across, false)
+    p = 0
+    while p < pinned.length() { run countAt(&mut o, pinned.get(p), false) p = p + 1 }
+    if construct {
+      c = 0
+      while c < count { run countAt(&mut o, CELL_ARGUMENTS + c * 16, false) c = c + 1 }
+    }
+    run o.a.load(Width.W64, Reg.Rax, Mem.at(Reg.Rsp, o.areas.result))
+    run o.a.load(Width.W64, Reg.Rdx, Mem.at(Reg.Rsp, o.areas.result + 8))
+    run o.a.load(Width.W32, Reg.Rcx, Mem.at(Reg.Rsp, o.areas.status))
+  }
+  o.exits.want(inst.exit, LEAVE_WITH)
+  run o.a.test(Width.W32, Reg.Rcx, Reg.Rcx)
+  run o.a.jcc(Cond.NotEqual, o.exits.with(inst.exit))
+  if !handedOn(&o, &function, index) { run adopt(&mut o) }
+  let result = Place { words: 2, w0: Word.gpr(Reg.Rax), w1: Word.gpr(Reg.Rdx), tag: TAG_UNKNOWN }
+  run o.define(inst.result, result)
+  run o.reload(&function, index)
+}
+/// Whether the result of the hard call at `index` goes straight to the caller: the next
+/// instruction returns it and nothing else reads it. Then the call's count is the return's
+/// (the call adopts nothing and the return adds nothing): `return f(x)` does not take the
+/// result's count to zero and back (jitDisplaced, then a drain that finds it revived).
+pub fn handedOn(o: &Opt, function: &Function, index: u32) -> bool {
+  let inst = function.inst(index)
+  if !hard(inst) || u32.toUsize(index + 1) >= function.insts.length() { return false }
+  let next = function.inst(index + 1)
+  return next.op == Op.Return && next.a == inst.result && next.block == inst.block && o.uses.get(u32.toUsize(inst.result)) == 1
+}
+/// Whether root value v is among `across`.
+fn livesOn(across: &List<u32>, v: u32) -> bool {
+  let mut k: usize = 0
+  while k < across.length() { if across.get(k) == v { return true } k = k + 1 }
+  return false
+}
+/// The owned result in rax:rdx is adopted (design 3.1): -1 when it is a heap reference, a
+/// count that reaches zero going to jitDisplaced out of line with rax and rdx kept.
+effect fn adopt(o: &mut Opt) -> () ! OutOfMemoryError ? &mut Allocator {
+  let kept = run o.a.label()
+  let last = run o.a.label()
+  run o.heapTest(Reg.Rax, kept)
+  run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.Rdx, 0), 1)
+  run o.a.jcc(Cond.Equal, last)
+  o.a.bind(kept)
+  run o.laterCall(last, kept, LATER_ADOPTED)
+}
+/// The symbol of baseline stub `stub`.
+effect fn stubSymbol(o: &mut Opt, stub: u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let address = o.stubAddress(stub)
+  return run o.symbol(LinkSymbol { kind: LINK_STUB, flags: 0, a: stub, b: 0, c: 0 }, address)
+}
+
+/// Writes the records of the inlined bodies around the call or poll at position `pos` whose
+/// exit is `exit` into the frame's body area, and answers where the innermost one's frame
+/// pointer word is from rsp: rbp for what runs on the chain. `at` is the innermost body's
+/// position (a poll's loop target), or NONE when what is called stores it (a call stub).
+/// Each body's function and receiver are operands of the call that began it, on the stack of
+/// the frame around it. Clobbers r11 and xmm15.
+pub effect fn bodyRecords(o: &mut Opt, function: &Function, exit: ssa.Exit, at: u32, pos: u32) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  let p = o.fr.plan
+  let layout = o.settings.layout
+  let recordBytes = i32.wrappingToU32(0 - p.record)
+  let bodyAt = o.bodyAt
+  // The function's own frame is at the outermost inlined call.
+  run o.a.storeImm(Width.W64, p.sf(p.f.currentPc), signed(exit.pc + 1))
+  let mut stackAt = function.localCount
+  let mut depth = exit.stackDepth
+  let mut inner = function.exitSlots(exit)
+  let mut n: u32 = 0
+  while n < exit.frames {
+    let frame = function.exitFrame(exit, n)
+    let pointer = bodyAt + n * (recordBytes + 16) + recordBytes
+    let stack = pointer - recordBytes + p.f.frame
+    let closure = function.slot(exit, stackAt + depth - frame.argc - 1).value
+    run valueCell(&mut o, &function, closure, pos, stack + p.f.currentFunction)
+    if frame.method {
+      let receiver = function.slot(exit, stackAt + depth - frame.argc - 2).value
+      run valueCell(&mut o, &function, receiver, pos, stack + p.f.thisValue)
+    } else {
+      run o.a.movImm64(Reg.R11, layout.tagWord(layout.undefined()))
+      run o.a.store(Width.W64, Mem.at(Reg.Rsp, signed(stack + p.f.thisValue)), Reg.R11)
+      run o.a.storeImm(Width.W64, Mem.at(Reg.Rsp, signed(stack + p.f.thisValue + 8)), 0)
+    }
+    run o.a.storeImm(Width.W64, Mem.at(Reg.Rsp, signed(pointer - recordBytes + p.f.state)), u64.wrappingToI32(frames.FRAME_BARE_INLINED))
+    if n + 1 < exit.frames { run o.a.storeImm(Width.W64, Mem.at(Reg.Rsp, signed(stack + p.f.currentPc)), signed(frame.pc + 1)) }
+    else if at != NONE { run o.a.storeImm(Width.W64, Mem.at(Reg.Rsp, signed(stack + p.f.currentPc)), signed(at)) }
+    if n == 0 { run o.a.store(Width.W64, Mem.at(Reg.Rsp, signed(pointer)), Reg.Rbp) }
+    else {
+      run o.a.lea(Width.W64, Reg.R11, Mem.at(Reg.Rsp, signed(pointer - recordBytes - 16)))
+      run o.a.store(Width.W64, Mem.at(Reg.Rsp, signed(pointer)), Reg.R11)
+    }
+    stackAt = inner + frame.locals
+    depth = frame.depth
+    inner = inner + frame.locals + frame.depth
+    n = n + 1
+  }
+  return bodyAt + (exit.frames - 1) * (recordBytes + 16) + recordBytes
+}
+/// The bytes of the body records of `frames` bodies (bodyRecords).
+pub fn bodyBytes(recordBytes: u32, frames: u32) -> u32 { return frames * (recordBytes + 16) }
+
+// ---- steps ----
+
+/// The step entry of the instruction at `index` (x64_frame.stepFor), or 0.
+fn stepOf(o: &Opt, index: u32) -> u32 { return o.stepAt(index) }
+
+/// The interpreter runs the bytecode instruction of the instruction at `index` (the one being
+/// lowered, a soft safepoint whose live values `across` are in their home slots, x64_opt.spill)
+/// on the frame with step entry `step`, and the code goes on after it with the caller-saved
+/// registers restored; `shape` is x64_frame_exit.stepShape's. With `out`, the instruction's
+/// first value is adopted and becomes the instruction's result. With
+/// `--jit-reconcile-every-safepoint` a poll that reconciles goes first (x64_opt.pollCall).
+pub effect fn step(o: &mut Opt, function: &Function, index: u32, across: &List<u32>, step: u32, shape: u32, out: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  let inst = function.inst(index)
+  let exit = function.exit(inst.exit)
+  let before = exit.stackDepth
+  let after = x64_frame.depthAfter(&function, inst, step)
+  if o.settings.reconcile { run o.pollCall(&function, index, &across) }
+  let record = o.exits.records.get(u32.toUsize(inst.exit))
+  // The state into the cells, each value with a count of the cells' own.
+  run x64_safepoints.callFrameExit(&mut o.a, &o.fr, record, leaving.HOW_STEP, x64_safepoints.NONE, 0)
+  run o.pins(&function, &across, true)
+  let map = run o.mapOf(&function, &across, 0, 0)
+  let symbol = run stubSymbol(&mut o, stubs.STUB_STEP)
+  let request = u32.bitOr(u64.wrappingToU32(frames.SERVICE_STEP), u32.shiftLeft(inst.pc + (step & 65535), 8))
+  run o.callOut(Target.Stub { symbol: symbol, rax: inst.pc, rcx: request, rdx: u32.bitOr(after, u32.shiftLeft(before, 16)), r14: x64_safepoints.NONE }, map, exit.pc, record, true, Around.plain())
+  // Not 0: the step ended the activation or moved the frame to a handler of its own.
+  run o.a.store(Width.W64, Mem.at(Reg.Rsp, o.areas.result), Reg.Rax)
+  run o.pins(&function, &across, false)
+  let ended = run o.a.label()
+  let went = run o.a.label()
+  run o.a.aluStoreImm(Alu.Cmp, Width.W64, Mem.at(Reg.Rsp, o.areas.result), 0)
+  run o.a.jcc(Cond.NotEqual, ended)
+  run o.laterCall(ended, went, LATER_ENDED)
+  o.a.bind(went)
+  let mut where = x64_safepoints.NONE
+  if out { where = i32.wrappingToU32(objects.CELL_OUT) }
+  run x64_safepoints.callFrameExit(&mut o.a, &o.fr, record, leaving.HOW_STEPPED, where, shape)
+  run o.restore(&function, index, &across)
+  if !out { return () }
+  // The first value, owned, adopted (design 3.1).
+  let kept = run o.a.label()
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, objects.CELL_OUT))
+  run o.heapTest(Reg.R11, kept)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, objects.CELL_OUT + 8))
+  run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, 0), 1)
+  run o.a.jcc(Cond.NotEqual, kept)
+  run o.displaced(index, Word.stack(objects.CELL_OUT), Word.stack(objects.CELL_OUT + 8))
+  o.a.bind(kept)
+  run objects.loadValue(&mut o, inst.result, Reg.Rsp, objects.CELL_OUT)
+}
+
+/// A generic instruction: the interpreter runs it on the frame (step). Its values are the
+/// operand cells from its first operand's up; the first, unless the instruction keeps it, is
+/// the call's result (else undefined), the others wait for `call.result`.
+effect fn generic(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let entry = stepOf(&o, index)
+  let after = x64_frame.depthAfter(&function, inst, entry)
+  let depth = function.exit(inst.exit).stackDepth
+  let base = depth - calls.countOf(inst)
+  let mut results = i32.wrappingToU32(calls.resultCount(inst.k))
+  if results == 0 { results = after - base }
+  let first = results != 0 && !calls.kept(inst.k, 0)
+  let across = run o.spill(&function, index)
+  run step(&mut o, &function, index, &across, entry, leaving.stepShape(base, results, i32.wrappingToU32(calls.keptCells(inst.k)), after), first)
+  if !first { run undefinedResult(&mut o, &function, inst.result) }
+}
+/// The result v is undefined.
+effect fn undefinedResult(o: &mut Opt, function: &Function, v: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let layout = o.settings.layout
+  run o.define(v, Place { words: 2, w0: Word.constant(layout.tagWord(layout.undefined())), w1: Word.constant(0), tag: 3 })
+}
+/// `call.result a, k`: value k of the generic instruction `a` stepped, owned, from the operand
+/// cell it left it in; adopted.
+effect fn callResult(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let call = function.inst(function.value(inst.a).def)
+  let depth = function.exit(call.exit).stackDepth
+  let cell = o.fr.plan.operandAt(depth - calls.countOf(call) + i32.wrappingToU32(inst.k))
+  let kept = run o.a.label()
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rbp, cell))
+  run o.heapTest(Reg.R11, kept)
+  run o.a.load(Width.W64, Reg.R11, Mem.at(Reg.Rbp, cell + 8))
+  run o.a.aluStoreImm(Alu.Sub, Width.W32, Mem.at(Reg.R11, 0), 1)
+  run o.a.jcc(Cond.NotEqual, kept)
+  let index = o.cursor
+  let at = o.fr.bytes + cell
+  run o.displaced(index, Word.stack(at), Word.stack(at + 8))
+  o.a.bind(kept)
+  run objects.loadValue(&mut o, inst.result, Reg.Rbp, cell)
+}
+
+/// A field store that left compiled code before (SITE_PUT_FIELD): put_field(env, frame, site,
+/// object, value) at a soft safepoint; what it declines (a setter, a new property) the
+/// interpreter stores on the frame. The result is undefined.
+effect fn putField(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let pos = o.places.order.pos(index)
+  let across = run o.spillForHelper(&function, index)
+  run valueCell(&mut o, &function, inst.a, pos, i32.wrappingToU32(objects.CELL_A))
+  run valueCell(&mut o, &function, inst.b, pos, i32.wrappingToU32(objects.CELL_B))
+  run o.frameInto(&function, index, Reg.Rsi)
+  run o.a.movImm64(Reg.Rdx, u64.bitOr(u32.toU64(inst.pc), helpers.PUT_FIELD_RELEASE_LAST))
+  run o.a.lea(Width.W64, Reg.Rcx, Mem.at(Reg.Rsp, objects.CELL_A))
+  run o.a.lea(Width.W64, Reg.R8, Mem.at(Reg.Rsp, objects.CELL_B))
+  run o.softCall(&function, index, &across, Target.Helper { index: helpers.PUT_FIELD }, 2, Around.plain())
+  let stored = run o.a.label()
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(Reg.Rsp, o.areas.status), u32.wrappingToI32(engineObjects.WRITE_STORED))
+  run o.a.jcc(Cond.Equal, stored)
+  let entry = stepOf(&o, index)
+  if entry != 0 {
+    let after = x64_frame.depthAfter(&function, inst, entry)
+    run step(&mut o, &function, index, &across, entry, leaving.stepShape(0, 0, 0, after), false)
+  } else {
+    let exit = run o.deopt(inst.exit)
+    run o.a.jmp(exit)
+  }
+  o.a.bind(stored)
+  run undefinedResult(&mut o, &function, inst.result)
+}
+/// An equality with its ordinary coercions (SITE_EQUAL): equals(env, left, right, abstract) at
+/// a soft safepoint, a Bool; what it declines (a coercion that could run the program's code)
+/// the interpreter compares on the frame.
+effect fn equal(o: &mut Opt, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
+  let index = o.cursor
+  let pos = o.places.order.pos(index)
+  let layout = o.settings.layout
+  let across = run o.spillForHelper(&function, index)
+  run valueCell(&mut o, &function, inst.a, pos, i32.wrappingToU32(objects.CELL_A))
+  run valueCell(&mut o, &function, inst.b, pos, i32.wrappingToU32(objects.CELL_B))
+  run o.a.lea(Width.W64, Reg.Rsi, Mem.at(Reg.Rsp, objects.CELL_A))
+  run o.a.lea(Width.W64, Reg.Rdx, Mem.at(Reg.Rsp, objects.CELL_B))
+  run o.a.movImm32(Reg.Rcx, 0)
+  run o.softCall(&function, index, &across, Target.Helper { index: helpers.EQUALS }, 2, Around.plain())
+  let answered = run o.a.label()
+  let done = run o.a.label()
+  run o.a.aluStoreImm(Alu.Cmp, Width.W32, Mem.at(Reg.Rsp, o.areas.status), 2)
+  run o.a.jcc(Cond.NotEqual, answered)
+  let entry = stepOf(&o, index)
+  if entry != 0 {
+    let after = x64_frame.depthAfter(&function, inst, entry)
+    run step(&mut o, &function, index, &across, entry, leaving.stepShape(after - 1, 1, 0, after), true)
+    run o.a.jmp(done)
+  } else {
+    let exit = run o.deopt(inst.exit)
+    run o.a.jmp(exit)
+  }
+  o.a.bind(answered)
+  run o.a.load(Width.W32, Reg.R11, Mem.at(Reg.Rsp, o.areas.status))
+  if calls.notEqualOf(inst) { run o.a.aluImm(Alu.Xor, Width.W32, Reg.R11, 1) }
+  run o.define(inst.result, Place { words: 2, w0: Word.constant(layout.tagWord(layout.boolean())), w1: Word.gpr(Reg.R11), tag: 1 })
+  o.a.bind(done)
+}
+
+/// A call's out-of-line piece (x64_opt.OUT_CALL), with the cursor at its instruction.
+pub effect fn out(o: &mut Opt, function: &Function, what: u8, back: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+  if what == LATER_ADOPTED {
+    // Nothing is live in a register after a hard call but its result.
+    let argv = o.argv
+    let keep = u32.bitOr(u32.shiftLeft(1, u8.toU32(Reg.value(Reg.Rax))), u32.shiftLeft(1, u8.toU32(Reg.value(Reg.Rdx))))
+    run x64_safepoints.callLeaf(&mut o.a, Leaf.Displaced, o.areas.save, keep, 0, Word.gpr(Reg.Rax), Word.gpr(Reg.Rdx), argv)
+    run o.a.jmp(back)
+    return ()
+  }
+  // The step ended the activation: its answer goes to the baseline code's tail, on the
+  // baseline frame, whose cells the step left as the interpreter keeps them.
+  let p = o.fr.plan
+  let ended = o.stepEndedAddress()
+  let tail = run o.symbol(LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_STEP_ENDED, b: 0, c: 0 }, ended)
+  run o.a.load(Width.W64, Reg.Rax, Mem.at(Reg.Rsp, o.areas.result))
+  run o.a.lea(Width.W64, Reg.Rbx, Mem.at(Reg.Rbp, p.localAt(0) + 128))
+  run o.a.lea(Width.W64, Reg.Rsp, Mem.at(Reg.Rbp, 0 - p.below))
+  run o.a.jmpSymbol(tail)
+}

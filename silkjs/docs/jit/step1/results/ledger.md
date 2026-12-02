@@ -54,3 +54,6 @@ M4 adds no field. Its engine change is `FieldLayout.arrayPlain` and `arrayClearH
 functions `FastArrayData.plainOffset` and `clearHeadOffset` that give them (a compiler's view, not
 engine state); budget on the merging engine `a73ceff`: worst Splay +0.37%, every benchmark within
 0.5% (`4/README.md`). The jit's `CompiledEnv` gains `displaced` (8 bytes, `--jit-stats`).
+
+M5b adds no field and changes no engine file. The jit's `x64_opt.Addresses` (a compile's
+view) names the call and step stubs and the step-ended tail (`5b/README.md`).

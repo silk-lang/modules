@@ -253,3 +253,111 @@ per-instruction callgrind (`--dump-instr=yes`) of `quickExec` and `latinReplace`
 `CompiledTable.regexp`, `RegExpNativeTable`, 56 bytes (`RuntimeState` +56). Read on the
 interpreter's path: `regexp.entries` once per `Matcher` (every exec, and every replace, match
 or split call), a load and a branch. Row in `../../../step1/results/ledger.md`.
+
+## Verification
+
+1 and 2 December 2026, a separate worktree (`wt/verify-r1`) at `ce23b53` (the branch with R1 and
+M4 merged), one-unit release builds of the engine (`ce23b53` kept as `~/bin/engine-ce23b53`, the
+verified head `a9d7393` as `~/bin/engine-a9d7393`) and of the shell at `a9d7393`
+(`~/bin/sjs-vr1-a9d7393`).
+
+**Read against the design, the contract and the plan.** Every item the plan's R1 row owns is
+there: `regexp_native.silk` (the run block, A1 to A5 in its doc comment, the statuses,
+`runLayout`, the table types, `BAIL_LIMIT`, the moved `INTERRUPT_COUNTER_INIT` and
+`UNDO_INLINE`), `js_regexp_native.silk` (`setCompiler`, `codeFor` with the tier-up count of
+design 3.2, `link`, `refuse`, `noteBail`, `releaseAll`), `CompiledTable.regexp` with its ledger
+row, `releaseAll` in `destroyRuntime`, the `Matcher` and its callers, and `executeInto`,
+`narrowInto`, `executeFlat` and `matchLatin1` deleted. Lifetimes: every entry retains its
+program when it is made (`entryFor`, for `link` and `refuse` alike) and `releaseAll` releases
+every non-empty slot, so a program's address cannot be reused under its key while it is one;
+the counters are keyed by unretained addresses but are only a hint. A full table saturates the
+counter, as the design says. The hook runs before any code of the exec, and every caller that
+runs JavaScript (`optimizedCallbackReplace`, `getLastIndex`'s coercion) does so before the
+`Matcher` is made or after its loop; a script that recompiles the RegExp from `lastIndex`'s
+`valueOf` and from a replace callback gives node's answers. The poll is the interpreter's (the
+same budget per exec, reset before the next run), the first growth copies the stack's first
+`top` words (A2) and later ones double the list, and a list that cannot grow fails with
+`OutOfMemoryError`, mapped by `matchFailure` as the interpreter's `growUndo` failure is. The
+capture copy follows `REOP_match` (in place up to 24 slots, a spill list past that) and is
+checked with `validateCaptures`. The literal paths now also serve `matchInto`'s callers; sticky
+programs have no literal hint (`regexp_compile`), so the search is the exec's own.
+
+**Found and fixed here:**
+
+- **The bail count overflowed** (`1887433`). A `Matcher` resolves its code once, so one made
+  before its width was refused keeps running that code; with code that bails on every match, a
+  global replace, match or split called `noteBail` per match and the `u16` count trapped with an
+  arithmetic overflow at the 65,536th bail. `noteBail` now returns for a refused width. The new
+  test `nativeMatchesSpillValidateBailWideAndStop` runs 70,000 finds on one such `Matcher` and
+  traps without the fix. It also covers the native paths no test reached: more than 32 registers
+  and more than 24 capture slots (both heap lists), offsets past the subject failing as
+  `RegExpValidationError`, a UTF-16 subject's bail answered by the UTF-16 interpreter, and a poll
+  the interrupt handler stops failing as `RegExpTimeout`. Removing the `validateCaptures` test,
+  or sending a UTF-16 bail to the Latin-1 path, each makes it fail (restored after).
+- **A duplicated constant** (`a9d7393`): R1 added `REGISTERS_INLINE` (32) for the `Matcher`
+  while `regexp_exec` kept its own literal 32 for the same rule in two places; it now imports
+  the constant. `Matcher.make` lost a dead first store. No code change (the budget below gives
+  the same counts as `ce23b53` on seven benchmarks and 72K fewer on Crypto).
+
+**Generators** (scratchpad, not kept). One draws patterns from a grammar (groups, named groups,
+lookarounds, back references, quantifiers and lazy forms, anchors, classes, Latin-1 and wide
+atoms, surrogates, 13 to 40 optional groups for more than 32 registers, whole literals) with
+flags from `gimsyd` and `u`, on narrow, wide and long (up to 400 repeats) subjects, and applies
+exec loops with global and sticky `lastIndex`, test, replace with `$` patterns and with a
+function, `replaceAll`, split with limits, match, `matchAll`, search, upper-cased subjects for
+case folding, and literal regexps in loops, printing `RegExp.$1`, `$2`, `lastMatch`, the
+contexts and `input` after each: 1,500 programs (about 75,000 cases). The other runs whole-literal
+programs (the `Matcher`'s literal paths, now reached from `optimizedReplace`, the callback
+replace, match and split too) through every caller on Latin-1 and UTF-16 subjects with
+`$`-patterns and the statics: 600 programs. Against `de946cf`, R1's engine agrees on every
+program but two, where the reference throws the `InternalError` of the `{0}` trap R0 fixed and
+R1 gives node's answer. Against node 22, the second generator agrees everywhere; the first
+differs on 88 programs, every difference in the legacy statics after `split` (node's split
+runs its own sticky copy), the same in the reference engine, and one program that times out in
+both engines (catastrophic backtracking node survives). The verified head gives byte-identical
+output to `ce23b53` on all 600 literal programs and the first 300 of the others.
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings (the engine's first two runs were OOM-killed beside other builds and were run again with both slots held) |
+| `js_regexp_native_tests` | 6 passed (5 before, plus the new one) |
+| `regexp_validate_tests`, `regexp_exec_tests`, `js_regexp_intrinsics_tests`, `js_regexp_compile_tests`, `regexp_compile_tests` | 12, 17, 12, 5, 3 passed |
+| `scripts/check.py --skip-bench`, release engine `a9d7393` | all checks passed |
+| `silk test --timeout 900` in `jit` | 124 passed, 0 failed |
+| `baseline_scripts.py` | 57 scripts at every threshold and both stress modes: all agree |
+| `regexp_scripts.py`, `regexp_corpus.py` | 7 scripts and 107,060 lines, both configurations: all agree |
+| differential, all eight configurations, `--count 500 --timeout 60`, seeds 91001 to 91500 | 500 agree, 0 mismatch; register backend 1,124 functions in `opt` |
+| `verify_regexp_intrinsics.py` (pinned QuickJS `7d1c13c`, fetched here) | PASS: 37 semantic cases, 11 allocation sweeps, zero ledgers |
+| `verify_regexp.py`, `verify_regexp_values.py` | 1,366 disagreements (1,320 metadata, 0 VM, 46 end-to-end) and 84,384 of 109,839, the counts R1 records (decision 9) |
+| after merging the branch (F3, the known-read fix and their verifications, `69220dd`), at `3a883ba`, rebuilt: `silk check` in the four packages, `js_regexp_native_tests`, `silk test` in `jit`, `baseline_scripts.py`, differential 500 over the eight configurations (seeds 92001 to 92500) | pass, no warnings; 6 passed; 129 passed; 59 scripts agree; 500 agree, 0 mismatch (register backend 1,000 functions in `opt`). The merge changed no regexp file, so the budget and G3 below stand |
+| after merging F2 (`f289487`, engine files outside the regexp code), at `3780159`, rebuilt: `silk check` in the four packages, `silk test` in `jit`, `baseline_scripts.py`, differential 500 over the eight configurations (seeds 93001 to 93500) | pass, no warnings; 129 passed; 60 scripts agree; 500 agree, 0 mismatch (register backend 1,094 functions in `opt`). The budget and G3 below were measured before F2 and F3 came in |
+| after merging increment 5b (`ca9b920`, JIT files only), at `1dea055`, rebuilt: `silk check` in the four packages, `silk test` in `jit`, `baseline_scripts.py`, differential 500 over the eight configurations (seeds 94001 to 94500) | pass, no warnings; 130 passed; 77 scripts agree; 500 agree, 0 mismatch (register backend 3,311 functions in `opt`) |
+| Test262 RegExp subset | not run: the native runner has no build entry in the package and needs its own manifest; no matching code changed in this verification |
+
+**The headline numbers reproduce.** Interpreter budget (`v8bench.py --instructions`, both build
+slots held, 23:38 UTC), against `de946cf`, R1's engine `ce23b53` / the verified head `a9d7393`:
+Richards -0.19% / -0.19%, DeltaBlue -3.06% / -3.06%, Crypto +0.14% / +0.14%, RayTrace -0.36% /
+-0.36%, EarleyBoyer +0.32% / +0.32%, RegExp +0.28% / +0.28%, Splay +0.37% / +0.37%,
+NavierStokes +0.18% / +0.18%; worst Splay +0.37%, as reported. G3 (callgrind, the M0 method,
+both slots held, 23:41 to 00:02 UTC), the shell `a9d7393` against `sjs-m0-025179d` measured
+in the same session:
+
+| benchmark | M0 | a9d7393 | / M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,763,213,031 | 1,635,872,709 | -7.22% |
+| deltablue | 6,684,637,636 | 5,451,519,108 | -18.45% |
+| crypto | 25,246,850,406 | 14,133,250,678 | -44.02% |
+| raytrace | 21,060,704,115 | 20,882,396,844 | -0.85% |
+| earley-boyer | 19,330,370,592 | 19,401,303,487 | +0.37% |
+| regexp | 15,905,802,980 | 15,697,678,062 | -1.31% |
+| splay | 1,773,529,010 | 1,773,757,532 | +0.01% |
+| navier-stokes | 14,016,975,226 | 14,017,485,961 | +0.00% |
+
+All eight print `done`. M0's RegExp reads 15,905.8M here against the 15,584.1M M0 recorded (the
+path effect of plan section 2); against the recorded count the head is +0.73%, as R1 reports.
+Every benchmark is within 5% of M0 either way. Crypto reads 14,133M against R1's 13,940M after
+M4: the optimizer's compile decisions vary between runs, as M5a notes for Crypto; not traced.
+
+Left open: a `Matcher` keeps running a width's code after that width is refused, for the rest of
+its call (correct, and bounded now); dropping it at the refusal would need `find` to take the
+`Matcher` mutably in every caller, which is R3's to weigh with a host.

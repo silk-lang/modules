@@ -122,4 +122,24 @@ does not apply.
 
 ## Verification
 
-To follow, from a separate session (tests from t116).
+A separate session checked `6e2213e2` and found one bug. The bytecode walk treated `throw`
+as dropping the stack, so a tainted value on top went unread although the catch reads it. In
+`throw a * b + o.x`, with `o.x` a double -0, the exit at the add left the sum on the stack, and
+the optimized code threw +0 where the interpreter throws -0. Fixed in the commit after it:
+`throw` reads its operand as `return` does (`throw_error` pops nothing), and t113 has the case.
+
+Its other probes agreed with the interpreter and with `--jit-no-zero` at thresholds 1, 5, 20
+and 60 and in both stress modes:
+- exits into a return or a division, `Object.is`, `Math` functions, stores and literals, string
+  conversion, compares, `typeof`, switches and the logical operators;
+- `arguments`, closures, try/catch and try/finally, compound stores, generators and for-in;
+- sums carried around a back edge.
+
+It also reviewed the shuffles of `shuffleOf`, the exit slot layout, the lowering of both
+single-test kinds and the range proof behind `zero.only`, and found nothing else. It added
+`tests/baseline/t116.js` (62 kernels, 38 single-test products under `--jit-dump`), commit
+`a367aafb`.
+
+After the fix (shell zf1, on `a367aafb`): `silk test` 155 passed; 95 baseline scripts agree in
+all five modes; the int, number, conversion, throw and catch flavours x 500 (seed 93001):
+500 agree; `gen_ranges` 300 programs (seed 45001): 0 failed; am3 76.2.

@@ -40,55 +40,88 @@ not started.
 | Check | Result |
 | --- | --- |
 | `silk check` in `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
-| `silk test --timeout 900` in `jit` | 140 passed, 0 failed |
-| `baseline_scripts.py`, release shell | 57 scripts, all agree |
+| `silk test --timeout 900` in `jit` | 152 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 87 scripts, all agree |
 | `regexp_scripts.py` | 7 scripts in the four configurations: all agree |
 | `regexp_corpus.py` | 107,060 lines in the four configurations (with `--jit-regexp-check`): all agree, no trap |
-| corpus refusals (`--jit-regexp=1 --jit-stats`, one process) | 4,059 compiled; refused: `literal` 248, `size` 12, `table-full` 9; no `unsupported-*` or `wide-unicode`; 4,637 execs bailed |
-| differential | DIFF |
+| corpus refusals (`--jit-regexp=1 --jit-stats`, one process) | 4,059 to 4,061 compiled; refused: `literal` 248, `size` 12, `table-full` 8 to 10 (which programs fill the host's table varies); no `unsupported-*` or `wide-unicode`; 4,641 execs bailed |
+| differential | R5b as first built (on R5a before the follow-up): 1,500 programs in `plain`, `observed`, `opt`, `regexp`, `regexp-check`, `regexp-off`, `node`, 500 of the `jit` set (`plain`, `baseline`, `baseline-eager`, `opt-eager`, `opt-stress`, `opt-reconcile`) and 200 of the `regexps` flavour (`--hot 30 --no-minimize`): 0 regexp mismatches, two reported (below); the final shell: 300 main, 300 `jit` and 200 `regexps`: 0 mismatches, 9, 0 and 9 reference-only, and seed 70159's timeout |
 | interpreter budget | not run: R5b changes no engine path |
-| G3 against M0 | every benchmark within 5%; RegExp -0.74% (below) |
+| G3 against M0 | every benchmark within 5%; RegExp -3.08% (below) |
+
+Two programs were reported against the first R5b shell. Seed 1244 of the main set is a timeout:
+the four configurations that match in the interpreter reach 60 seconds, the others print node's
+output. Seed 90233 of the `jit` set crashes under `--jit-opt-stress=3` (SIGSEGV) and uses no
+regexp; it crashes the same way with every shell of this lane built on the branch before
+`69220dd` (R3, R4, R5a and R5b as first built) and with none merged with it or later (R3, R4,
+R5a and R5b on the branch), so it is the optimizer's, fixed on the branch before R3 landed.
+Seed 70159 of the `regexps` flavour is the timeout R4's note describes.
 
 Every program of the corpus compiles for both widths except the permanent and host refusals:
-`size` (design section 4.1: bytecode past 64 KiB, the `\p{RGI_Emoji}`-like properties under v, now
+`size` (design section 4.1, at R3's limit of 64 KiB, raised from the design's 16 KiB in R3: bytecode past it, the `\p{RGI_Emoji}`-like properties under v, now
 also for UTF-16 subjects, 12), `literal` (R3's decision: whole literals keep the engine's
 literal search, 248) and `table-full` (the host's 4,096 entries filled by one process holding
 the whole corpus, 9). Bails are execs a case-insensitive step answered in the interpreter for
-a unit above 255 (design 4.7): 4,637 against R5a's 809, as the u and ui programs now compile
+a unit above 255 (design 4.7): 4,641 against R5a's 809, as the u and ui programs now compile
 for UTF-16 subjects and meet such units.
 
 ## Numbers
 
 **Kernel instructions** (callgrind, whole process, `--jit-opt --jit-stats --jit-dump`, columns
-as in R3's and R4's notes; millions). From the shell with R1 and R2 to R5b:
+as in R3's and R4's notes; millions). From the shell with R1 and R2 to R5b on the R5a follow-up:
 
 | kernel | total before R3 | total R5b | matcher before R3 | matcher R5b | code:regexp R5b | js_regexp_matcher R5b | js_regexp_native R5b |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `regexp-exec-short` | 3,460.3 | 3,368.5 | 769.0 | 103.6 | 290.1 | 210.3 | 70.4 |
-| `regexp-replace-global` | 2,671.7 | 1,810.7 | 1,984.0 | 0.0 | 787.5 | 327.2 | 7.0 |
-| `regexp-scan-long` | 983.5 | 783.8 | 390.4 | 6.7 | 158.1 | 18.6 | 6.2 |
-| `regexp-backtrack` | 6,493.2 | 4,685.6 | 4,914.4 | 46.4 | 2,837.7 | 143.0 | 70.4 |
-| `regexp-split-match` | 2,730.7 | 2,528.8 | 710.7 | 0.1 | 234.7 | 259.1 | 14.1 |
+| `regexp-exec-short` | 3,460.3 | 3,360.2 | 769.0 | 103.6 | 281.7 | 210.3 | 70.4 |
+| `regexp-replace-global` | 2,671.7 | 1,808.6 | 1,984.0 | 0.0 | 787.5 | 327.2 | 7.0 |
+| `regexp-scan-long` | 983.5 | 781.8 | 390.4 | 6.7 | 156.4 | 18.6 | 6.2 |
+| `regexp-backtrack` | 6,493.2 | 4,685.4 | 4,914.4 | 46.4 | 2,837.4 | 143.0 | 70.4 |
+| `regexp-split-match` | 2,730.7 | 2,536.6 | 710.7 | 0.1 | 234.7 | 259.1 | 14.1 |
 
 The matcher column left is `regexp_validate.validateMatch`, the check of every match result
 (R4's note); no match of the kernels runs in the interpreter.
 
-**G3** (as in R3's and R4's notes, M0 measured here):
+**G3** (as in R3's and R4's notes, M0 measured here; R5b on the R5a follow-up and verification, `f25c6e0`):
 
-| benchmark | M0 (`025179d`) | R5b | against M0 |
+| benchmark | M0 (`025179d`) | R5b on `f25c6e0` | against M0 |
 | --- | ---: | ---: | ---: |
-| richards | 1,763,212,466 | 1,636,211,168 | -7.20% |
-| deltablue | 6,684,639,549 | 5,451,454,167 | -18.45% |
-| crypto | 25,081,521,822 | 13,932,782,562 | -44.45% |
-| raytrace | 21,060,710,464 | 20,883,286,945 | -0.84% |
-| earley-boyer | 19,330,370,898 | 19,406,134,987 | +0.39% |
-| regexp | 15,583,885,735 | 15,468,437,737 | -0.74% |
-| splay | 1,773,529,495 | 1,773,823,584 | +0.02% |
-| navier-stokes | 14,016,975,112 | 14,017,572,060 | +0.004% |
+| richards | 1,763,212,466 | 1,306,823,041 | -25.88% |
+| deltablue | 6,684,639,549 | 4,985,447,345 | -25.42% |
+| crypto | 25,081,521,822 | 12,790,830,891 | -49.00% |
+| raytrace | 21,060,710,464 | 21,553,255,001 | +2.34% |
+| earley-boyer | 19,330,370,898 | 20,233,829,445 | +4.67% |
+| regexp | 15,583,885,735 | 15,104,261,816 | -3.08% |
+| splay | 1,773,529,495 | 1,809,116,020 | +2.01% |
+| navier-stokes | 14,016,975,112 | 14,017,840,525 | +0.01% |
 
-All eight print `done`; RegExp is R5a's count within 20,000 instructions.
+All eight print `done`; RegExp is the R5a follow-up's count within 20,000 instructions (R5b compiles no program of the benchmark that R5a did not).
 
-TIMES
+**Times** (`jit_kernels.py --rounds 15`, `taskset -c 1`, both build slots held, nothing else
+running; this machine, with R0's engine and shell of `88d5d7d` rebuilt here, since this machine
+runs these kernels about 15% slower than the one R0's table came from). Median [quartiles] of
+15 processes, ms per `kernel()` call; the R5b engine and shell are this note's final build.
+Raw samples: [`kernels-r0-here.json`](kernels-r0-here.json), [`kernels-r5b.json`](kernels-r5b.json),
+[`kernels-exec-short-repeats.json`](kernels-exec-short-repeats.json).
+
+| kernel | R0 interpreter | R0 opt | R5b interpreter | R5b opt | node 22 | opt R5b against R0 | R5b opt / node 22 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `regexp-exec-short` | 337.7 [326.7, 372.1] | 334.3 [328.9, 367.7] | 353.2 [330.7, 369.2] | 378.1 [348.2, 409.2] | 90.7 [88.0, 99.5] | see below | 4.17x |
+| `regexp-replace-global` | 295.2 [280.1, 301.0] | 307.0 [290.8, 324.4] | 297.8 [285.7, 332.5] | 240.7 [222.4, 250.7] | 247.9 [243.9, 256.3] | -21.6% | 0.97x |
+| `regexp-scan-long` | 74.5 [72.0, 87.9] | 77.2 [75.9, 81.8] | 67.5 [66.8, 73.1] | 60.5 [59.6, 64.7] | 44.8 [43.9, 47.1] | -21.7% | 1.35x |
+| `regexp-backtrack` | 514.2 [491.4, 556.5] | 524.6 [518.0, 551.1] | 541.1 [529.4, 566.0] | 496.4 [479.0, 514.9] | 147.3 [143.4, 151.2] | -5.4% | 3.37x |
+| `regexp-split-match` | 298.3 [286.5, 310.7] | 287.4 [274.9, 298.9] | 281.3 [266.9, 322.9] | 259.7 [255.7, 274.2] | 76.4 [75.8, 81.1] | -9.6% | 3.40x |
+
+`regexp-replace-global` now runs at node 22's speed (R0: 1.32x the lower V8 in R0's table).
+`regexp-exec-short`'s first session read R5b's opt 13% slower than R0's, though its
+instructions are 3% fewer (3,360M against 3,460M before R3). Two more sessions each, alternating
+the shells, read R0 359.4 and 340.9 and R5b 358.6 and 340.3; over all 45 processes the medians
+are R0 344.0 [329.5, 365.7] and R5b 353.2 [338.0, 386.8] with the opt shell, and 337.7 and
+349.3 with the interpreter, whose regexp path R5b does not change. The difference is this
+machine's noise: on this kernel native matching saves about 665M of the interpreter's matcher
+but the calls into it (R1's `Matcher`, 210M, and the lookup, 70M) and `validateMatch` (104M)
+take most of it back, so its time stays the interpreter's. The design gives the calls to R6
+(direct calls into the natives) and the result's construction to R7, whose target is this
+kernel; neither is started here.
 
 ## Decisions
 

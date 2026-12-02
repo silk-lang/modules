@@ -641,6 +641,12 @@ Checks on this commit:
 | splay | 1,810,591,080 | 1,814,514,847 | +0.22% |
 | navier-stokes | 14,052,886,093 | 14,055,885,939 | +0.02% |
 
+Merged with lane B's -0 pass (`d85fdfb`; the `am3` golden regenerated on the merge, still 8
+spills and 160 homes), shell rebuilt, the light check again: `silk check` clean in the four
+packages, 156 tests passed, 96 scripts agree at the three thresholds and both stress modes, the
+eight `x20` runs print `done`, and the differential on the eight configurations, 500, seeds
+12,001 to 12,500, agrees.
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

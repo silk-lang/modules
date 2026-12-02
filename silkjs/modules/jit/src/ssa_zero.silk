@@ -1,0 +1,399 @@
+//! Products whose sign of zero nothing reads (step 1 design 5.9, am3 item 2). A `mul.i32`
+//! tests for a -0 result, which no i32 can hold, and leaves when it finds one. Where nothing
+//! that follows can tell -0 from 0, the product can be +0 instead and the test can go: the
+//! instruction keeps only its overflow test (`MUL_OVERFLOW_ONLY`), or no exit at all when
+//! ssa_range already proved it cannot overflow (`MUL_ZERO_ONLY` becomes `I32_PROVEN`).
+//!
+//! A product without the test is *tainted*: it may be +0 where the interpreter would hold -0.
+//! The taint follows the arithmetic: `a + b` is -0 only when both are, `a - b` only when `a`
+//! is (or `a` is -0 and `b` is the tainted +0), and a product of a tainted operand is tainted.
+//! Every other i32 value is an Int, never -0. Uses that cannot tell the two zeros apart end the
+//! taint: the bitwise operators and shifts, comparisons, `imul.i32`, and an index (`get.elem`,
+//! `put.elem`, `check.index`). Any other use reads the sign (a box, a conversion to a double,
+//! a call argument), and so does an exit that hands a tainted value to the interpreter as a
+//! local or a parameter (a debugger can show both). On the operand stack of a guard's exit, a
+//! tainted value is followed through the bytecode from the exit's pc (`reads`). The interpreter
+//! sees the stack only through the operations that pop it, so the exit is fine when those end
+//! the taint before anything else reads it. The candidates whose taint something reads keep
+//! their test, and the rest is worked out again until nothing changes.
+//!
+//! Runs on the uncounted form, after ssa_range and ssa_counted.
+import silk.collections.list { List }
+import silk.core.ownership { Copy }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.i64
+import silk.num.u8
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silkjs.js_opcode_data as op
+import ssa { Function, Op, SlotMode, NONE, I32_PROVEN, MUL_ZERO_ONLY, MUL_OVERFLOW_ONLY, edgeCount, readsK }
+import ssa_verify { readsA, readsB }
+import ssa_repr { guardExit }
+import ssa_translate { FunctionInput, byteAt, sizeAt, targetOf, isBranch, isGoto, isReturn, isThrow, shuffleOf }
+
+/// At most this many products are candidates, one bit each.
+const CANDIDATES: usize = 64
+/// The bytecode instructions one exit's walk may step through before it gives up.
+const STEPS: u32 = 256
+
+/// Drops the -0 test of every product whose sign of zero nothing reads; whether any changed.
+pub effect fn truncate(f: &mut Function, input: &FunctionInput) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut products = List<u32>.make()
+  let mut bitOf = List<u64>.make()
+  run bitOf.appendRepeated(0, f.insts.length())
+  let mut i: usize = 0
+  while i < f.insts.length() && products.length() < CANDIDATES {
+    let inst = f.insts.get(i)
+    if inst.op == Op.Mul && inst.exit != NONE && (inst.k == 0 || inst.k == MUL_ZERO_ONLY) {
+      bitOf.set(i, u64.shiftLeft(1, usize.toU64(products.length())))
+      run products.append(usize.toU32(i))
+    }
+    i = i + 1
+  }
+  if products.length() == 0 { return false }
+  let mut untested: u64 = u64.MAX
+  if products.length() < 64 { untested = u64.shiftLeft(1, usize.toU64(products.length())) - 1 }
+  let walkable = run plainCode(input)
+  let mut origins = List<u64>.make()
+  run origins.appendRepeated(0, u32.toUsize(f.valueCount()))
+  while untested != 0 {
+    run spread(&f, &bitOf, untested, &mut origins)
+    let read = run readers(&f, input, &origins, walkable)
+    if u64.bitAnd(untested, read) == 0 { break }
+    untested = u64.bitAnd(untested, u64.bitNot(read))
+  }
+  if untested == 0 { return false }
+  let mut p: usize = 0
+  while p < products.length() {
+    let at = u32.toUsize(products.get(p))
+    if u64.bitAnd(untested, bitOf.get(at)) != 0 {
+      let mut inst = f.insts.get(at)
+      if inst.k == MUL_ZERO_ONLY { inst.k = I32_PROVEN inst.exit = NONE } else { inst.k = MUL_OVERFLOW_ONLY }
+      f.insts.set(at, inst)
+    }
+    p = p + 1
+  }
+  return true
+}
+
+// ---- the taint in the SSA ----
+
+/// The products (bits of `untested`) each value may be the tainted +0 of, to a fixed point
+/// over the loops' edges.
+effect fn spread(f: &Function, bitOf: &List<u64>, untested: u64, origins: &mut List<u64>) -> () ! OutOfMemoryError ? &mut Allocator {
+  let mut v: usize = 0
+  while v < origins.length() { origins.set(v, 0) v = v + 1 }
+  let mut changed = true
+  while changed {
+    changed = false
+    let mut i: usize = 0
+    while i < f.insts.length() {
+      let inst = f.insts.get(i)
+      if inst.result != NONE && u32.toUsize(inst.result) < origins.length() {
+        let mut o: u64 = 0
+        if inst.op == Op.Mul { o = originOf(&origins, inst.a) | originOf(&origins, inst.b) | u64.bitAnd(bitOf.get(i), untested) }
+        else if inst.op == Op.Add {
+          let a = originOf(&origins, inst.a) let b = originOf(&origins, inst.b)
+          if a != 0 && b != 0 { o = a | b }
+        } else if inst.op == Op.Sub {
+          let a = originOf(&origins, inst.a)
+          if a != 0 { o = a | originOf(&origins, inst.b) }
+        }
+        if raise(&mut origins, inst.result, o) { changed = true }
+      }
+      if inst.edge != NONE {
+        let mut e: u32 = 0
+        while e < edgeCount(inst.op) {
+          let edge = f.edge(inst.edge + e)
+          let target = f.blocks.get(u32.toUsize(edge.target))
+          let mut j: u32 = 0
+          while j < edge.argCount {
+            let arg = f.edgeArgs.get(u32.toUsize(edge.firstArg + j))
+            let o = originOf(&origins, arg)
+            if raise(&mut origins, f.paramAt(target, j), o) { changed = true }
+            j = j + 1
+          }
+          e = e + 1
+        }
+      }
+      i = i + 1
+    }
+  }
+}
+fn originOf(origins: &List<u64>, v: u32) -> u64 {
+  if v == NONE || u32.toUsize(v) >= origins.length() { return 0 }
+  return origins.get(u32.toUsize(v))
+}
+/// Adds `o` to value v's origins; whether that changed them.
+fn raise(origins: &mut List<u64>, v: u32, o: u64) -> bool {
+  if o == 0 || u32.toUsize(v) >= origins.length() { return false }
+  let old = origins.get(u32.toUsize(v))
+  if u64.bitOr(old, o) == old { return false }
+  origins.set(u32.toUsize(v), u64.bitOr(old, o))
+  return true
+}
+
+/// Whether operand a or b of `op` carries the taint on (the arithmetic) or ends it.
+fn tolerates(op: Op) -> bool {
+  return op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.BitAnd || op == Op.BitOr || op == Op.BitXor
+    || op == Op.Shl || op == Op.Sar || op == Op.Shr || op == Op.BitNot || op == Op.Imul || op == Op.Cmp
+}
+
+/// The products whose taint something reads: an instruction's operand, or an exit slot.
+effect fn readers(f: &Function, input: &FunctionInput, origins: &List<u64>, walkable: bool) -> u64 ! OutOfMemoryError ? &mut Allocator {
+  let mut read: u64 = 0
+  // Per exit: 1 when only guards name it, 2 when anything else does too.
+  let mut kinds = List<u8>.make()
+  run kinds.appendRepeated(0, f.exits.length())
+  let mut i: usize = 0
+  while i < f.insts.length() {
+    let inst = f.insts.get(i)
+    i = i + 1
+    if inst.op == Op.Removed { continue }
+    // An index reads no sign: get.elem's b, check.index's b, put.elem's k.
+    let index = inst.op == Op.GetElem || inst.op == Op.GetElemF64 || inst.op == Op.CheckIndex
+    if readsA(inst.op) && !tolerates(inst.op) { read = read | originOf(&origins, inst.a) }
+    if readsB(inst.op) && !tolerates(inst.op) && !index { read = read | originOf(&origins, inst.b) }
+    if readsK(inst.op) && inst.op != Op.PutElem && inst.op != Op.PutElemF64 { read = read | originOf(&origins, i32.wrappingToU32(inst.k)) }
+    if inst.exit != NONE {
+      let e = u32.toUsize(inst.exit)
+      if !guardExit(inst) { kinds.set(e, 2) } else if kinds.get(e) == 0 { kinds.set(e, 1) }
+    }
+  }
+  let mut x: usize = 0
+  while x < kinds.length() {
+    let kind = kinds.get(x)
+    x = x + 1
+    if kind == 0 { continue }
+    let exit = f.exits.get(x - 1)
+    let stackStart = f.localCount
+    let stackEnd = f.localCount + exit.stackDepth
+    let visible = f.exitSlots(exit) + exit.inner
+    let walk = walkable && kind == 1 && exit.frames == 0
+    let mut stacked: u64 = 0
+    let mut s: u32 = 0
+    while s < visible {
+      let o = originOf(&origins, f.slot(exit, s).value)
+      if o != 0 {
+        if walk && s >= stackStart && s < stackEnd { stacked = stacked | o } else { read = read | o }
+      }
+      s = s + 1
+    }
+    if stacked == 0 { continue }
+    let mut cells = List<Cell>.make()
+    s = stackStart
+    while s < stackEnd {
+      let slot = f.slot(exit, s)
+      run cells.append(Cell { origin: originOf(&origins, slot.value), never: intLike(slot.mode) })
+      s = s + 1
+    }
+    if run reads(input, exit.pc, &cells) { read = read | stacked }
+  }
+  return read
+}
+/// Whether a slot of this mode holds a value that is not -0 (an Int, a boolean, an object,
+/// a constant tag).
+fn intLike(mode: SlotMode) -> bool {
+  return mode == SlotMode.Int || mode == SlotMode.Bool || mode == SlotMode.Ref || mode == SlotMode.OptRef || mode == SlotMode.Imm
+}
+
+// ---- the taint in the bytecode ----
+
+/// An operand on the interpreter's stack: the products it may be the tainted +0 of, and
+/// whether it is known not to be -0 otherwise.
+struct Cell { origin: u64, never: bool }
+impl Copy for Cell {}
+fn clean(never: bool) -> Cell { return Cell { origin: 0, never: never } }
+/// A path of the walk not yet taken: its pc and its stack, `pool[first .. first + depth]`.
+struct Path { pc: usize, first: usize, depth: usize }
+impl Copy for Path {}
+
+/// Whether the code has no exception handlers or finally blocks: an exception would keep
+/// operands below a catch offset, which the walk does not follow.
+effect fn plainCode(input: &FunctionInput) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let length = input.code.length()
+  let mut pc: usize = 0
+  while pc < length {
+    let opcode = byteAt(input, pc)
+    let size = sizeAt(input, pc)
+    if size == 0 || pc + size > length { return false }
+    if opcode == op.OP_catch || opcode == op.OP_gosub || opcode == op.OP_ret || opcode == op.OP_nip_catch { return false }
+    pc = pc + size
+  }
+  return true
+}
+
+/// Whether the interpreter, resumed at `pc` with the operand stack `start` (bottom first), may
+/// read the sign of zero of a tainted operand: every path is followed until no operand on the
+/// stack is tainted. Locals and parameters never take one (an exit or a store that would give
+/// them one reads it); an opcode this does not know reads every tainted operand.
+effect fn reads(input: &FunctionInput, pc: u32, start: &List<Cell>) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let length = input.code.length()
+  let mut pool = List<Cell>.make()
+  run pool.appendSlice(start.asSlice())
+  let mut paths = List<Path>.make()
+  run paths.append(Path { pc: u32.toUsize(pc), first: 0, depth: start.length() })
+  let mut steps: u32 = 0
+  while paths.length() > 0 {
+    let path = paths.pop().unwrapOr(Path { pc: 0, first: 0, depth: 0 })
+    let mut stack = List<Cell>.make()
+    let mut c: usize = 0
+    while c < path.depth { run stack.append(pool.get(path.first + c)) c = c + 1 }
+    let mut at = path.pc
+    while tainted(&stack) {
+      steps = steps + 1
+      if steps > STEPS || at >= length { return true }
+      let opcode = byteAt(input, at)
+      let size = sizeAt(input, at)
+      if size == 0 || at + size > length { return true }
+      let next = at + size
+      let depth = stack.length()
+      if opcode == op.OP_push_i32 || opcode == op.OP_push_i8 || opcode == op.OP_push_i16 || opcode == op.OP_push_0 || opcode == op.OP_push_1 {
+        run stack.append(clean(true))
+      } else if opcode == op.OP_drop {
+        if depth < 1 { return true }
+        drop stack.pop()
+      } else if opcode == op.OP_dup {
+        if depth < 1 { return true }
+        let top = stack.get(depth - 1)
+        run stack.append(top)
+      } else if opcode == op.OP_nip {
+        if depth < 2 { return true }
+        let top = stack.get(depth - 1)
+        stack.set(depth - 2, top) drop stack.pop()
+      } else if opcode == op.OP_swap {
+        if depth < 2 { return true }
+        let top = stack.get(depth - 1) let below = stack.get(depth - 2)
+        stack.set(depth - 1, below) stack.set(depth - 2, top)
+      } else if shuffleOf(opcode).length != 0 {
+        let shape = shuffleOf(opcode)
+        let window = u8.toUsize(shape[0] - 48)
+        if depth < window { return true }
+        let mut moved = List<Cell>.make()
+        let mut k: usize = 1
+        while k < shape.length { run moved.append(stack.get(depth - window + u8.toUsize(shape[k] - 48))) k = k + 1 }
+        stack.truncate(depth - window)
+        run stack.appendSlice(moved.asSlice())
+      } else if opcode == op.OP_add || opcode == op.OP_sub || opcode == op.OP_mul {
+        if depth < 2 { return true }
+        let x = stack.get(depth - 2) let y = stack.get(depth - 1)
+        drop stack.pop()
+        stack.set(depth - 2, arith(opcode, x, y))
+      } else if opcode == op.OP_add_imm || opcode == op.OP_inc || opcode == op.OP_dec {
+        // x + k for an Int k: -0 + k is k, as 0 + k is.
+        if depth < 1 { return true }
+        stack.set(depth - 1, clean(true))
+      } else if opcode == op.OP_post_inc || opcode == op.OP_post_dec {
+        // The old value stays below the new one.
+        if depth < 1 { return true }
+        run stack.append(clean(true))
+      } else if opcode == op.OP_neg || opcode == op.OP_plus {
+        if depth < 1 { return true }
+        let x = stack.get(depth - 1)
+        stack.set(depth - 1, Cell { origin: x.origin, never: false })
+      } else if signless(opcode) {
+        let info = op.opcodeInfo(opcode, true)
+        let pops = u8.toUsize(info.pops)
+        if depth < pops { return true }
+        stack.truncate(depth - pops)
+        let mut k: u8 = 0
+        while k < info.pushes { run stack.append(clean(true)) k = k + 1 }
+      } else if opcode == op.OP_get_array_el {
+        // The index's key is "0" for both zeros; the object must not be tainted.
+        if depth < 2 { return true }
+        if stack.get(depth - 2).origin != 0 { return true }
+        drop stack.pop()
+        stack.set(depth - 2, clean(false))
+      } else if opcode == op.OP_put_array_el {
+        if depth < 3 { return true }
+        if stack.get(depth - 3).origin != 0 || stack.get(depth - 1).origin != 0 { return true }
+        stack.truncate(depth - 3)
+      } else if isBranch(opcode) && !keeps(opcode) {
+        // ToBoolean and the nullish tests give the same for both zeros.
+        if depth < 1 { return true }
+        drop stack.pop()
+        let target = targetOf(input, at)
+        if target < 0 || target >= usize.toI64(length) { return true }
+        let first = pool.length()
+        run pool.appendSlice(stack.asSlice())
+        run paths.append(Path { pc: i64.toUsize(target), first: first, depth: stack.length() })
+      } else if isGoto(opcode) {
+        let target = targetOf(input, at)
+        if target < 0 || target >= usize.toI64(length) { return true }
+        at = i64.toUsize(target)
+        continue
+      } else if isReturn(opcode) {
+        return opcode == op.OP_return && (depth < 1 || stack.get(depth - 1).origin != 0)
+      } else if isThrow(opcode) {
+        // `throw` hands its operand to a catch, which reads it; `throw_error` pops nothing.
+        // No handler in this code: the rest of the stack goes with the frame.
+        if opcode == op.OP_throw && (depth < 1 || stack.get(depth - 1).origin != 0) { return true }
+        stack.clear()
+      } else {
+        let info = op.opcodeInfo(opcode, true)
+        if !stepsPlainly(opcode, info.format) { return true }
+        let pops = u8.toUsize(info.pops)
+        if depth < pops { return true }
+        let mut k: usize = depth - pops
+        while k < depth { if stack.get(k).origin != 0 { return true } k = k + 1 }
+        stack.truncate(depth - pops)
+        let mut n: u8 = 0
+        while n < info.pushes { run stack.append(clean(false)) n = n + 1 }
+      }
+      at = next
+    }
+  }
+  return false
+}
+
+fn tainted(stack: &List<Cell>) -> bool {
+  let mut k: usize = 0
+  while k < stack.length() { if stack.get(k).origin != 0 { return true } k = k + 1 }
+  return false
+}
+
+/// `x + y`, `x - y` or `x * y` of two operands.
+fn arith(opcode: u8, x: Cell, y: Cell) -> Cell {
+  if opcode == op.OP_add {
+    // -0 only when both are.
+    if x.origin != 0 && y.origin != 0 { return Cell { origin: x.origin | y.origin, never: false } }
+    if x.origin != 0 { if y.never { return clean(true) } return Cell { origin: x.origin, never: false } }
+    if y.origin != 0 { if x.never { return clean(true) } return Cell { origin: y.origin, never: false } }
+    return clean(x.never || y.never)
+  }
+  if opcode == op.OP_sub {
+    // -0 only when x is -0 and y is +0.
+    if x.origin != 0 { return Cell { origin: x.origin | y.origin, never: false } }
+    if y.origin != 0 { if x.never { return clean(true) } return Cell { origin: y.origin, never: false } }
+    return clean(x.never)
+  }
+  return Cell { origin: x.origin | y.origin, never: false }
+}
+
+/// The opcodes whose results are the same for -0 and +0 operands and are never -0: the
+/// bitwise operators and shifts, the comparisons and the type tests.
+fn signless(opcode: u8) -> bool {
+  return opcode == op.OP_and || opcode == op.OP_or || opcode == op.OP_xor || opcode == op.OP_shl || opcode == op.OP_sar
+    || opcode == op.OP_shr || opcode == op.OP_not || opcode == op.OP_shl_imm || opcode == op.OP_sar_imm
+    || opcode == op.OP_and_imm || opcode == op.OP_or_imm || opcode == op.OP_lnot || opcode == op.OP_typeof
+    || opcode == op.OP_lt || opcode == op.OP_lte || opcode == op.OP_gt || opcode == op.OP_gte
+    || opcode == op.OP_eq || opcode == op.OP_neq || opcode == op.OP_strict_eq || opcode == op.OP_strict_neq
+    || opcode == op.OP_strict_eq_imm8 || opcode == op.OP_strict_neq_imm8
+    || opcode == op.OP_is_undefined || opcode == op.OP_is_null || opcode == op.OP_is_undefined_or_null
+    || opcode == op.OP_typeof_is_undefined || opcode == op.OP_typeof_is_function || opcode == op.OP_typeof_is
+}
+/// The branches that leave their operand on the stack on one edge.
+fn keeps(opcode: u8) -> bool { return opcode == op.OP_if_true_keep8 || opcode == op.OP_if_false_keep8 || opcode == op.OP_if_not_nullish_keep8 }
+/// Whether an opcode the walk does not know pops exactly its table's operands, pushes its
+/// table's results and goes on at the next instruction: no jump in its operands, no operand
+/// count of its own, and none of the opcodes that reach below what they pop.
+fn stepsPlainly(opcode: u8, format: u8) -> bool {
+  if format == op.OP_FMT_label8 || format == op.OP_FMT_label16 || format == op.OP_FMT_label || format == op.OP_FMT_label_u16
+    || format == op.OP_FMT_atom_label_u8 || format == op.OP_FMT_atom_label_u16
+    || format == op.OP_FMT_npop || format == op.OP_FMT_npopx || format == op.OP_FMT_npop_u16 { return false }
+  return opcode != op.OP_extended && opcode != op.OP_for_in_next && opcode != op.OP_for_of_next && opcode != op.OP_for_await_of_next
+    && opcode != op.OP_iterator_call && opcode != op.OP_iterator_check_object && opcode != op.OP_iterator_get_value_done
+    && opcode != op.OP_iterator_close && opcode != op.OP_iterator_next && opcode != op.OP_apply
+}

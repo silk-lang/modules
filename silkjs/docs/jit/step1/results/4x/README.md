@@ -60,7 +60,7 @@ On `ecc51b0` (release shell `~/bin/sjs-laneB-ecc51b0`; engine `~/bin/engine-b26e
 | G3 (below) | every benchmark within 5% of M0 |
 | interpreter budget | not run: no engine file changed (F2's measurement of `b26e13b` stands) |
 | light check after merging F2's verification fix (`fafa985`) | `silk check` in the four packages pass; `silk test` in `jit`: 133 passed; `baseline_scripts.py`: 78 scripts agree; differential, the eight configurations, 500, seeds 64001 to 64500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 65001 to 65500: 500 agree; `am3` 92.8 per iteration |
-| light check after merging increment 5b and its R1 verification (`50c162f`) | `silk test` in `jit`: 131 passed; `baseline_scripts.py`, release shell: 77 scripts at thresholds 1, 5, 60 and both stress modes agree; differential, the eight configurations, 500, seeds 62001 to 62500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 63001 to 63500: 500 agree; `am3` 92.8 per iteration (152,492,549 in optimized code), as on `ecc51b0` |
+| light check after merging increment 5b and its R1 verification (`50c162f`) | `silk test` in `jit`: 131 passed; `baseline_scripts.py`, release shell: 77 scripts at thresholds 1, 5, 60 and both stress modes agree; differential, the eight configurations, 500, seeds 62001 to 62500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 63001 to 63500: 500 agree; `am3` 92.8 per iteration (152,492,549 in am3's own code), as on `ecc51b0` |
 
 ## Numbers
 
@@ -69,7 +69,7 @@ On `ecc51b0` (release shell `~/bin/sjs-laneB-ecc51b0`; engine `~/bin/engine-b26e
 `opclass.py --iters 1642800`; before: the branch at `b26e13b`, after: `ecc51b0`; outputs
 `am3-opclass-{before,after}.txt`):
 
-| | per iteration | optimized code |
+| | per iteration | am3's own optimized code (region 0) |
 | --- | ---: | ---: |
 | before (`b26e13b`, increment 4 with its verification's fix) | 114.7 | 188,439,700 |
 | after (`ecc51b0`) | **92.8** | 152,492,549 |

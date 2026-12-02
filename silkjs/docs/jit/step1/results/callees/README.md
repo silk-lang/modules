@@ -61,9 +61,10 @@ pair of registers (or its home slot) through every body.
 
 Every Richards number below comes from the release shell running `x20-richards.js` with
 `--jit-opt=20 --jit-threshold=20` under callgrind. Function 9 is read over 3,830,889 iterations
-(`opclass.py --region 8`), and Ir is that of the optimized code. Each row names its tree.
+(`opclass.py --region 8`), and the Ir column is function 9's own (per iteration x 3,830,889),
+not the code:opt total of `breakdown.py` that the gate reads (plan 5.4). Each row names its tree.
 
-| Tree | What it has | Per iteration | Optimized code Ir |
+| Tree | What it has | Function 9 per iteration | Function 9 Ir |
 | --- | --- | ---: | ---: |
 | `d241361` | 4x | 246.9 | 945,658,222 |
 | `655f3dd1` | check.deps (handover 1), before merging | 229.2 | 878,039,854 |
@@ -71,8 +72,9 @@ Every Richards number below comes from the release shell running `x20-richards.j
 | `15ac98fa` + this change | handover 2 | 219.6 | 841,360,223 |
 
 The gain of this change is the last two rows only: 2.5 instructions an iteration, 9.6M of
-optimized code. Most of the drop from `655f3dd1` to `15ac98fa` is item 3c's (slot lists kept in
-registers). Lane A's 1,006.9M at `e9cef45` is their reading of their tree; I did not measure it.
+function 9. Most of the drop from `655f3dd1` to `15ac98fa` is item 3c's (slot lists kept in
+registers). Lane A's 1,006.9M at `e9cef45` is code:opt, all optimized code, which is a different measure from
+this table's.
 
 By class, between the last two rows: frame moves 25.50 to 24.22, register moves 17.26 to 16.03,
 the rest unchanged. By op, `get.field` (the dispatch's arms, which no longer write the value)

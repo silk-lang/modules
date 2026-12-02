@@ -50,7 +50,7 @@ Function 9 per schedule-loop iteration (`opclass.py --iters 3830889 --region 8`)
 | --- | ---: | ---: | ---: |
 | function 9, instructions per iteration | 246.9 | 237.0 | 229.2 |
 | `check.deps` per iteration | 19.30 (132 static) | 9.65 (66 static) | 2.00 (66 static, 16 emit a test) |
-| optimized code Ir | 945,658,222 | 908,012,764 | 878,039,854 |
+| function 9 Ir (per iteration x 3,830,889; not code:opt) | 945,658,222 | 908,012,764 | 878,039,854 |
 | whole run Ir | 1,508,397,052 | 1,457,701,856 | 1,425,943,619 |
 
 G3 (callgrind, eight benchmarks at x20), against M0 and against `fafa985` (4x):

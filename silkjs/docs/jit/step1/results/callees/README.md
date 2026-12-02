@@ -124,3 +124,87 @@ rebuilt shell (rm2):
 - baseline scripts: 86 scripts agree (t104, t105, t106 included).
 - differential, 8 configurations x 500 (seed 78501): 500 agree; flavours x 500 (seed 79501): 500 agree.
 - `gen_watches` 300 programs (seeds 12001 to 12300): 0 failed.
+
+## Verification
+
+An adversarial review of `66c5bbd4` on the branch head `1edc5600` (shell vc, built from that
+tree; its code is rm2's, since `82aeb385..1edc5600` changed only notes). No bug was found; the
+change stays as it is. What was checked, and why it holds:
+
+- **v is k's closure in every block the hit edge's target dominates.** The hit edge is the
+  branch's first edge, which the translator gives the `is.callee`'s true outcome, and both
+  backends take that edge exactly when v is the one closure of k when k is exact
+  (`calleeFlags` compares the pointer with the closure's symbol). The target has no
+  parameters and no other edge (edges are counted from every terminator, so a branch with
+  both edges to one block counts two). v's definition dominates the test, so no path from the
+  target to a block it dominates redefines v, loops in the arm included: a path that did would
+  give a way into that block around the target. A hit block cannot head a loop, since a back
+  edge would be a second edge into it.
+- **Dominance.** `dominators` and `ssa_state.dominates` need each block's dominator to have a
+  smaller number. The verifier refuses a block reached by no forward edge, which gives that,
+  and it runs on the same function right after `callees`, so a function that broke it would be
+  refused, not compiled. A true answer of `dominates` is always right (it walks the dominator
+  chain), and `arm` starts at the hit block because a dominated block has a larger number.
+  Optimized code has no implicit edges: a handler is an interpreter marker (`IMM_CATCH`), and
+  optimized code does not enter a running loop (OSR is Step 2).
+- **Exits that leave inlined frames.** `bodyRecords` takes each body's function from the slot
+  under its arguments; a slot that named v names the callee, which `valueCell` writes as the
+  Object tag and a `movabs` of the symbol. `frameInto` names k's closure by its own symbol and
+  never read the `inline.frame` operand. In `jitFrameExit` the entry is counted like any
+  Object (`counted`), and a step's `stepLeft` releases only `ENTRY_VALUE` and `ENTRY_RELEASE`.
+  Drops (past `exitSlots + inner`) are left naming v, which keeps v live there, so the dispatch
+  would then write it.
+- **Exit tables.** Chunks are 16 words and every tail is whole entries starting at an even
+  word (a shared tail is a prefix of an earlier one, at its start), so `word % 2 == 1` finds
+  exactly the operands. The distance is `(objectsAt - at - word) * 4 + n * 8`, counted in the
+  same words `emit` writes, so it does not depend on where the tables land. The 8-byte words
+  are the last data; `finish` moves every relocation's offset with the code before it, so the
+  `Absolute64` record follows the word, and `Code.link` keeps its records, so linking again
+  rewrites it. The runtime keeps a count of every exact target's closure for as long as the
+  code lives (`keepTargets`), and `calleeFlags` already named it by that symbol. No other
+  reader of the tables exists.
+- **knownArms.** `coversStart` asks whether v's root (v itself, a `value` with units) is live
+  over the arm's start in the hull sense. That over-approximates liveness, so it may write
+  where nothing reads, never the reverse. A mutation that never writes v on an arm (below)
+  passes everything: with `callees` applied, no arm in any test still reads v, so this branch
+  is defensive. It is needed when `callees` leaves an arm alone, which `shapeArms` and
+  `callees` agree on (both require a parameterless hit edge), except a hit block that a later
+  pass makes reachable by a second edge.
+
+New checks with this review:
+
+- `ssa_tests.calleesNameTheArmsClosure` now also checks that an arm of a target that is not
+  exact, and an arm another edge also reaches, get no callee.
+- `tests/baseline/t107.js` (new): an error stack taken in a function an arm's body calls (the
+  frames' names come from the body records), a body that replaces its own prototype method and
+  so invalidates the code while it runs, an exit two inlined frames deep, and a body that
+  recurses through the same dispatch. Four arms of each of its two dispatches get a callee.
+- `scripts/gen_arms.py` (new generator, gen_calls.py's runner and configurations): two to five
+  classes per site, each method with a body of its own that overflows, reads a field whose
+  type changes, throws from a helper, calls a helper that is never inlined, calls a second
+  method, recurses through the dispatch or reads another receiver; shared methods, a method
+  made per instance (not exact), receivers read from a field; then exits set off after the code
+  was made, a class the site never saw, a replaced method. Of seeds 1 to 10, every program has
+  `callee`s in its optimized code at `--jit-opt=2 --jit-threshold=1`.
+
+Results (shell vc):
+
+- `silk test` in jit: 150 passed, 0 failed.
+- baseline scripts: 87 scripts agree (t107 included) at thresholds 1, 5, 60 and in both stress modes.
+- `gen_arms` 1500 programs (seeds 1001 to 2500, all six configurations): 0 failed. On rm2,
+  seeds 1 to 300: 0 failed.
+- `gen_watches` 300 programs (seeds 20001 to 20300): 0 failed. `gen_calls` 200 programs (seeds
+  30001 to 30200): 0 failed.
+- differential, plain, observed, baseline, baseline-eager, opt, opt-eager, opt-stress,
+  opt-reconcile x 500 (seed 90001): 500 agree; flavours protos, method, globals, writes with
+  plain, opt, opt-eager, opt-stress, opt-reconcile x 500 (seed 91001): 500 agree.
+- valgrind of t107 on the release shell, eager, `--jit-opt-stress=3` and
+  `--jit-reconcile-every-safepoint`: no errors.
+
+Mutations (each a release shell from `1edc5600` with one change):
+
+- `callees` names another exact target's closure: t105 fails in four configurations, t107 in
+  four (three of them traps), `gen_arms` seeds 1001 to 1100 fail 68 of 100. `--jit-opt-stress=3`
+  alone does not catch it in either script.
+- `knownArms` never writes v on an arm: the 87 baseline scripts and `gen_arms` seeds 1001 to
+  1200 all pass, as the knownArms item above explains.

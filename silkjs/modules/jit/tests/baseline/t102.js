@@ -1,80 +1,88 @@
-// The am3 analyses (step 1 design 5.7, increment 4x verification). Sums, differences and
-// products whose operands' ranges end at the 32-bit edges: masks, shifts by 0, 31, 32, 33 and
-// negative counts, `>>` of negative values; the ones the ranges prove lose their overflow test,
-// the rest keep it and leave when the edges are met, and a product that is -0 is seen through
-// 1 / x. Then an element read twice in a block with, between the reads, a store into the same
-// array or an alias of it, an inlined callee that writes or truncates it, a getter, and a hole
-// a getter on Array.prototype fills; and a store over an element read as an Int after the
-// element, or an alias, became an object.
-function f1(x, y) { return (x & 0xffff) * (y & 0x7fff); }
-function f2(x, y) { return (x & 0xffff) * (y & 0x8000); }
-function f3(x, y) { return (x & 0xffff) * ((y & 0xffff) + 1); }
-function f4(x, y) { return (x >> 16) * (y >> 16); }
-function f5(x, y) { return ((x & 0x3fffffff) + (y & 0x3fffffff)) + 1; }
-function f6(x, y) { return ((x & 0x3fffffff) + (y & 0x3fffffff)) + 2; }
-function f7(x, y) { return (x >> 1) - (y >> 1); }
-function f8(x, y) { return ((x & 1) << 31) - 1; }
-function f9(x, y) { return ((x & 0xffff) << 15) + (y & 0x7fff); }
-function f10(x, y) { return ((x >> 31) << 31) - (y & 1); }
-function f11(x, y) { return (x >> 15) * (y & 0xffff); }
-function f12(x, y) { return (x >> 20) * (-(y & 0x7ff) | 0); }
-function f13(x, y) { return ((x & 0x7fff) | (y & 0x4000)) * ((y >> 17) & 0xffff); }
-function f14(x, y) { return ((x << 32) & 0xffff) * ((y >> 32) & 0xffff); }
-function f15(x, y) { return ((x & 0xffff) << -16) + 0x7fffffff; }
-function f16(x, y) { return (x >> 33) * (y >> 33); }
-var fs = [f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16];
-var E = [0, 1, -1, 2, 0x7fff, 0x8000, 0xffff, 0x10000, 0x3fffffff, 0x40000000, 0x7fffffff, -0x7fffffff, (1 << 31), -0x8000, -0x10000, 123456789];
-function N(v) { return (v === 0 && 1 / v < 0) ? "-0" : String(v); }
-function edges(f, warm) {
-  var s = [];
-  if (warm) for (var i = 0; i < 100; i++) f(i & 0xff, (i * 3) & 0xff);
-  for (var a = 0; a < E.length; a++) for (var b = 0; b < E.length; b++) s.push(N(f(E[a], E[b])));
-  return s.join(",");
+// Slot lists kept in registers (ssa_slots): keyed reads and stores of one object share its slot
+// list until something may move it. Between the accesses here: properties added to the same
+// object through another name, which grows and reallocates its slot list, in line and in a
+// called function; a setter and a getter that add properties; an element store; a join whose
+// arms both read the object, one of them after an add; and a loop that keeps reading after
+// each turn adds. Each function first runs on objects of one shape so its sites are keyed.
+function P(a, b, c) { this.a = a; this.b = b; this.c = c; }
+function sum(o, k) {
+  var s = o.a + o.b;
+  o.c = s + k;
+  return s + o.c + o.a;
 }
-for (var r = 0; r < 2; r++) for (var k = 0; k < fs.length; k++) console.log("f" + (k + 1) + " " + edges(fs[k], r === 0));
-
-function H(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return h; }
-function k1(a, i, b) { var v = a[i]; b[0] = 1; var w = a[i]; return (v | 0) * 10 + (w | 0); }
-function k2(a, i) { var v = a[i]; var w = a[i]; return (v | 0) * 10 + (w | 0); }
-function wr(a, i) { a[i] = 7; }
-function k3(a, i) { var v = a[i]; wr(a, i); var w = a[i]; return v * 10 + w; }
-function shrink(a) { a.length = 0; }
-function k4(a, i) { var v = a[i]; shrink(a); var w = a[i]; return String(v) + ":" + String(w); }
-function k5(a, i, o) { var v = a[i]; var g = o.g; var w = a[i]; return (v | 0) * 10 + (w | 0) + g; }
-function k6(a, i) { var v = a[i]; a[i] = v + 1; return a[i]; }
-function k7(a, b, i) { var v = a[i]; b[i] = {x: 1}; a[i] = v + 1; return a[i] + typeof b[i]; }
-function am(xs, i, x, ws, j, c, n) {
-  var xl = x & 0x3fff, xh = x >> 14;
-  while (--n >= 0) {
-    var l = xs[i] & 0x3fff;
-    var h = xs[i++] >> 14;
-    var m = xh * l + h * xl;
-    l = xl * l + ((m & 0x3fff) << 14) + ws[j] + c;
-    c = (l >> 28) + (m >> 14) + xh * h;
-    ws[j++] = l & 0xfffffff;
+function grow(o, n) {
+  for (var i = 0; i < n; i++) o["g" + i] = i;
+}
+function viaAlias(o, q, k) {
+  var s = o.a + o.b;
+  q.x1 = k; q.x2 = k; q.x3 = k; q.x4 = k; q.x5 = k; q.x6 = k; q.x7 = k; q.x8 = k;
+  o.c = s;
+  return s + o.a + o.b + o.c;
+}
+function viaCall(o, k) {
+  var s = o.a + o.b;
+  grow(o, k);
+  o.b = s;
+  return s + o.a + o.b + o.c;
+}
+function viaElement(o, arr, k) {
+  var s = o.a;
+  arr[k & 3] = s;
+  o.b = s + 1;
+  return s + o.b + o.c;
+}
+function joined(o, q, k) {
+  var s = o.a;
+  if (k & 1) { s += o.b; q.extra = k; } else { s -= o.c; }
+  o.c = s;
+  return s + o.a + o.b + o.c;
+}
+function looped(o, q, n) {
+  var s = 0;
+  for (var i = 0; i < n; i++) {
+    s += o.a + o.b;
+    o.c = s & 1023;
+    if ((i & 3) == 3) q["l" + i] = i;
   }
-  return c;
+  return s + o.c;
 }
-function elements() {
-  var out = [];
-  var xs = [], ws = [];
-  for (var k = 0; k < 24; k++) { xs.push((k * 7919) & 0xfffffff); ws.push(k & 7); }
-  for (var r = 0; r < 200; r++) {
-    var a = [1, 2, 3, 4, 5, 6, 7, 8], b = [0];
-    out.push(k1(a, r & 7, b), k2(a, r & 7), k3([1, 2, 3, 4], r & 3), k4([5, 6, 7], r % 3));
-    var o = {get g() { a[r & 7] = 100; return 1; }};
-    out.push(k5(a, r & 7, r > 150 ? o : {g: 2}), k6(a, r & 7));
-    var c = [1, 2, 3];
-    out.push(k7(c, r > 120 ? c : [4, 5, 6], r % 3));
-    if (r === 160) Object.defineProperty(Array.prototype, "3", {get: function () { this[3] = 55; return 9; }, configurable: true});
-    if (r > 160) out.push(k1([1, 2, 3, , 5, 6, 7, 8], 3, b), k2([1, 2, 3, , 5], 3));
-    if (r === 100) ws = xs;
-    if (r === 150) xs[5] = {id: 1};
-    if (r === 170) xs[5] = -1;
-    if (r === 180) xs[6] = 0x7fffffff;
-    out.push(am(xs, r & 3, (r * 40503) & 0xfffffff, ws, (r >> 2) & 3, r & 15, 16));
-  }
-  delete Array.prototype[3];
-  return H(out.join(",")) + " " + ws.join(",");
+var adder = {
+  set more(v) { this.m1 = v; this.m2 = v; this.m3 = v; this.m4 = v; this.m5 = v; this.m6 = v; },
+  get both() { this.n1 = 1; this.n2 = 2; this.n3 = 3; this.n4 = 4; this.n5 = 5; return 7; }
+};
+function viaAccessors(o, h, k) {
+  var s = o.a + o.b;
+  h.more = k;
+  o.c = s;
+  s += h.both;
+  return s + o.a + o.b + o.c;
 }
-for (var t = 0; t < 3; t++) console.log(elements());
+var out = [];
+var t = 0;
+for (var r = 0; r < 300; r++) {
+  var o = new P(r, 2 * r, 3);
+  t += sum(o, r);
+  t += viaAlias(o, new P(1, 2, 3), r);
+  t += viaElement(o, [0, 0, 0, 0], r);
+  t += joined(o, new P(1, 1, 1), r);
+  t += looped(o, new P(0, 0, 0), 8);
+  t += viaAccessors(o, { __proto__: adder }, r);
+  t += viaCall(o, 0);
+}
+out.push(t);
+// Now the same objects take the adds: o is q, h is o, grow adds to o itself.
+for (var r = 0; r < 200; r++) {
+  var o = new P(r, r + 1, r + 2);
+  var u = viaAlias(o, o, r);
+  u += joined(o, o, r);
+  u += looped(o, o, 12);
+  u += viaCall(o, (r % 7) + 1);
+  var h = new P(5, 6, 7);
+  h.__proto__ = adder;
+  u += viaAccessors(h, h, r);
+  u += sum(o, r);
+  var keys = Object.keys(o);
+  out.push(u + ":" + keys.length + ":" + o.a + "," + o.b + "," + o.c + ":" + (o.g0 === undefined ? "-" : o.g0) + ":" + (h.m6 === undefined ? "-" : h.m6) + (h.n5 === undefined ? "-" : h.n5));
+}
+var last = out.length - 1;
+console.log(out[0], out[1], out[57], out[last], out.join("|").length);

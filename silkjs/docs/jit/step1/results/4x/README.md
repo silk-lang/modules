@@ -186,18 +186,18 @@ was found; no source file changed. What was checked:
   alias, calls that write it, length writes, push, pop, a getter and setter on
   Array.prototype met through a hole, a getter in a field read, valueOf run by `==`, typed
   arrays. The generator catches a mutant build (the -0 rule off and element stores not
-  advancing the epoch): 214 of 300 programs fail, and so does `t102.js`.
+  advancing the epoch): 214 of 300 programs fail, and so does `t103.js`.
 
 | Check | Result |
 | --- | --- |
 | `silk test --timeout 900` in `jit` | 135 passed |
 | `gen_ranges.py`, configurations `opt20,eager,stress3,reconcile,mid` and node, seeds 1000 to 3999 and 10000 to 12999 | 6000 agree with the interpreter and with node |
 | targeted probes (range edges of 18 functions over 19 edge values each way, element reuse around getters, inlined writers, holes and aliases) | agree with node in plain and the four optimizer configurations |
-| `baseline_scripts.py`, release shell, with the new `t102.js` | 82 scripts agree |
+| `baseline_scripts.py`, release shell, with the new `t103.js` | 82 scripts agree |
 | differential, the eight configurations, 1500, seeds 71001 to 72500 | 1500 agree |
 | flavours `intloop,numloop,elements,intops,conversions`, `plain,opt,opt-eager,opt-stress,opt-reconcile`, 500, seeds 72001 to 72500 | 500 agree |
 
-Added: `jit/tests/baseline/t102.js` (the range edges, with -0 products, and the element reuse
+Added: `jit/tests/baseline/t103.js` (the range edges, with -0 products, and the element reuse
 and store cases above, with am3 over an aliased result array), and the generator. Decision:
 the test goes in as a baseline script rather than a `jit_engine_tests` case, because
 `baseline_scripts.py` runs it at three thresholds and both stress modes, and it needs no Silk

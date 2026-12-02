@@ -45,6 +45,11 @@ are compared with.
                                                 (--jit-opt-stress=3; step 1 design 6.7)
   opt-reconcile                                 opt-eager with a reconcile at every safepoint of register-backend
                                                 code (--jit-reconcile-every-safepoint; contract 7)
+  regexp                                        opt with every regexp program compiled at its first use
+                                                (--jit-regexp=1; step 5 design 8.4)
+  regexp-check                                  regexp with every native answer compared with the interpreter's
+                                                (--jit-regexp-check: a difference traps)
+  regexp-off                                    opt with no regexp code (--jit-regexp=0; opt has it at threshold 2)
 
 `--flavors NAME[,NAME]` generates function bodies of the named flavours only (FLAVORS below),
 each keeping its weight, so a run can aim at one area; the default is every flavour.
@@ -88,6 +93,9 @@ BUILTIN = {
     "opt-eager": "{jit} --jit-opt=2 --jit-threshold=1 --jit-stats={stats} {file}",
     "opt-stress": "{jit} --jit-opt=2 --jit-threshold=1 --jit-opt-stress=3 --jit-stats={stats} {file}",
     "opt-reconcile": "{jit} --jit-opt=2 --jit-threshold=1 --jit-reconcile-every-safepoint --jit-stats={stats} {file}",
+    "regexp": "{jit} --jit-opt=20 --jit-threshold=20 --jit-regexp=1 --jit-stats={stats} {file}",
+    "regexp-check": "{jit} --jit-opt=20 --jit-threshold=20 --jit-regexp=1 --jit-regexp-check --jit-stats={stats} {file}",
+    "regexp-off": "{jit} --jit-opt=20 --jit-threshold=20 --jit-regexp=0 --jit-stats={stats} {file}",
 }
 REFERENCES = {"node"}
 
@@ -99,6 +107,7 @@ var __long = 0;
 var __at = -1;
 var __g = 0;
 var __eo = {};
+var __rx = 0;
 function __sumthis(n) { var t = 0; for (var i = 0; i < n; i++) { t = t + this.x + this.y; } return t; }
 function __show(v) {
   if (typeof v === 'number') return Object.is(v, -0) ? '-0' : String(v);
@@ -200,7 +209,8 @@ FLAVORS = ["plain", "loop", "branch", "closure", "closures", "writes", "writes",
             "calls", "calls", "fields", "elements", "globals", "method", "literals", "operators", "classes", "tests", "shuffles", "instanceof",
             "protos", "protos", "protos", "tries", "tries", "tdz", "frames", "frames",
             "lazyargs", "lazyargs", "equality", "iteration", "iteration", "iteration",
-            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites", "deadlocals", "constglobals"]
+            "aliases", "aliases", "hoists", "hoists", "hoists", "conversions", "conversions", "argwrites", "deadlocals", "constglobals",
+           "regexps", "regexps", "regexps"]
 
 # Each area of the generator: a pattern that marks a program exercising it, and a source
 # rewrite that stands in for a miscompile there. The self-test runs the rewrite as a broken
@@ -216,6 +226,7 @@ AREAS = {
     "loop invariants": (r"\)\) \| 0; [^}]", r"(?<=\)\) \| 0; )(?=[^}])", "if (0) "),  # the change inside the loop is lost
     "int operators": (r"\bvar u = ", r"\bvar u = a \| 0;", "var u = (a | 0) ^ 1;"),  # the first operand is off by one bit
     "iteration": (r"\bfor \(var v of ", r"\bj\+\+; \}", "j = j + 2; }"),  # a step is counted twice
+    "regexps": (r"\.exec\(", r"\.exec\(", ".test("),  # an exec answers as test
 }
 
 
@@ -689,7 +700,44 @@ class Generator:
                     f"for (var i = 0; i < {n}; i++) {{ t = (t + {k}o.get(i)) | 0; "
                     f"if ({k}c === {when} && i === {at}) {{ t = (t + __clamp({change})) | 0; t = (t + {k}o.get(i) + {k}o.top()) | 0; }} }} "
                     f"return [t, {k}o.top(), {k}n, {k}m];")
+        if flavor == "regexps":
+            # Regexp programs (step 5 design 8.4) on subjects built from the arguments, with
+            # exec, test, replace (string and function), split and match; the program's code
+            # is the regexp compiler's once hot. 1 in 8 patches RegExp.prototype.exec part way.
+            subject = self.pick(["String(a) + 'ab' + b", "'x' + a + ' ' + b + 'ab' + a", "(String(a) + 'ab').repeat(3) + b",
+                                 "String(b) + ' aB\\n' + a"])
+            steps = []
+            for k in range(self.pick([1, 2, 3])):
+                pattern = self.regexp()
+                flags = "".join(f for f in "gimsy" if self.random.random() < 0.25)
+                steps.append(f"var r{k} = /{pattern}/{flags}; " + self.pick([
+                    f"t.push(r{k}.exec(s));", f"t.push(r{k}.test(s), r{k}.lastIndex);",
+                    f"t.push(s.replace(r{k}, '[$&$1]'));", f"t.push(s.replace(r{k}, function (m, p) {{ return m.length + ':' + p; }}));",
+                    f"t.push(s.split(r{k}));", f"t.push(s.match(r{k}));", f"t.push(s.search(r{k}));"]))
+            patch = ""
+            if self.random.random() < 0.125:
+                patch = (f"if (__rx++ === {self.pick([30, 200, 600])}) {{ var old = RegExp.prototype.exec; "
+                         f"RegExp.prototype.exec = function (x) {{ var r = old.call(this, x); if (r) r.p = 1; return r; }}; }} ")
+            return f"{patch}var s = {subject}; var t = []; " + " ".join(steps) + " return t;"
         raise ValueError(flavor)
+
+    def regexp(self, depth: int = 0) -> str:
+        """A pattern of literals, classes, groups, alternation, quantifiers (greedy and lazy),
+        anchors, word boundaries, back references, lookahead and lookbehind."""
+        parts = []
+        for _ in range(self.pick([1, 2, 3])):
+            atom = self.pick(["a", "b", "ab", "1", " ", "x", "[ab]", "[^a]", "[0-9]", "\\d", "\\w", "\\s", "\\S", "."])
+            if depth < 2 and self.random.random() < 0.3:
+                inner = self.regexp(depth + 1)
+                atom = self.pick([f"({inner})", f"(?:{inner})", f"({inner}|{self.regexp(depth + 1)})", f"(?:{inner}|b)"])
+            quantifier = self.pick(["", "", "*", "+", "?", "{1,2}", "{2}", "*?", "+?", "??"])
+            parts.append(atom + quantifier)
+        extra = self.pick(["", "", "", "^", "$", "\\b", "\\B", "(?=a)", "(?!b)", "(?<=a)", "(?<!b)", "\\1"])
+        if extra in ("^",):
+            return extra + "".join(parts)
+        if extra == "\\1" and "(" not in "".join(p for p in parts if not p.startswith("(?")):
+            extra = ""
+        return "".join(parts) + extra
 
     def function(self) -> str:
         name = f"f{self.functions}"

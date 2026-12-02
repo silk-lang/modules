@@ -62,7 +62,8 @@ G2). G2 is 5a's by [`../../defaults.md`](../../defaults.md), item 8.
   constants that `polyFieldIndex` uses and `FIELD_SPARE`, which `fieldSpareIndex` uses.
 - **Tests**: `jit_engine_tests.objectTemplatesRunOnRegisters` (a list walked to null, stores and
   adds, a read over two shapes, an inlined method, tag tests, equality, string constants, a
-  global; then the misses; answers are node's), `x64_opt_tests.polyProbeFindsTheEnginesEntry`,
+  global; then the misses; answers are node's), `x64_opt_tests.polyProbeHashIsTheEngines`
+  (named `polyProbeFindsTheEnginesEntry` until the verification: it checks the hash constants),
   script `tests/baseline/t73.js` (every form, then what its guards did not expect; the 5a.0
   verification took `t72`).
 
@@ -135,7 +136,8 @@ because the `add.i32` exit after it names the boxed value (decision 10).
 | splay | 1,773,531,279 | 1,773,523,173 | -0.00% |
 | navier-stokes | 14,016,951,582 | 14,017,386,225 | +0.00% |
 
-Every reading is within G3's 5%. RegExp's 2.11% is the G2 probe's (decision 6). EarleyBoyer's
+Every reading is within G3's 5%. RegExp's 2.11% is the G2 probe's (decision 6; the
+verification found it is the benchmark file's path instead, see below). EarleyBoyer's
 0.36% (65M instructions) is in one region of compiled code (+64M) and was the same with the
 probe at no site of EarleyBoyer's hot code (19,399.8M on an intermediate build that probed only
 at sites that left), so it is the code of the functions that moved to the register backend
@@ -209,7 +211,11 @@ engine itself reads 3,160,891,788 in increment CD's table and 3,160,710,726 here
    callee's own, and baseline code of the callee reads the same cache entries; leaving it to
    the helper moved every count by 0.06% or less, each down or unchanged. Handover to whoever
    takes G3 next: to take RegExp's 2.1% back, a spare entry's answer can swap it with the
-   primary (the interpreter does not), measured against DeltaBlue's 17.9%.
+   primary (the interpreter does not), measured against DeltaBlue's 17.9%. (Withdrawn by the
+   verification below: the 2.1% is the path of the benchmark file, not the probe. M0's own
+   shell reads the same 2% more, and `baselineGetField2` the same 162M to 543M, when the file
+   is read from `wt/laneA` rather than from a shorter path; with one path for both, M5a and
+   M0 agree within 0.05%. No handover remains.)
 7. **Shape versions and atoms are link symbols** in every template, M5a.0's keyed read
    included (contract 3 forbids raw versions in `x64_opt`; M5a.0 had them). An atom the probe
    needs in a register is loaded by `movSymbol`, an `Absolute64` relocation whose value is the
@@ -246,4 +252,172 @@ engine itself reads 3,160,891,788 in increment CD's table and 3,160,710,726 here
 - `lower.lowerOnFrame` takes `Identities` after the targets; a new link symbol kind for an
   identity the runtime gives goes into `x64_opt.Identities` and `jit_runtime.identitiesOf`.
 - Element ops that read a field site's cache can use `x64_opt_objects.polyProbe` with their own
-  registers (`Refill { kind: 0, .. }` refills nothing).
+  registers and their site's refill (`REFILL_CACHED` or `REFILL_KEYED`; the verification took
+  out the kind that refilled nothing, which no caller used).
+
+## Verification
+
+1 and 2 December 2026, a separate worktree (`wt/verify-5a`) at `e05b2da` (the branch with M5a, the CD
+verification and M4), fresh one-unit release builds of the shell and the engine and a dev build
+of the shell. A first verifier started here and was stopped when the lanes were reorganized; its
+fix and its logs were checked again and its runs that were cut off were run again.
+
+**Read against the contract, the design and the plan.** Every item the plan gives 5a is there,
+and F6 and G2 with them. The things the contract watches were read by hand: inline targets'
+cells and exact closures are kept by the runtime for register code as for slot code
+(`keepTargets`) before code that names them is placed; the watched holders of a known read are
+tested in chain order, so a holder is only read while every holder before it is still watched;
+every helper call is a soft safepoint whose guards leave through the spill stub, so the exit
+record's homes hold the values on every way out; a counted store takes the new value's count
+before it drops the old one; shape versions, atoms, memo entries and runtime identities are link
+symbols. No shim, optional API or leftover was found in the increment's own code.
+
+**The bug found, and fixed.** `cachedFieldSlot`, the register backend's read of a site cache
+entry (a `get.field` whose site was kept general), compared the whole key of a prototype entry
+(`version << 16 | FIELD_PROTO_KEY`) with `FIELD_PROTO_KEY >> 16 | version`, which never holds:
+the prototype entry of such a site never answered in compiled code. The read was still right,
+because the miss went on to the G2 probe, which found the polyFields entry and wrote the site's
+entry again (moving the old one to its spare slot) on every read. The compare now shifts the key
+as `js_vm_property_ops.readFieldCachedAt` and the slot backend's `cachedFieldSlot` do. Whole runs
+(callgrind, x20, the branch head against the fixed shell): DeltaBlue 5,407,534,431 to
+5,315,594,034 (-1.70%), all of it in compiled code (931.4M to 839.4M), with `jitGetField`
+unchanged at 99,661,468. Richards, Splay, RegExp, EarleyBoyer, RayTrace and NavierStokes move by
+less than 500 instructions. Crypto's two readings on each shell differed by 1.4% (13,937.8M and
+13,976.0M against 14,132.4M and 14,170.2M), all of it compiler work (182M), but that is Crypto's
+run-to-run variation, not the fix: the number of functions it optimizes is 157, 161 or 167 from
+run to run on the branch head and on the fixed shell alike. No test or script can tell the two
+apart by output; the callgrind reading above is what shows it.
+
+Also from the first verifier, checked and kept: `polyProbe` no longer has a refill kind that
+refills nothing (no caller used it; an unknown kind traps), the test
+`polyProbeFindsTheEnginesEntry` is renamed `polyProbeHashIsTheEngines` with a comment that says
+it checks the hash constants, not the emitted code, and the doc comment of `ownedCells` is back
+above that function (it sat above `identitiesOf`).
+
+**RegExp's 2.1% is the benchmark file's path.** The note attributes RegExp's +2.11% against M0
+to the G2 probe's spare entry (decision 6). It does not reproduce: the same shell (`04d6643`)
+reads 15,590.6M with the x20 file under `wt/verify-5a` and 15,956.2M (with `--jit-stats`) under
+`wt/laneA`, and M0's own shell (`025179d`) reads 15,627.7M and 15,949.3M the same two ways
+(`--jit-stats` on both). `baselineGetField2` moves with the path, not with the shell: 162.7M and
+543.3M for M0, 160.5M and 541.6M for M5a, the 162M to 542M the note gives as the probe's cost.
+The path changes what the runtime allocates before the benchmark's code, so its bytecode sits
+at other addresses; the site cache is indexed by the low twelve bits of a site's address, which
+fits hot sites that share an entry under one path and not the other (not traced further). With one path for both shells,
+M5a and M0 agree within 0.05%. DeltaBlue moves with the path too (M0's shell reads 7,860.0M
+under `wt/verify-5a` against its recorded 6,684.6M), while Richards (1,763.2M) and EarleyBoyer
+(19,331.0M) read M0's recorded counts; EarleyBoyer's +0.36% is real. Handover to whoever runs
+G3 next: run M0's shell beside the new one on the same file path, as the CD verification
+did for other reasons, rather than comparing with the recorded counts.
+
+**Targeted generators** (`scratchpad/step1/verify-5a/gen` and `v2`, not kept), each program run
+on the interpreter and at `--jit-opt=20 --jit-threshold=20`, `--jit-opt=2 --jit-threshold=1`
+plain, with `--jit-opt-stress=3` and with `--jit-reconcile-every-safepoint`:
+
+| Generator, programs | shell | register / slot compiles in `opt` | wrong |
+| --- | --- | ---: | ---: |
+| `gen5a` (call-free kernels: reads and stores in every site form, megamorphic sites to the probe, getters that change the receiver's shape inside a helper call, displaced last references, globals, captured variables, equality, optref lists, F6 tests, inlined methods that exit part way; then types, shapes and prototypes change, objects freeze), 2,500 | branch head | 19,627 / 41,144 | 0 |
+| the same, 500 | fixed | 3,756 / 11,225 | 0 |
+| `gen5b` (shape dispatch over 1 to 4 classes, inlined bodies that read, write, read globals and captured variables and fail a guard part way with the caller's values live), 500 | fixed | 4,089 / 6,131 | 0 |
+| `genproto` (reads of properties held by prototypes at depth 1 to 3 over several receiver shapes; then the holder's value changes, the property is shadowed, deleted, made a getter, prototypes swapped or frozen, exotic receivers), 600 | fixed | 2,982 / 7,854 | 0 |
+| `genproto2` (the same with six to ten phases that alternate one and many shapes, so sites are kept general and read through the site cache, the fixed path), 600 | fixed | 3,274 / 10,785 | 0 |
+| `gendisp` (stores that drop the last count of an object the frame still holds from an earlier read, loops with polls between, then reads of it), 600 | fixed | 2,723 / 8,634 | 0 |
+
+**Checks on the fixed tree.**
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 124 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 57 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| `regexp_scripts.py` | 7 scripts, both configurations: all agree |
+| differential, eight configurations, 1,500 programs, seeds 93001 to 94500, timeout 60 | 1,500 agree, baseline endings all ok; register backend in `opt` 3,202 compiles, `opt-eager` 4,703, `opt-stress` 6,016, `opt-reconcile` 4,703 |
+| flavours `fields,method,protos,globals`, 500, seeds 45001 to 45500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 2,523 compiles |
+| memcheck, dev shell, `--jit-opt=2 --jit-threshold=1`, plain and both stress modes: `t73.js`, two `genproto2` and two `gendisp` programs | 0 errors in 15 runs |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+
+**Functions on the register backend** (fixed shell, x20 runs), optimized-register /
+optimized-slots: richards 2 / 12, deltablue 21 / 90, crypto 13 / 154, raytrace 17 / 118,
+earley-boyer 4 / 30, regexp 0 / 8, splay 2 / 42, navier-stokes 0 / 3 (with M4's ops; the note's
+table is M5a's alone).
+
+**The headline, measured again.** G2: DeltaBlue's `jitGetField`, inclusive, on the note's shell
+`04d6643` (x20, `--jit-stats`): 99,460,514 instructions against the note's 99,459,960, and the
+whole run 5,493.2M against 5,488.6M. On the branch head and on the fixed shell it reads
+99,661,468: under the 100M bound, by 0.3%.
+
+**G3 on the fixed shell** (whole-process callgrind of the x20 runs, file under `wt/verify-5a`),
+against M0's recorded counts: Richards -7.22%, DeltaBlue -20.48%, Crypto -44.03%, RayTrace
+-0.60%, EarleyBoyer +0.37%, RegExp +0.05%, Splay +0.01%, NavierStokes +0.00%.
+
+**Interpreter budget.** `SILKJS_PREPARSE_THREADS=0 python3 scripts/v8bench.py --instructions`,
+measure lock and both build slots held, the reference against the branch head's engine
+(`e05b2da`; the fix changes no engine file and the fixed tree's engine is the same binary):
+Richards -0.19%, DeltaBlue -3.06%, Crypto +0.12%, RayTrace -0.38%, EarleyBoyer +0.32%,
+RegExp +0.18%, Splay +0.37%, NavierStokes +0.18%. Within 0.5% on all eight; Splay is still the
+worst.
+
+**After merging Step 5 R1** (`ce23b53`, regexp engine files), rebuilt at `13f0d8e`: `silk check`
+in the four packages pass, `silk test` in `jit` 124 passed, `baseline_scripts.py` 57 scripts and
+`regexp_scripts.py` 7 scripts agree, differential over the eight configurations, 500 programs,
+seeds 95001 to 95500, all agree (register backend 1,174 compiles in `opt`). G3 on that shell
+against M0's recorded counts: Richards -7.22%, DeltaBlue -20.48%, Crypto -44.04%, RayTrace
+-0.84%, EarleyBoyer +0.37%, RegExp +0.73% (R1's own reading is +0.73%), Splay +0.01%,
+NavierStokes +0.00%.
+
+**A second bug, outside 5a, found after merging Step 5 R2** (`c4ac276`): the differential's seed
+96056 crashed under `--jit-opt-stress=3` (SIGSEGV). Its program is one loop, `t === b` over a
+number that the stress exits turn into a double. The register allocator hinted a `value` block
+parameter's general register units with the register of the `box.f64` feeding it, by number,
+though that register was XMM5: the parameter got rbp, and the return read the frame through it.
+It reproduces on every shell from M4 (`a73ceff`) on and on none before (M5a's `04d6643`
+included), since increment 4 brought doubles into register code. Fixed here as 39b1c1a4 (a hint
+only from a unit of the same class), and in the meantime by the increment 4 verification
+(`f4cb1f3`) with the same change; the merge kept the branch's version of `x64_ra.silk` and this
+verification's tests: `x64_ra_tests`' property check now fails on a word in a register the
+allocator does not hand out for its class, `boxedDoublesHintNoGeneralRegister` (fourteen live
+doubles boxed into `value` parameters, which handed out rsp, rbp, r11, r12 and r13 before the
+fix), and script `t78.js` (the seed's program and a variant; it crashes the shells from M4 on
+under `--jit-opt-stress=3`). Checks on the shell with 39b1c1a4: `silk test` in `jit` 129 passed;
+`baseline_scripts.py` 58 scripts and `regexp_scripts.py` 7 agree; seed 96056 passes; differential
+over the eight configurations, 1,500 programs, seeds 96001 to 97500, timeout 60, all agree;
+`gen5a` 500 and `genproto2` 300 programs, none wrong; memcheck on a dev shell of the script,
+`t73.js` and `t75.js`, plain and both stress modes, 0 errors in 9 runs; G3 moved by less than
+0.01% on seven of eight against the R1 merge's shell, and Crypto (13,939.3M against
+14,127.8M) within its run-to-run variation.
+
+**After merging the increment 4 verification, the known-read fix and F3** (`70ad46f`, rebuilt):
+`silk check` in the four packages pass, `silk test` in `jit` 130 passed, `baseline_scripts.py`
+60 scripts and `regexp_scripts.py` 7 agree, seed 96056 passes, differential over the eight
+configurations, 500 programs, seeds 98001 to 98500, all agree (register backend 1,128 compiles
+in `opt`), the eight x20 runs print `done` (register / slots: richards 2 / 12, deltablue 21 /
+90, crypto 13 / 154, raytrace 17 / 118, earley-boyer 4 / 30, regexp 0 / 8, splay 2 / 42,
+navier-stokes 0 / 3). G3 against M0's recorded counts: Richards -9.28%, DeltaBlue -25.32%,
+Crypto -44.63%, RayTrace -0.84%, EarleyBoyer +0.37%, RegExp +0.74%, Splay +0.02%,
+NavierStokes +0.00%. The budget is not run again: this verification changes no engine file,
+and the merged engine is the branch's, whose budget F3 and its verification measured.
+
+**After merging F2 and the known-read verification** (`8391445`, rebuilt): `silk check` in the
+four packages pass (`engine` was killed for memory once beside a build and passed alone),
+`silk test` in `jit` 130 passed, `baseline_scripts.py` 61 scripts and `regexp_scripts.py` 7
+agree, seed 96056 passes, differential over the eight configurations, 500 programs, seeds 99001
+to 99500, all agree (register backend 1,074 compiles in `opt`), the eight x20 runs print `done`
+(the register counts above, Crypto 12 / 145 on this run). G3 against M0's recorded counts:
+Richards -9.28%, DeltaBlue -26.35%, Crypto -43.82%, RayTrace -0.83%, EarleyBoyer +0.37%,
+RegExp +0.77%, Splay -0.00%, NavierStokes +0.01%.
+
+**After merging increment 5b** (`f4240a1`, rebuilt): `silk check` in the four packages pass,
+`silk test` in `jit` 131 passed, `baseline_scripts.py` 78 scripts and `regexp_scripts.py` 7
+agree, seed 96056 passes, differential over the eight configurations, 500 programs, seeds
+99601 to 100100, all agree (register backend 3,166 compiles in `opt`), the eight x20 runs print
+`done`. G3 against M0's recorded counts: Richards -21.13%, DeltaBlue -24.38%, Crypto -44.83%,
+RayTrace +3.17%, EarleyBoyer +4.56%, RegExp +0.77%, **Splay +13.11%**, NavierStokes +0.01%.
+Splay's is not this verification's: the branch's own shell with 5b and F2 (`6e35438`) reads
+2,006.1M here too, 5b before F2 (`c110e4f`) 1,800.2M and F2 before 5b (`8391445`) 1,773.5M. With
+both, Splay optimizes 13 functions instead of 44, and 8 compiles are refused by the SSA
+verifier ("operand or result types do not fit the instruction", before the backend), so its hot
+code runs in baseline code (`noteSiteShape`, `refillFieldKey`, `baselineGetField` +170M). Handed
+to the owners of 5b and F2; G3 fails on the branch until it is fixed.
+
+**After merging the R1 verification** (`0943299`, regexp engine files; rebuilt): the light check
+again, all pass (131 tests, 78 and 7 scripts, seed 96056, differential 500, seeds 100201 to
+100700, all agree; x20 runs print `done`); RegExp and Splay read the same counts as at `f4240a1`.

@@ -400,10 +400,13 @@ goes, and `destroyRuntime` drops the hook before anything dies, so the hook neve
 object or a gone embedder. The interpreter pays a branch it already had: the call sits on the
 path where the watched bit was set. Running code stops relying on the watches by the rules
 above: `ssa_consts.watches` runs after `covers` chose the register backend and marks every
-cached read whose result a callee test of its frame compares with a known target of its own
-pc (`Function.watches`); `placements` treats each as it treats a folded read (a `check.deps`
-after anything that can run JavaScript, before the read, with a copy of the read's exit). The
-code then has a validity byte and its entry tests it. A known method needs a validity byte: a
+cached read at a (frame, pc) that a callee test of that frame names as the site of a known
+target (`Function.watches`); `placements` treats each as it treats a folded read (a
+`check.deps` after anything that can end a watch, before the read, with a copy of the read's
+exit). What can end a watch is a call, a step, or a store: a `put.field` of an inlined body
+steps nothing, but its helper writes into or adds to whatever object it is given, a watched
+prototype among them. `ssa_verify` takes a `check.deps` in code with binding dependencies or
+`Function.watches`. The code then has a validity byte and its entry tests it. A known method needs a validity byte: a
 compile made when none is left marks no target known (`candidates`), for either backend.
 
 `check.deps` is never hoisted or merged with another (it reads no operand, and neither

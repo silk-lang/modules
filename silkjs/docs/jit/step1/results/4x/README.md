@@ -59,6 +59,7 @@ On `ecc51b0` (release shell `~/bin/sjs-laneB-ecc51b0`; engine `~/bin/engine-b26e
 | the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
 | G3 (below) | every benchmark within 5% of M0 |
 | interpreter budget | not run: no engine file changed (F2's measurement of `b26e13b` stands) |
+| light check after merging F2's verification fix (`fafa985`) | `silk check` in the four packages pass; `silk test` in `jit`: 133 passed; `baseline_scripts.py`: 78 scripts agree; differential, the eight configurations, 500, seeds 64001 to 64500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 65001 to 65500: 500 agree; `am3` 92.8 per iteration |
 | light check after merging increment 5b and its R1 verification (`50c162f`) | `silk test` in `jit`: 131 passed; `baseline_scripts.py`, release shell: 77 scripts at thresholds 1, 5, 60 and both stress modes agree; differential, the eight configurations, 500, seeds 62001 to 62500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 63001 to 63500: 500 agree; `am3` 92.8 per iteration (152,492,549 in optimized code), as on `ecc51b0` |
 
 ## Numbers
@@ -115,3 +116,24 @@ shell, both measured on this machine in this session:
 | navier-stokes | 14,016,975,146 | 14,017,713,883 | +0.01% |
 
 Crypto (am3 is its kernel) moves most; RegExp's +0.76% matches R1's own reading (+0.72%).
+
+**G3 after merging F2's verification fix (`fafa985`, the branch at `6ac7902` with 4x).** M0 and
+the merged shell measured one after the other on this machine, on the same file paths:
+
+| benchmark | M0 | `fafa985` | change |
+| --- | ---: | ---: | ---: |
+| richards | 1,763,211,847 | 1,474,739,796 | -16.36% |
+| deltablue | 6,684,637,029 | 5,053,929,640 | -24.39% |
+| crypto | 25,085,530,475 | 12,985,783,296 | -48.23% |
+| raytrace | 21,060,708,645 | 21,553,850,633 | +2.34% |
+| earley-boyer | 19,330,369,824 | 20,213,147,458 | +4.57% |
+| regexp | 15,906,180,716 | 15,703,319,669 | -1.28% |
+| splay | 1,773,527,491 | 1,803,907,024 | +1.71% |
+| navier-stokes | 14,016,974,411 | 14,017,713,805 | +0.01% |
+
+Splay is back within 5% (+13.11% at `b1fb173d`, where the SSA verifier refused register code
+whose only dependency was a watch; F2's verification fixed that in `501424b`). No compile of
+RayTrace, EarleyBoyer or Splay is refused by the verifier now: `--jit-dump` shows only the front
+end's refusals (RayTrace 1, EarleyBoyer 3, Splay 1). RayTrace (+2.34%) and EarleyBoyer (+4.57%,
++0.37% at `ecc51b0`) moved with 5b and F2, not with 4x, and refused compiles do not explain
+them. M0's own RegExp count moved by 2% between this reading and the one above.

@@ -404,3 +404,16 @@ to 99500, all agree (register backend 1,074 compiles in `opt`), the eight x20 ru
 (the register counts above, Crypto 12 / 145 on this run). G3 against M0's recorded counts:
 Richards -9.28%, DeltaBlue -26.35%, Crypto -43.82%, RayTrace -0.83%, EarleyBoyer +0.37%,
 RegExp +0.77%, Splay -0.00%, NavierStokes +0.01%.
+
+**After merging increment 5b** (`f4240a1`, rebuilt): `silk check` in the four packages pass,
+`silk test` in `jit` 131 passed, `baseline_scripts.py` 78 scripts and `regexp_scripts.py` 7
+agree, seed 96056 passes, differential over the eight configurations, 500 programs, seeds
+99601 to 100100, all agree (register backend 3,166 compiles in `opt`), the eight x20 runs print
+`done`. G3 against M0's recorded counts: Richards -21.13%, DeltaBlue -24.38%, Crypto -44.83%,
+RayTrace +3.17%, EarleyBoyer +4.56%, RegExp +0.77%, **Splay +13.11%**, NavierStokes +0.01%.
+Splay's is not this verification's: the branch's own shell with 5b and F2 (`6e35438`) reads
+2,006.1M here too, 5b before F2 (`c110e4f`) 1,800.2M and F2 before 5b (`8391445`) 1,773.5M. With
+both, Splay optimizes 13 functions instead of 44, and 8 compiles are refused by the SSA
+verifier ("operand or result types do not fit the instruction", before the backend), so its hot
+code runs in baseline code (`noteSiteShape`, `refillFieldKey`, `baselineGetField` +170M). Handed
+to the owners of 5b and F2; G3 fails on the branch until it is fixed.

@@ -78,11 +78,13 @@ one-unit release builds, kept on this machine as `~/bin/sjs-laneC-r3d` and `~/bi
 | interpreter budget against `de946cf` | worst Splay +0.37%, as at R1; RegExp +2,175 instructions over R1's engine (below) |
 | G3 against M0 | before merging: every benchmark within 5%, RegExp +0.16%; merged with `f6592b9`: Splay +13.12%, from the branch, not R3; merged with `d241361`: every benchmark within 5%, Splay +1.79% (below) |
 
-The `regexps` flavour at the default 300 hot iterations takes about 2.7 minutes a program
-(node alone takes 45 seconds on most), so four 100-program chunks running together would have
-needed about 4.5 hours each. They were stopped after 198 programs, each one complete; the
-decision is that the 1,500 programs above are the step's check and the flavour is extra
-coverage, run from R4 on at `--hot 30`. The `opt-eager`, `opt-stress` and `opt-reconcile` set
+The `regexps` flavour ran at about 2.7 minutes a program, so four 100-program chunks running
+together would have needed about 4.5 hours each. They were stopped after 198 programs, each one
+complete; the decision is that the 1,500 programs above are the step's check and the flavour is
+extra coverage. The time was not the programs' (most run in well under a second): it was
+`differential.py` reducing every program where node alone differs, and the few programs that
+run to the 60-second timeout in every configuration. From R4 on the flavour runs with
+`--no-minimize` (and `--hot 30`), about 12 seconds a program. The `opt-eager`, `opt-stress` and `opt-reconcile` set
 runs with R5b, the increment that finishes the compiler.
 
 ## Numbers

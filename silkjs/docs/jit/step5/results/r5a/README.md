@@ -118,3 +118,50 @@ RegExp is 50.7M above R4 merged (15,098.7M), the same step as before merging.
 - **A first-unit set on a wide subject keeps every unit above 255 as a candidate**: the
   program's set is of Latin-1 units, so the skip stops at any unit above 255 and the program
   decides there.
+
+## Verification (lane C, independent)
+
+2 December 2026. Read: the diff of `ce02cea` against design 4.7, 4.8 and the R5a row of 10, the
+plan's row, and `regexp_exec` (stepMatches, rangeContains, classHas, foldCode, isWord, the
+Wide searches, skipToSetBits, greedyRun, backReference) for 16-bit subjects. The templates match
+the interpreter: the clipped class ranges, the bails of the case-insensitive steps (also from
+the search's skip and the folded back reference, the pushed word popped first), the word
+characters above 255, the first-unit set's stop at any unit above 255 (as `Wide.findAny` and
+`skipToSetBits`), and the registers each template uses.
+
+Checks on R5a as pushed: `silk check` in `jit`, `jit/shell`, `jit/embed-smoke` pass; `silk test`
+149 passed; `baseline_scripts.py` 85 scripts, `regexp_scripts.py` and the corpus agree. The
+corpus refusals in one process vary from run to run in both shells, by the programs the table
+holds when it fills: 3,056 to 3,063 compiled and `table-full` 9 to 16 (`literal` 205 or 206);
+`wide-unicode` 1,044, `size` 8 and 809 bails every time. G3 RegExp 15,149,422,277.
+
+Generators (`gen-r5a`, interpreter, `--jit-regexp=1`, `--jit-regexp=1 --jit-regexp-check`, node
+22): 94,800 random programs on R5a and 29,100 with the fix below, over all flag sets but u
+and v, each on a subject holding a unit
+above 255 and on its Latin-1 copy, with members above 255, ranges across 255, `\s`, `\S`,
+separators and folds; and focused sections: every one-character step of 55 patterns over all
+65,536 units in seven flag sets, the same quantified, the Kelvin sign, long s, µ, ÿ and their
+folds under i with back references, word boundaries next to units above 255, the search's skips
+with the first match at every position of subjects of 0 to 40 units, one program alternating
+Latin-1 and UTF-16 subjects past the 16 bails, stack growth and polls on wide subjects. No
+difference; two check runs that passed 90 s agree without a time limit. (Seeds whose
+interpreter run passed 90 s on the loaded machine, 61 files, were skipped.)
+
+**Fault: every wide compile asked the interpreter about all 65,280 units above 255 for each
+dot, any, space, not_space and word boundary step it built** (`Step.of`, `Step.ofWord`), about
+3.7M instructions a step; the design wants a compile in tens of microseconds. `/x\s/` on a UTF-16
+subject took 7.3M instructions for the whole process against 3.5M on a Latin-1 one; 200
+programs like `/^\s*(\S+)\s+(\S+)\s*$/` took 1.1 s of `regexp-ns`, 30 programs of 400 such steps
+3.8 s (their Latin-1 compiles 22 ms). Fixed: `regexp_x64_tables.Highs` holds each kind's ranges
+above 255, found once from the same predicate; the host keeps it for the process and
+`regexp_x64.compile` takes it (required). After the fix those 200 programs take 15 to 34 ms and
+the 30 take 37 to 61 ms (a loaded machine); test `wideCompilesFindEachHighOnce`. The checks
+above pass again (`silk test` 150) and every generator section agrees.
+
+G3 RegExp with the fix reads 15,471,324,885, but none of the difference is the regexp code: the
+regexp functions and the compile's predicate calls are unchanged (the benchmark's one wide
+program needs each kind once either way), and the 322M are in the engine's field cache
+(`refillFieldCached` +159M, `readFieldCachedNoting` +159M, `baselineGetField2` +62M), whose slots
+are chosen by the address of the reading bytecode: the host's one long-lived allocation moves
+the heap. Run with `GLIBC_TUNABLES=glibc.malloc.tcache_count=0`, R5a reads 15,150,792,283 and the
+fix 15,150,953,407.

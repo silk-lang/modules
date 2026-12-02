@@ -59,6 +59,7 @@ On `ecc51b0` (release shell `~/bin/sjs-laneB-ecc51b0`; engine `~/bin/engine-b26e
 | the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
 | G3 (below) | every benchmark within 5% of M0 |
 | interpreter budget | not run: no engine file changed (F2's measurement of `b26e13b` stands) |
+| light check after merging increment 5b and its R1 verification (`50c162f`) | `silk test` in `jit`: 131 passed; `baseline_scripts.py`, release shell: 77 scripts at thresholds 1, 5, 60 and both stress modes agree; differential, the eight configurations, 500, seeds 62001 to 62500: 500 agree; flavours `intloop,numloop,elements`, 500, seeds 63001 to 63500: 500 agree; `am3` 92.8 per iteration (152,492,549 in optimized code), as on `ecc51b0` |
 
 ## Numbers
 

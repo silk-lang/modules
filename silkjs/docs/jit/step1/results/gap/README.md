@@ -573,6 +573,74 @@ the light check again: `silk check` clean in the four packages, 154 tests passed
 agree at the three thresholds and both stress modes, the eight `x20` runs print `done`, and the
 differential on the eight configurations, 500, seeds 9,001 to 9,500, agrees.
 
+## X: values read in a loop only by exit records stay in their home
+
+Lane C's pressure spike (`../spike-pressure/README.md`) found that many of the values holding a
+register through Richards' hot loops are read there by nothing but exit records: their last read
+by code is behind them, or the loop that read them has ended. Each of those still held a
+register to the end of its interval, and under pressure the scan spilled something else, with
+moves at the loop's edges.
+
+The allocator now finds each value's last read by code (operands, `imm` slots and edge arguments;
+exit records and `inline.frame` do not count). From there to the end of the interval is the
+value's tail; a tail that starts inside a loop starts at the end of that loop instead, since the
+value is read again on the next turn. The tail's part of the unit is in the value's home from
+the start (its segments are pre-spilled), and the exits there name the home. A value with a tail
+is stored at its definition.
+
+Decision: a value gets a tail only when it is defined before a loop its tail reaches (lane C's
+"X outer" rule). For a value defined inside the loop, the store at the definition would run on
+every turn and cost what the register saved; for one defined before it, the store runs once
+outside. The rule applies to every class, `f64` and value pairs included, because the exit only
+reads the home and the store is one move per word either way.
+
+Measured on the pushed `d1d1a9b` (the (d) commit merged with lane C's held mode):
+
+| | `d1d1a9b` | this commit |
+| --- | ---: | ---: |
+| Richards optimized code over the run (`code:opt`, breakdown.py, gate lines 650M/800M) | 899.8M | 873.3M |
+| function 9 over the run (opclass, per iteration x 3,830,889) | 820.5M | 794.3M |
+| function 9, per schedule-loop iteration (gate lines 152.0/187.0) | 214.2 | 207.3 |
+| frame moves an iteration | 24.13 | 17.97 |
+| register moves an iteration | 15.06 | 14.37 |
+| JIT compiler (the compile cost measure) | 223.0M | 223.4M |
+| `am3` golden, spills (homes) | 13 (168) | 8 (160) |
+
+Tests: `x64_ra_tests.exitOnlyTailsStayHome` (a value read before a loop and then only by the
+loop's exits takes no register there: no spills, the exits name its home; it fails with tails
+off) and script [`t111`](../../../../modules/jit/tests/baseline/t111.js) (an object, a string, a
+double, a `value` pair, a block parameter joined before the loop and a value live across calls,
+each read before a loop and then named by its exits; the loops leave on an overflow, a field
+that changes type, an element that is not an int32 and a replaced call target; its output
+matches node).
+
+Checks on this commit:
+
+| check | result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | clean |
+| `silk test --timeout 900` in `jit` | 155 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 94 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| the eight `x20-<bench>.js` | all print `done` |
+| memcheck, dev shell, `t79`, `t110` and `t111` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 9 runs, output equal across modes |
+| differential, the eight configurations, 1,500, seeds 10,001 to 11,500 | 1,499 agree; seed 10,472 is kept because `plain` and `observed` time out at 60 s while every JIT configuration finishes (the interpreter needs 67.5 s; run without the limit, `plain`, `opt` and `opt-stress` print the same output). Register backend in `opt` 9,684 compiles, `opt-eager` 14,967, `opt-stress` 20,386, `opt-reconcile` 14,970 |
+| flavours `loop,frames,calls,fields,elements`, 500, seeds 11,001 to 11,500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 4,810 compiles |
+| G3 | every benchmark within 5% of M0 (below) |
+| interpreter budget, `scripts/check.py` | not run: no engine file changed |
+
+**G3, by instruction count**, against the M0 readings above:
+
+| benchmark | M0 | this commit | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,104,677 | 1,254,340,492 | -30.28% |
+| deltablue | 6,731,993,439 | 4,999,087,497 | -25.74% |
+| crypto | 25,289,744,767 | 12,426,257,198 | -50.86% |
+| raytrace | 21,115,632,327 | 21,064,933,408 | -0.24% |
+| earley-boyer | 19,389,694,366 | 19,508,301,316 | +0.61% |
+| regexp | 15,625,587,528 | 15,060,187,565 | -3.62% |
+| splay | 1,810,591,080 | 1,814,514,847 | +0.22% |
+| navier-stokes | 14,052,886,093 | 14,055,885,939 | +0.02% |
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

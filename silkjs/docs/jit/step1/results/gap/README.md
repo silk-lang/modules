@@ -343,6 +343,100 @@ Read side by side in this session with `--jit-dump` (`code:opt`, JIT compiler): 
 2,049.5M, 6,988.6M and 2,076.6M (in Crypto's `am3` the list of `this.array` takes the register
 `this` was in, which is then read from its home once more per call).
 
+## Compile cost, the gate finding
+
+The 5b note recorded the JIT compiler at +59% over M0 on Richards, and the coordinator's reading at
+the branch head had it at +80% (358.6M against 198.9M); the plan allows 30% at the gate (plan
+5.4). This item finds where the growth is and removes what is waste, without changing any
+emitted code.
+
+**How it is measured, and a correction.** The `jit-compiler` category of `breakdown.py` matches
+`silkjs-jit:` and so also counts the runtime helpers that compiled code calls (`jit_helpers`,
+`jit_runtime`), and with `--jit-dump` it counts the dump's formatting too. On Richards at the head,
+`jitDisplaced` alone is 35.2M of that category (0.25M at M0, where no register code called it).
+The numbers below are therefore taken without `--jit-dump`, `valgrind --tool=callgrind $S
+--jit-opt=20 --jit-threshold=20 x20-<bench>.js`, summing the functions the category's pattern
+matches and leaving out `jit_helpers.silk` and `jit_runtime.silk`. Decision: this is the compile
+cost the gate compares; the category as it was is given in the last column for Richards, so the
+earlier figures can be followed.
+
+Where the growth was, Richards, head `3d90fb3` against M0 (self cost): `x64_ra` +46.6M, with
+`Assignment.coversStart` 15.0M (every edge and every arm's jump asked every value of the function
+whether it lives into the target), `liveAcross` 6.5M (every safepoint walked every value);
+`ssa_simplify` and `Function.compact` +50M together (the uncounted pipeline simplifies and
+compacts more often, and every compaction copies every exit slot); `ssa_opt_hoist.hoist` +8.0M,
+almost all of it `closureOf`, which looked through the whole loop for an inlined callee's
+`inline.frame` once for every instruction of that callee's body in the loop.
+
+Three changes, each leaving every byte of code the same:
+
+1. `x64_ra`: per block, the roots live where it starts, built once from the intervals (a root
+   covers the starts of a run of blocks in the layout order, found by binary search);
+   `edgeMoves` and `jumpTo` walk that list (`coveringCount`, `coveringAt`) and `coversStart` is
+   gone. The liveness pass walks the set bits of the live set where it walked every value, and
+   takes each header's loop end from one pass over the edges where it searched every block per
+   block.
+2. `x64_ra.liveAcross` walks the roots by the start of their interval and stops at the position
+   asked about, then puts what it found in value order, the order the spills and stack maps use.
+3. `ssa_opt_hoist`: per loop, the answer of the search for each inlined callee's `inline.frame`
+   is kept (`frameIn`) and thrown away when an `inline.frame` moves out of the loop; whether its
+   closure is defined outside the loop is still asked each time, since that changes as the walk
+   moves instructions out.
+
+JIT compiler instructions, millions, by the measure above:
+
+| benchmark | M0 `025179d` | head `3d90fb3` | this commit | against M0 before | after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 180.9 | 269.0 | 218.7 | +48.7% | +20.9% |
+| deltablue | 307.4 | 358.0 | 346.5 | +16.5% | +12.7% |
+| crypto | 1,560.4 | 1,939.6 | 1,866.5 | +24.3% | +19.6% |
+| raytrace | 816.3 | 884.7 | 883.3 | +8.4% | +8.2% |
+| earley-boyer | 517.9 | 546.9 | 546.7 | +5.6% | +5.6% |
+| regexp | 287.8 | 252.9 | 252.9 | -12.1% | -12.1% |
+| splay | 115.8 | 140.8 | 137.9 | +21.6% | +19.1% |
+| navier-stokes | 260.4 | 261.1 | 261.1 | +0.3% | +0.3% |
+
+On Richards the three steps read 238.9M, 234.9M and 218.7M; the category as `breakdown.py`
+counts it (with the helpers, no dump) reads 182.5M at M0, 306.0M at the head, 255.7M now.
+
+**Same code.** `--jit-dump` of the eight x20 runs with address randomization off
+(`setarch -R`), the `jit: cost` timing lines left out, compared with the head's shell: equal on
+seven. Crypto's dump differs, and differs between two runs of the head's shell too (which
+functions tier up when depends on timing), so it says nothing either way.
+
+**What is left.** Richards' remaining growth is the uncounted pipeline's simplify rounds and
+compactions (`simplifyFrom` 16.3M self, `compact` 36.0M, `copySlots` 11.2M, `fixSlots` 9.0M;
+each compaction and each `fixSlots` rewrites every exit slot) and the allocator's `scan` (5.5M).
+Fewer compactions would need each pass of `ssa_repr.narrow` and `simplifyFrom` to say whether it
+changed anything; that is not done here, since the gate is met with room.
+
+Checks on this commit:
+
+| check | result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | clean |
+| `silk test --timeout 900` in `jit` | 149 passed, 0 failed (the allocator tests read the same homes and spills through `coveringAt`) |
+| `baseline_scripts.py`, release shell | 85 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| memcheck, dev shell, `t79` and `t102` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 6 runs, output equal across modes |
+| the eight `x20-<bench>.js` | all print `done` |
+| differential, the eight configurations, 1,500, seeds 1 to 1,500 | 1,500 agree; register backend in `opt` 9,734 compiles, `opt-eager` 14,954, `opt-stress` 20,212, `opt-reconcile` 14,947 |
+| flavours `loop,hoists,method,frames,calls`, 500, seeds 9001 to 9500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 3,892 compiles |
+| G3 | every benchmark within 5% of M0 (below) |
+| interpreter budget, `scripts/check.py` | not run: no engine file changed |
+
+**G3, by instruction count**, against the M0 readings of `~/bin/sjs-m0-025179d` above:
+
+| benchmark | M0 | this commit | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,104,677 | 1,302,939,632 | -27.58% |
+| deltablue | 6,731,993,439 | 5,022,814,090 | -25.39% |
+| crypto | 25,289,744,767 | 12,791,912,562 | -49.42% |
+| raytrace | 21,115,632,327 | 21,576,388,309 | +2.18% |
+| earley-boyer | 19,389,694,366 | 20,284,130,444 | +4.61% |
+| regexp | 15,625,587,528 | 15,192,004,258 | -2.77% |
+| splay | 1,810,591,080 | 1,844,955,729 | +1.90% |
+| navier-stokes | 14,052,886,093 | 14,055,852,225 | +0.02% |
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

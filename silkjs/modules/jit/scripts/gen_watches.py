@@ -11,7 +11,9 @@ here has a class, sometimes under a middle prototype, whose method a small funct
 (from its argument or from a field of it) twice with a store between the reads: by the one shape its site saw, by the two it saw, an
 add, an inlined body's store (a helper's prototype method, read from a global or from a
 field of the argument, or a plain function), a store of
-another property, in a loop, after a call that changes a global the function folds. A driver
+another property, in a loop, after a call that changes a global the function folds, a call on
+one arm of a join and a store on the other, a loop whose call comes last and read first. The
+class's prototype is sometimes an object literal, of the shape the store's site saw. A driver
 warms the function on ordinary objects, then hands the store the class's prototype, its
 middle prototype or a prototype above it, with a new method, a value that is no function, or
 a getter, and calls again. A program passes when every configuration prints what the
@@ -45,14 +47,19 @@ class WatchGen:
         if middle:
             L.append('C%d.prototype = Object.create(P%d.prototype); C%d.prototype.constructor = C%d;' % (n, n, n, n))
         on = self.pick(['P', 'C']) if middle else 'C'
-        L.append('%s%d.prototype.m = function () { return this.v + %d; };' % (on, n, n))
+        if not middle and self.chance(0.3):
+            # An object literal for the prototype: before it is watched it has the shape of
+            # every { m: ... } literal, which a keyed store's site may have seen.
+            L.append('C%d.prototype = { m: function () { return this.v + %d; } };' % (n, n))
+        else:
+            L.append('%s%d.prototype.m = function () { return this.v + %d; };' % (on, n, n))
         L.append('var K%d = %d;' % (n, self.r.randint(1, 9)))
         return L, middle
 
     def store(self, n, via):
         """The statement between the two reads, and how the driver warms its target; `via`
         when the receiver is a field of the argument, which then also holds a helper (h)."""
-        kinds = ['keyed', 'site', 'add', 'helper', 'plain', 'other', 'loop', 'global', 'two']
+        kinds = ['keyed', 'site', 'add', 'helper', 'plain', 'other', 'loop', 'global', 'two', 'join', 'loopcall']
         if via:
             kinds += ['field', 'field']
         kind = self.pick(kinds)
@@ -79,6 +86,12 @@ class WatchGen:
             s = 'for (var j = 0; j < 2; j++) { r = r + o.m(); t.m = w; }'
         elif kind == 'global':
             s = 'g%d(t, w);' % n
+        elif kind == 'join':
+            # A call on one arm, a store on the other, the read after the join.
+            s = 'if (J%d++ & 1) g%d(t, w); else t.m = w;' % (n, n)
+        elif kind == 'loopcall':
+            # The call last in the body, the read first: the read after the back edge.
+            s = 'for (var j = 0; j < 2; j++) { r = r + o.m(); t.m = w; g%d(t, w); }' % n
         else:
             s = 't.m = w; t.m = w;'
         return kind, s, warm
@@ -96,6 +109,7 @@ class WatchGen:
             'var HW%d = new HP%d();' % (n, n),
             'function put%d(o, v) { o.m = v; }' % n,
             'function g%d(t, w) { K%d = K%d + 1; }' % (n, n, n),
+            'var J%d = 0;' % n,
             'function R%d(o, t, w) {' % n,
             '  var r = 0;',
             '  var s = %s;' % read,

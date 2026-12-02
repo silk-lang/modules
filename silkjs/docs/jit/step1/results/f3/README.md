@@ -221,7 +221,7 @@ not reachable by a script; `t76.js` still checks that the answers are right. Not
 | differential, `plain,opt-eager,opt-stress`, 1500, `--timeout 60`, seeds 40001 to 41500 | 1500 agree |
 | differential, the eight configurations, flavours `method,protos`, 500, seeds 50001 to 50500 | 500 agree |
 | F3 generator (below), the F3 shell `1d7b245` against its engine, seeds 1 to 1600 | 1600 agree |
-| F3 generator, `dde7e2d` shell against its engine, seeds 5001 to 6600 | 1600 agree |
+| F3 generator, `dde7e2d` shell against its engine, seeds 5001 to 6600 | 1600 agree (and again on the merged shell, below) |
 
 **The generator.** A Python generator of programs aimed at F3, each run on the plain engine and
 on the shell at `--jit-opt=2 --jit-threshold=1`, `--jit-opt=20 --jit-threshold=20`,
@@ -264,6 +264,24 @@ All within 0.5%. RegExp is now the closest, at +0.48%: it is the branch's (`7e08
 this fix, gives 1,171,098,717; the note's `3fc9929` gave 1,168,846,676, so the merge of the
 increment 4 verification and R2 added about 2.25M), not F3's; the next engine change that
 touches RegExp's paths should know it has 0.02% left.
+
+**After merging the branch (the known-read fix, `72d3359`).** That fix makes register code take
+the known read path at all (`known-reads` was 0 on every program before it), so F3's change to
+`x64_opt_objects.knownOne` and `knownArms` was exercised only from then on; the checks were run
+again on the merged shell (`1cab933`): `silk check` in the four packages pass, `silk test` in
+`jit` 129 passed, `baseline_scripts.py` 59 scripts agree in every mode, differential on the
+eight configurations 500 (seeds 60001 to 60500) and 500 more with flavours `method,protos`
+(seeds 70001 to 70500) agree, and the first generator's 1,600 programs (seeds 5001 to 6600)
+agree again. A second generator was written for register code, in t77's form: call-free
+functions `p.a.m() + '/' + p.b.m()` over two to four constructors whose prototypes hold the
+methods (ordinary names, `NaN`, `Infinity`, `length`, `callee`, `valueOf`), warmed by ordinary
+receivers over one or several shapes, then given String wrappers of every kind, arguments
+objects, fast, slow and holey Arrays, typed arrays and Proxies, moved to those prototypes or
+used as the prototype of an ordinary receiver; then a method is redefined or deleted, own
+methods are added, or the prototypes change, and the functions are warmed and met again. On the
+merged shell 24 of its first 40 programs place known reads in register code (t76 places 5);
+its 1,600 programs (seeds 1 to 1600) agree in the four optimizer configurations. With these,
+4,800 generated programs in all, no disagreement.
 
 **Unresolved:** nothing in F3. The RegExp margin above is for whoever owns the R2 or increment 4
 merge to look at.

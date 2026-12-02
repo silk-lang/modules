@@ -135,3 +135,45 @@ kernel; neither is started here.
 - **Astral ranges come from the predicate at 0x10000**, not from a table of every code point:
   `stepMatches` answers the same for every code point above 0xffff for these steps (no astral
   character is white space or a line terminator).
+
+## Verification
+
+An independent verification of R5b (`5332579`) and the R5a follow-up (`c2943e0`) found one
+fault, fixed with this section.
+
+- **A range32 class ending at 0xffff held every astral character in compiled code.** Under u
+  or v, `[\u0100-\uffff]`, `[\0-\uffff]` and `[^\u{10000}-\u{10FFFF}]` compile to `range32`
+  (32-bit bounds), whose last range ends at 0xffff. `regexp_exec.rangeContains` applies the
+  rule that 0xffff stands for every code point above it to 16-bit tables only, so the
+  interpreter matches no astral character with these classes. Their step's ranges above 255
+  were exactly `[256, 0xffff]`, which `Step.allHigh` read as "every character above 255", and
+  `testHigh` jumped to the member label for a code point of a surrogate pair too:
+  `/[\u0100-\uffff]/u.exec("a\u{1F600}")` matched at 1 natively and failed in the interpreter.
+  `allHigh` now takes the highest character the code reads (`Emitter.top`: 0x10ffff under u or
+  v on UTF-16 subjects, else 0xffff). Under u or v a step holding every character above 255
+  (`[^]`, `.` with s, a 16-bit class ending at 0xffff) still takes the shortcut, now with the
+  range `[256, 0x10ffff]`.
+- **The u-mode test compiled few of its own patterns.** `UNICODE_PATTERNS` spelled each
+  backslash twice in the Silk literal, so the regexp source held two backslashes:
+  `\\u{1F600}` and the like failed to parse and were skipped without a difference, and
+  `\\ud83d` matched a literal backslash. The patterns now hold one backslash, the three classes
+  above are added, and the test requires every one of its 21 patterns to compile in its four
+  flag sets (84 programs). Without the fix the test reports the astral matches.
+
+Checks after the fix: `silk check` in `jit`, `jit/shell` and `jit/embed-smoke` pass; `silk test
+--timeout 900` in `jit` 152 passed; baseline scripts (87), regexp scripts (7) and the corpus
+(107,060 lines) agree in every configuration; the corpus in one process compiles 4,061
+programs, refused `literal` 248, `size` 12, `table-full` 8, no `wide-unicode` or
+`unsupported-*`.
+
+Generators against the interpreter, `--jit-regexp=1`, `--jit-regexp=1 --jit-regexp-check` and
+node 22 on UTF-16 subjects under u and v (with g, i, m, s, y): random programs (astral and
+lone-surrogate literals, classes and ranges across the BMP's end, `\p{...}`, v-mode set
+operations and `\q{...}`, lookbehind and back references) on 176 seeds, over 349,000 cases;
+focused sections on single steps and their quantifiers, v-mode classes, lookbehind and back
+references across pairs, empty matches under gu, stack growth and polling on long astral
+subjects, Latin-1 sets of 1, 2, 3, 253, 254 and 255 members and their negations, and the
+literal search on lengths 0 to 70. With the fix no compiled answer differs from the
+interpreter's. The differences from node are all the interpreter's (a start inside a pair,
+split and match on astral subjects). x20-regexp under callgrind, as `g3.sh` runs it:
+15,103,989,106 instructions (the head before the fix: 15,104,175,435).

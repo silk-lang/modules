@@ -461,10 +461,10 @@ nothing, and ask for no hint.
 | JIT compiler (the compile cost measure) | 221.1M | 220.5M |
 
 One merged interval can hold a register longer than the two did, but the operand was live over
-the result's whole range already in every case measured: Crypto's `am3` allocation now spills
-10 values where it spilled 12, and its homes take 168 bytes where they took 184 (the golden
-text in `x64_ra_tests` is updated; `v29`, the array of `this.array`, stays in r9 through the
-loop). Tests: `checkedArraysShareTheirOperand` (the result has the operand's root and no
+the result's whole range already in every case measured: Crypto's `am3` allocation spilled 10 values where it spilled 12 before lane B's
+counted loops, and with them merged spills 13 where it spilled 14, its homes taking 168 bytes
+where they took 176 (the golden text in `x64_ra_tests` is updated; the two checked arrays have
+no intervals, and `v27` and `v29` stay in r10 and r9 until the loop's first safepoint). Tests: `checkedArraysShareTheirOperand` (the result has the operand's root and no
 interval; it fails with the alias off), script [`t109`](../../../../modules/jit/tests/baseline/t109.js)
 (array checks and null checks whose operand is read again after them, across back edges and
 calls, with a non-array, a holey array and a list that ends early taking the exits).
@@ -495,6 +495,11 @@ Checks on this commit:
 | regexp | 15,625,587,528 | 15,146,797,357 | -3.06% |
 | splay | 1,810,591,080 | 1,845,487,403 | +1.93% |
 | navier-stokes | 14,052,886,093 | 14,055,869,141 | +0.02% |
+
+Merged with lane B's counted loops (`dc98bda`), the light check again: `silk check` clean in the
+four packages, 154 tests passed, 91 scripts agree at the three thresholds and both stress modes,
+the eight `x20` runs print `done`, and the differential on the eight configurations, 500, seeds
+6,001 to 6,500, agrees.
 
 ## Handovers
 

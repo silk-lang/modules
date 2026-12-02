@@ -95,7 +95,7 @@ schedule-loop iteration of function 9 (`runRichards` with `schedule` and the tas
 inlined; region 8 and its 3,830,889 iterations as at M0 and MCD). Iterations over the run:
 4.277M (the guard study's conversion).
 
-Three builds:
+Four builds:
 
 - **First 1b reading**, `17f06fa` (the increment with its fixes, kept as
   `~/bin/sjs-laneA-17f06fa`): F1 and F6 active; F4 and F5 merged but not reaching register code
@@ -104,7 +104,10 @@ Three builds:
 - **Second 1b reading**, the merged tree `c110e4f` (kept as `~/bin/sjs-laneA-c110e4f`): with
   lane B's known-read fix (`72d3359`, `results/kr`: F4 and F5 now reach register code, 114
   known reads on the x20 run) and F3 (`1d7b245`, `results/f3`). F2 had not landed. Files
-  `*-1b.txt`.
+  `*-1b-second.txt`.
+- **Third 1b reading**, the tree merged as M5b (`6e35438`, kept as `~/bin/sjs-laneA-6e35438`):
+  F2 (`8e787af`, `results/f2`) landed while the checks ran, so F1 to F6 are all merged and reach
+  register code. Files `*-1b.txt`. This is the reading the rule reads.
 - **1a**, the measurement branch `m/step1-1a` (local, never merged or pushed; `8ee39c2` on the
   first reading's tree, kept as `~/bin/sjs-step1-1a-8ee39c2`): the counted pipeline's ownership
   and borrow passes, then `ssa_uncount` keeps every count that pipeline keeps as a temporary
@@ -117,47 +120,50 @@ Three builds:
   fix and F3 change what both builds run alike, so 1a's difference to 1b (the counts, 402M)
   stands; the 1a column is not the merged tree's.
 
-| | first 1b | second 1b | 1a | slot backend at MCD (`d471964`) |
-| --- | ---: | ---: | ---: | ---: |
-| optimized code over the run (`code:opt`) | 1,218.5M | 1,087.7M | 1,620.9M | 1,386.0M |
-| whole run | 1,655.7M | 1,524.7M | 2,097.2M | 1,712.5M |
-| function 9, per schedule-loop iteration | 290.1 | 258.7 | 386.9 | 323.3 |
-| frame and spill moves, share of optimized code | 8.5% (103.1M) | 9.4% (102.5M) | 11.2% (181.5M) | |
-| register moves, share | 9.5% (115.9M) | 13.0% (141.6M) | 11.2% (181.7M) | |
-| count updates (1a's `count`) | | | 16.6% (268.4M; 13.15 an iteration) | |
-| Richards functions on the register backend | 13 of 13 | 13 of 13 | 13 of 13 | 0 of 13 |
+| | first 1b | second 1b | third 1b | 1a | slot backend at MCD (`d471964`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| optimized code over the run (`code:opt`) | 1,218.5M | 1,087.7M | 1,045.4M | 1,620.9M | 1,386.0M |
+| whole run | 1,655.7M | 1,524.7M | 1,488.8M | 2,097.2M | 1,712.5M |
+| function 9, per schedule-loop iteration | 290.1 | 258.7 | 248.4 | 386.9 | 323.3 |
+| frame and spill moves, share of optimized code | 8.5% (103.1M) | 9.4% (102.5M) | 9.8% (102.5M) | 11.2% (181.5M) | |
+| register moves, share | 9.5% (115.9M) | 13.0% (141.6M) | 12.0% (125.5M) | 11.2% (181.7M) | |
+| count updates (1a's `count`) | | | | 16.6% (268.4M; 13.15 an iteration) | |
+| Richards functions on the register backend | 13 of 13 | 13 of 13 | 13 of 13 | 13 of 13 | 0 of 13 |
 
 The guard study's predictions for what has landed and reaches register code: 1b on today's
-SSA 876M (841M to 912M), less F1 66M, F6 37M, F4 and F5 70M (16.4 an iteration) and F3 29M
-(6.7) for the second reading, about 674M; 1a 1,010M to 1,111M. The second reading is 1.61
-times that, the first 1.58 times its own (773M); 1a is 1.46 to 1.60 times its range.
+SSA 876M (841M to 912M) less F1 to F6 (66M, 36M, 29M, 54M, 16M, 37M), 638M (612M to 665M)
+for the third reading; 674M for the second (no F2), 773M for the first (F1 and F6 only); 1a
+1,010M to 1,111M. The third reading is 1.64 times its prediction, the second 1.61, the first
+1.58; 1a is 1.46 to 1.60 times its range.
 
-**The numbers the plan's rule reads** (second reading):
+**The numbers the plan's rule reads** (third reading, every F item merged):
 
-- richards1bM = 1,087.7.
-- richards1aM = 1,620.9.
-- pendingSavingsM = 36.4: F2's predicted 8.5 an iteration at 4.277M iterations, the one F item
-  not merged when this reading was taken (F1, F3, F4, F5 and F6 are merged and reach register
-  code).
-- projectedM = 1,087.7 - 36.4 = 1,051.3.
+- richards1bM = 1,045.4.
+- richards1aM = 1,620.9 (the 1a build on the first reading's tree, decision 9).
+- pendingSavingsM = 0: F1 to F6 are merged and reach register code.
+- projectedM = 1,045.4 - 0 = 1,045.4.
 
-(The first reading gave 1,218.5 - (8.5 + 6.7 + 16.4) x 4.277 = 1,218.5 - 135.2 = 1,083.3.)
+The earlier readings, each with the F items it lacked: first 1,218.5 - (8.5 + 6.7 + 16.4) x
+4.277 = 1,083.3; second 1,087.7 - 8.5 x 4.277 = 1,051.3. Each item, once it reached register
+code, took off about what the guard study predicted (F4, F5 and F3 together 130.8M against
+99M; F2 42.3M against 36M), so the projections agree with the third reading to 4%.
 
 **projectedM is above 800. By the plan's early-stop rule (plan.md, increment 5b, first
 reading) the lane work that builds on the backend, 6N, 6R and 7, pauses, and these numbers go
 to Julia before the old path is deleted.** The front-end items delivered what was predicted
-(the known-read fix and F3 took 130.8M off, against 99M predicted for F4, F5 and F3); what
+(the known-read fix and F3 took 130.8M off, against 99M predicted for F4, F5 and F3; F2
+42.3M, against 36M); what
 does not hold is the register model's picture of the backend's code: values in registers with
 almost no spill code, and the slot backend's register moves and jumps at half.
 
-**Where function 9's 258.7 an iteration go** (second reading, `opclass`, roles): heap loads and
-stores 77.2, checks (compare and branch) 53.2 (shape 11.1, tag 7.5, other 5.3: the known
-reads' holder and arm tests), other compares and branches 49.7, register moves 34.1, frame and
-spill moves 24.5, jumps 10.6, arithmetic 4.5, count updates 4.4 (stores' old values). By
-operation: `get.field` 112.5 (18.85 reads at 6.0 each), `put.field` 52.2, `branch` 18.5,
-`jump` 14.9, `to.optref` 10.4, `equals` 8.5. The model's whole iteration after F1 to F6 is 149.2.
+**Where function 9's 248.4 an iteration go** (third reading, `opclass`, roles): heap loads and
+stores 77.2, checks (compare and branch) 47.8 (shape 11.1, tag 8.1, other 2.1), other compares
+and branches 48.7, register moves 30.3, frame and spill moves 24.5, jumps 10.6, arithmetic
+4.5, count updates 4.4 (stores' old values). By operation: `get.field` 101.2 (18.85 reads at
+5.4 each), `put.field` 52.2, `branch` 18.5, `jump` 14.9, `to.optref` 10.4, `equals` 8.5. The
+model's whole iteration after F1 to F6 is 149.2.
 
-**Spills** ([`allocation-richards-fn9-1b.txt`](allocation-richards-fn9-1b.txt), the
+**Spills** ([`allocation-richards-fn9-1b.txt`](allocation-richards-fn9-1b.txt), second reading, the
 `Assignment.print` of function 9 condensed to its value lines and each safepoint's counts):
 1,608 bytes of homes, 41 units spilled for want of a register, 17 hard safepoints (the calls:
 the setup's `new`s and `add*Task`s, and the task dispatch's fallback call inside the loop) and
@@ -172,17 +178,18 @@ and the 49.7 compares and branches that are no checks are the rest of the gap. D
 registers across reads of one object, intervals with holes) is where the gray-zone week would
 start.
 
-**Compile cost**, noted for the gate session (plan 5.4): the JIT compiler runs 310.6M
-instructions on the Richards x20 run against M0's 198.9M (+56%), above the 30% the plan
+**Compile cost**, noted for the gate session (plan 5.4): the JIT compiler runs 315.6M
+instructions on the Richards x20 run (third reading) against M0's 198.9M (+59%), above the 30% the plan
 allows at the gate. The register backend now compiles every Richards function, and per
 safepoint it walks every value several times (`liveAcross` from `layHomes`, `spill`, `mapOf`,
 `reload`, `liveRegisters`): Richards' function 9 has 74 safepoints and some 1,500 values.
 
 ## Checks (full level), on `wt/laneA`
 
-Two trees: `17f06fa` (the increment with its fixes; the engine unchanged, `plain` and
-`observed` on `~/bin/engine-e05b2da`), and the final merged tree `c110e4f` (with Step 5 R1 and
-R2, the increment 4 verification, lane B's known-read fix and F3; its own release engine).
+Three trees: `17f06fa` (the increment with its fixes; the engine unchanged, `plain` and
+`observed` on `~/bin/engine-e05b2da`), the merged tree `c110e4f` (with Step 5 R1 and R2, the
+increment 4 verification, lane B's known-read fix and F3; its own release engine), and the tree
+merged as M5b, `6e35438` (with F2 too), on which the light level ran again after a rebuild.
 
 | Check | Result |
 | --- | --- |
@@ -196,14 +203,18 @@ R2, the increment 4 verification, lane B's known-read fix and F3; its own releas
 | memcheck, dev shell, `t53` to `t69` at `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3` and `--jit-reconcile-every-safepoint` | 0 errors in 54 runs, output equal to the release shell's: `t53` to `t65` (and `t66` plain and stress) on `17f06fa`'s dev shell, `t66` to `t69` on `c110e4f`'s |
 | the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` (both trees) |
 | G3 | every benchmark within 5% of M0 by instruction count (below) |
+| after merging F2, `6e35438` (light): `silk check` in the four packages, `silk test`, `baseline_scripts.py`, the eight x20 runs, differential 500 on the eight configurations (seeds 9001 to 9500, its own engine) | pass; 130 passed; 77 scripts agree in every mode; all print `done`; 500 agree |
 | `embed-smoke` | `silk check` passes (G8) |
 | interpreter budget | not run: 5b changes no engine file (the merged engine changes are R1's and F3's, each budgeted by its lane) |
 | `scripts/check.py --skip-bench` | not run: no engine file changed |
 
-**Functions on the register backend** (`--jit-stats`, x20 runs, `c110e4f`), optimized-register /
-optimized-slots (at M5a): richards 13 / 0 (2 / 12); deltablue 68 / 43 (18 / 93); crypto 67 / 99
-(1 / 166; Crypto's compile count varies run to run); raytrace 67 / 64 (8 / 127); earley-boyer
-17 / 18 (4 / 30); regexp 1 / 7 (0 / 8); splay 23 / 21 (2 / 42); navier-stokes 0 / 3 (0 / 3).
+**Functions on the register backend** (`--jit-stats`, x20 runs), optimized-register /
+optimized-slots at `c110e4f`, at `6e35438` (with F2) and at M5a: richards 13 / 0, 13 / 0
+(2 / 12); deltablue 68 / 43, 56 / 41 (18 / 93); crypto 67 / 99, 64 / 106 (1 / 166; Crypto's
+compile count varies run to run); raytrace 67 / 64, 60 / 64 (8 / 127); earley-boyer 17 / 18,
+17 / 18 (4 / 30); regexp 1 / 7, 1 / 7 (0 / 8); splay 23 / 21, 4 / 9 (2 / 42); navier-stokes
+0 / 3, 0 / 3 (0 / 3). The counts move with F2 on DeltaBlue, RayTrace and Splay (not traced here;
+every run prints `done`).
 What keeps the rest on the slot backend is increment 6's: the array natives, concatenation,
 `get.length`, `truthy`, `put.var`, `instanceof`, `typeof`, scope reads, `neg`, `mod`, `shr`,
 `toint32`, general element accesses.

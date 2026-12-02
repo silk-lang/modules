@@ -116,3 +116,11 @@ No engine file changed, so the interpreter rule does not apply.
   - `gen_watches` 1500 programs (seeds 3001 to 4500): 0 failed.
   - `gen_calls` 600 programs: 0 failed.
   - memcheck of t105 and t79 in the dev shell, plain and both stress modes: 0 errors.
+
+After merging the branch (R4, R5a, the check.deps verification; regexp source came in), on the
+rebuilt shell (rm2):
+
+- `silk test` in jit: 150 passed, 0 failed.
+- baseline scripts: 86 scripts agree (t104, t105, t106 included).
+- differential, 8 configurations x 500 (seed 78501): 500 agree; flavours x 500 (seed 79501): 500 agree.
+- `gen_watches` 300 programs (seeds 12001 to 12300): 0 failed.

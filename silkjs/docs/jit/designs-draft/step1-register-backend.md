@@ -725,6 +725,38 @@ same `check.array` result. As with `I32_PROVEN`, it cannot check the proof itsel
 removing two of them would need exits that compute a value. A loop whose test is on the
 parameter rather than its stepped value (a `while` whose test comes first) is left alone.
 
+### 5.9 Products whose sign of zero nothing reads (`jit/src/ssa_zero.silk`, after 4x)
+
+A `mul.i32` exits when its product is -0 (a zero with a negative factor), since an i32 cannot
+hold it. The pass runs after `ssa_counted` (`PASS_ZERO`; `--jit-no-zero` turns it off) and drops
+that test where nothing that follows can tell -0 from +0.
+
+**Taint.** A product without the test may be +0 where the interpreter would hold -0. The
+taint follows the arithmetic: `a + b` is -0 only when both are, so a sum with an untainted i32
+(an Int, never -0) is exact; `a - b` is tainted when `a` is; a product with a tainted factor is
+tainted. Block parameters take the taint of their edges' arguments.
+
+**Readers.** The bitwise operators and shifts, `cmp.i32`, `imul.i32` and an index (`get.elem`,
+`check.index`, `put.elem`'s k) give the same for both zeros and end the taint. Any other use reads
+the sign: a box, a conversion to a double, a call. So does an exit that names a tainted value as
+a local, a parameter or a slot of an inlined frame, since the interpreter gives a debugger
+those, and any slot of an exit that is not a guard's (a poll, a call's throw exit), which can
+hand the frame to the interpreter where it stops. On the operand stack of a guard's exit, the
+pass follows the bytecode from the exit's pc with an abstract stack (`reads`). Each operand is
+tainted, an Int, or unknown, and the walk takes every path until no operand is tainted. The
+arithmetic, the stack shuffles, the bitwise operators, comparisons, branches and an index carry or
+end the taint. Any other opcode that pops a tainted operand reads it, as does a store to a local
+or a parameter. Code with exception handlers or finally blocks is not walked.
+
+**Result.** The products whose taint nothing reads keep only the overflow test
+(`MUL_OVERFLOW_ONLY`). One that `ssa_range` proved cannot overflow but kept for -0
+(`MUL_ZERO_ONLY`) loses its exit. When a taint is read, every product it came from keeps its test,
+and the taint is worked out again until nothing changes.
+
+**In am3.** `xh * h` goes into `c = (l >> 28) + (m >> 14) + xh * h`, a sum with an Int, so
+its test goes. `xh * l` and `h * xl` make `m`, a local that the loop's poll and the guard exits
+after it name, so theirs stay.
+
 ## 6. The register backend
 
 New files:

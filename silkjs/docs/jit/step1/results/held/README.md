@@ -108,3 +108,35 @@ verification; no conflict, no engine file changed): `silk test` in `jit` 153 pas
 `baseline_scripts.py` 91 scripts, `regexp_scripts.py` and the corpus agree, and G3 against M0:
 richards -28.13%, deltablue -25.96%, crypto -51.23%, raytrace -0.23%, earley-boyer +0.68%,
 regexp -3.63%, splay +0.11%, navier-stokes +0.01%.
+
+## Verification
+
+An independent verification of `debaa57e` (head `b96d5ae`) found no fault. Reentrancy: a
+reconcile cannot start inside one (`reconcileDeferred` and `zeroStackFull` require phase Held,
+which a reconcile leaves from `holdFrames` to `unholdFrames`, and no JavaScript or optimized
+code runs inside it); the change adds no reconcile site, only makes the poll service's fire more
+often. The trigger: overflowed cells drain at the next reconcile; with no optimized frame a full
+stack still drains at the next interpreter death, a job boundary, the GC threshold or teardown;
+`forcePolls` cannot loop (a reconcile never calls it); `zeroPending != 0` in
+`reconcileDeferred` is implied by a full stack and harmless; `linkFromSite` equals
+`layout().link - layout().site`. Death order stays last in, first out within a drain; WeakRef
+and FinalizationRegistry results match the interpreter and node; peak memory unchanged or lower
+(RayTrace 26 MB against 28 MB).
+
+Its checks: `silk check` in the four packages, `silk test` 154, engine `check.py`, 92 baseline
+scripts, `gen_calls.py` and `gen_watches.py` 300 each on fresh seeds, memcheck 117 runs (t53 to
+t69, t100 to t109, t114, t115, t117 and 9 focused programs in the three modes) with 0 errors,
+differential 300 and the `aliases,hoists` flavours 300 with 0 mismatches, 12 focused programs
+(deep recursion holding cells, WeakRef and FinalizationRegistry across batches, deaths in
+getters called from optimized code, exceptions unwinding 40 optimized frames past a large drop,
+nested natives with callbacks, a full stack then a deoptimization) agreeing with node in five
+configurations. G3: EarleyBoyer 19,446,418,093 (+0.60%), RayTrace 21,011,851,552 (-0.23%);
+with the trigger reverted 20,217,189,489 and 21,536,051,197.
+
+**The trade-off it measured.** A reconcile scans every suspended optimized frame, so a program
+with deep recursion of optimized frames above a loop that kills many objects pays a scan of
+them every 256 deaths: with 600 such frames, 606M instructions against 367M with the trigger
+reverted at 30,000 iterations, 1.74G against 1.23G at 100,000. Wall time is equal or better from
+a million iterations on, where without the trigger the garbage piles up. Left as is: the
+benchmarks and the scripts do not reach that shape, and a cheaper scan (one that skips frames
+whose maps name nothing queued) is where to start if a program does.

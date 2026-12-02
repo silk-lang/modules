@@ -210,3 +210,9 @@ verification (`97e2289`), rebuilt (release shell and engine): `silk test` in `ji
 `baseline_scripts.py` 82 scripts agree; `gen_ranges.py` 1000 programs, seeds 20000 to 20999,
 agree with the interpreter and node in the five configurations; differential, the eight
 configurations, 500, seeds 73001 to 73500: 500 agree.
+
+After merging item 3c (`cf7c4bf`; no engine file changed) into the verification (`142ef07`),
+where item 3c's own `t102.js` kept its name and this verification's test became `t103.js`:
+`silk test` in `jit` 145 passed; `baseline_scripts.py` 83 scripts agree; `gen_ranges.py` 1000
+programs, seeds 30000 to 30999, agree with the interpreter and node; differential, the eight
+configurations, 500, seeds 74001 to 74500: 500 agree.

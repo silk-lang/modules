@@ -290,3 +290,143 @@ returns. Reported here; nothing in Step 1 changes for it.
   hot (`reported 1`), on this tree and on the branch head before it. `t60` builds its objects
   as literals so that its stress runs meet register code. Not traced.
 - Compile cost (above) and `jitDisplaced` (G3 section) for Step 4 and the gate session.
+
+## Verification
+
+2 December 2026, a separate worktree (`wt/verify5b`) at `ca9b920` (M5b with F2 merged), fresh
+one-unit release builds of the shell and the engine and a dev build of the shell.
+
+**Read against the contract, the design and the plan.** The hard call keeps D21's order:
+homes stored at definition, the pins (each value of unknown tag that lives on, in its home,
+and each outgoing cell of unknown tag that does not, counted once more when a value sits in
+two cells and unpinned the same number of times), the link with a map that names the homes of
+what lives past the call and every outgoing cell from the receiver (or the callee for a plain
+call) to the last argument, the stub, the unlink, the unpins with rax, rdx and ecx parked in
+the result area, the answer's test, the adoption, the result's place, the reloads. A call's
+operands that its exit names are read at the exit's position after the call, so they live past
+it and have homes; the others are only in the outgoing cells, which the map names, so
+`acrossAt` is right to leave them out. The call arguments are the instructions right before
+their call (ssa_calls.wellFormed), so nothing between them reuses the outgoing area. `new`'s
+arguments take a count of their own and give it back through `jitDisplaced` after the unpins,
+as baseline code's construct does. Decision 6 is sound: a value that is really live across a
+safepoint in SSA is defined in a block that dominates it, so the dominance test only drops what
+a hull interval covers without the value being defined there; what a dominating hull still
+covers past the last use is held a little longer, which costs nothing. Decision 7 is right for
+the adjacent shape only: nothing runs between the call and its return, and a constructor's
+finish tail treats the returned value the same whether its count came from the call or from
+the return. A step in an inlined body is never made (`covered` asks `inst.frame == 0`), and a
+call or poll in one runs on the bodies' records with rbp the innermost record's and the link and
+unlink on the frame's own record. STUB_STEP calls the engine through the C ABI, so rbx, r14 and
+r15 survive a soft safepoint as the backend assumes; a hard call treats every register as lost.
+The x64_opt_elements slow path reloads nothing it needs from a clobbered register: what the
+reconciling poll in front of it clobbers is live at the store and restored by that poll.
+
+**Two bugs, both fixed.**
+
+1. *A step freed a string the code still held* (`c7592a5`). x64_opt_calls.step took the pins
+   off right after STUB_STEP, before HOW_STEPPED gave back the counts HOW_STEP had lent the
+   frame's cells. HOW_STEPPED drops each with `gc.releaseDeferred`, which frees a string,
+   symbol, rope or BigInt at once when its count reaches zero. A field read that had left
+   compiled code before and now met a getter that overwrote the field the caller had read a
+   string from (or a setter met by a field store, a `valueOf` met by `==`) dropped the field's
+   count during the step; the unpin took the count from 3 to 2 and HOW_STEPPED from 1 to 0,
+   so the string went while the code held it in a register and its home. Seen as segmentation
+   faults and engine invariant traps (`releaseLast` of a cell at count 0) at thresholds 1, 5
+   and 60 and under `--jit-reconcile-every-safepoint`; the stress mode exits before the step.
+   The unpins now run after HOW_STEPPED on the path that goes on, and out of line before the
+   step-ended tail on the other, so the pin holds the value until an unpin hands a zero count
+   to `jitDisplaced`. The pins also go before HOW_STEP now (`00fb5c8`): HOW_STEP drops a
+   parameter cell's old value with `releaseDeferred` as well, and the code may hold that value.
+   New script `t101.js` (t78 went to the 5a verification; a getter, a setter and a `valueOf`
+   that drop strings and BigInts the caller holds across their steps) fails in four of the eight modes of `baseline_scripts.py`
+   on `ca9b920` and agrees after.
+2. *Every function whose inlined known method makes a call was refused* (`00fb5c8`). F2's
+   `ssa_consts.watches` puts a `check.deps` after a call or step ahead of a known method read
+   and marks `Function.watches`, but adds no binding dependency, and ssa_verify accepted a
+   `check.deps` only when `Function.dependencies` was not empty. Such a function failed
+   verification and was not optimized at all, with no fallback to the slot backend: t63's
+   `drive` and `risky`, the `build` function of `jit_engine_tests.callTemplatesRunOnRegisters`
+   (the test's own call in an inlined body; the test passed because other functions met its
+   `optimizedRegister >= 4`), six functions of DeltaBlue's x20 run (283 inlined sites against
+   360 at MCD) and two of RayTrace's. No output changes, so neither the differential nor
+   `baseline_scripts.py` saw it; `--jit-stats` shows `optimize-refused`. The verifier now takes
+   the guard when the function has dependencies or watches, as x64_opt already binds the
+   validity byte for either. The F2 verification found the same rule and landed the same
+   one-line fix first (`501424b`), so after the merge the line is theirs. The engine test now
+   asks that the method is inlined and that no compile is refused; new script `t100.js` (t78
+   and t79 were taken, by the 5a verification and lane A; t100 and t101 were free on the
+   branch) has
+   the callee replace the known method on the prototype and shadow it on the receiver while the
+   caller waits in the call. With the fix: t63 inlines 6 sites and refuses none (0 and 3
+   before), DeltaBlue 377 sites and 0 refused, RayTrace 74 and 1 (the remaining refusal is
+   the translator's, a property of an unboxed number). Until this fix, calls in inlined bodies
+   on the register backend ran only where no known read was involved, Richards' among them.
+
+A finding left: at `--jit-threshold=1`, a script whose top level runs
+`var p = new P(1), q = new P(2);` with `P` setting a field to `null` keeps later functions from
+being reported hot (the note's "problems left"). It does so on M0's and MCD's shells too
+(`~/bin/sjs-m0-025179d`, `sjs-mcd-d471964`, even at `--jit-baseline`), so it is not 5b's.
+
+**Targeted generator** (`jit/scripts/gen_calls.py`, kept: `python3 scripts/gen_calls.py
+<shell> --seed N --count N --jobs N`). Each program has three to five pieces, each a kernel
+kept to the ops the register backend lowers, warmed on stable objects and then given objects
+whose fields have other kinds or are missing, and callees replaced. Pieces: values of every
+representation (Int, bool, double, object, nullable object, string, BigInt, unknown tag, a
+global, an array element) live across one or two calls, a call in a loop or on one arm, with up
+to twelve more Ints; callees that overwrite the fields and globals the caller read with their
+last count, delete properties, make cycles and garbage, throw; methods the optimizer inlines
+(prototype hits) that call, loop and throw; `new` of plain functions, classes, derived classes,
+functions that return an object and constructors that throw, with arguments of every kind;
+getters and setters met by field sites that ran plain before, and adds that need a larger slot
+list; `return f(x)` of every kind of answer, nested and recursive; throws caught at three
+depths; recursion with values held at every level and a stack overflow; WeakRef and
+FinalizationRegistry targets held across calls; a callee whose answer changes kind, so the
+guard after the call exits with many values live; generic instructions stepped on the frame
+(`in` and `delete` on a Proxy whose traps drop what the caller holds, destructuring from an
+iterator that does); loop-carried values of every kind with up to eighteen doubles; calls with
+three to twelve arguments to callees that take fewer, more, `arguments` or a rest parameter,
+methods, bound functions, natives and things that are no function; callees that end the
+caller's watches, a constant global, a shape or the callee while it waits; callees that call
+the kernel again, read a stack trace through inlined bodies, overflow the stack in an inlined
+body's call; methods called on held primitives. Each program runs on the interpreter (the shell
+with no flag) and at `--jit-opt=20 --jit-threshold=20`, `--jit-opt=2 --jit-threshold=1` (plain,
+`--jit-opt-stress=1`, `--jit-opt-stress=3`, `--jit-reconcile-every-safepoint`) and
+`--jit-opt=5 --jit-threshold=3`.
+
+| programs | shell | failed programs | notes |
+| --- | --- | ---: | --- |
+| 200 (seeds 1 to 200, first version: no generic, loop, argument, invalidation or re-entry pieces) | `ca9b920` | 12 | segmentation faults and invariant traps at `eager`, `mid`, `reconcile` and once `opt20`: all the step bug |
+| 300 (seeds 5001 to 5300, final version) | `ca9b920` | 35 | segmentation faults and invariant traps; all 300 agree on the fixed shell |
+| 600 (seeds 1 to 600) and 800 (seeds 1001 to 1800) | step fix only (`c7592a5`) | 0 | 17,636 and 22,634 register compiles at `eager` |
+| 800 (seeds 5001 to 5800) and 1,000 (seeds 7001 to 8000) | both fixes (`00fb5c8`) | 0 | 25,666 and 31,819 register compiles at `eager`; inlined sites with calls now compile |
+
+At `--jit-threshold=1` nothing is inlined (no call site has a target yet), so the inlined pieces
+meet register code at `opt20` and `mid`.
+
+The note's differential agreed on 1,500 programs with the step bug in the tree, and on its
+`calls,closures,throws,catches,tries` flavours: its programs do not read a string from an
+object whose getter then drops it across a step, and a refused compile changes no output.
+
+**Checks on the fixed tree** (`00fb5c8`, before the merge; release shell, and the release
+engine of the same tree for `plain` and `observed`).
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings (`engine` was killed for memory beside the other lane's build and passed on its retry) |
+| `silk test --timeout 900` in `jit` | 130 passed, 0 failed (with the stricter `callTemplatesRunOnRegisters`) |
+| `baseline_scripts.py`, release shell | 79 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| differential, eight configurations, `--count 1500 --timeout 60`, seeds 70001 to 71500 | 1,500 agree; register backend in `opt` 10,162 compiles, `opt-eager` 15,409, `opt-stress` 20,904, `opt-reconcile` 15,418 |
+| flavours `aliases,hoists`, 500, seeds 72001 to 72500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree |
+| flavours `calls,closures,throws,catches,tries`, 500, seeds 73001 to 73500, the same five | 500 agree |
+| memcheck, dev shell, `t53` to `t69`, `t100` and `t101` at `--jit-opt=2 --jit-threshold=1`, plain, `--jit-opt-stress=3` and `--jit-reconcile-every-safepoint` | 0 errors in 57 runs, output equal to the release shell's (`t101` on the merged tree's dev shell) |
+| the eight `x20-<bench>.js` at `--jit-opt=20 --jit-threshold=20` | all print `done` |
+
+**After merging the branch** (`707b461`: the 5a, F2 and R1 verifications, R1's engine changes):
+the light level. `silk check` in the four packages passes with no warnings; `silk test` 132
+passed, 0 failed; `baseline_scripts.py` 80 scripts agree in every mode; differential of the
+eight configurations, 500 programs, seeds 74001 to 74500, on the merged tree's release engine,
+all agree; the eight x20 runs print `done`; `gen_calls.py` 300 programs (seeds 9001 to 9300)
+agree, 9,517 register compiles at `eager`. memcheck of `t101` there: 0 errors in 3 runs.
+
+Not run: the interpreter budget and `scripts/check.py --skip-bench`. The fixes change no engine
+file; the engine changes the merge brought are R1's, budgeted by its lane.

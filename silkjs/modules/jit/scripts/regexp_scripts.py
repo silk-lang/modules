@@ -12,9 +12,10 @@ captures, and the calls a direct path must decline: a subclass with its own exec
 RegExp.prototype.exec and a replaced Array.prototype.push
 (silkjs/docs/jit/designs-draft/step5-regexp.md, section 8.2).
 
-The configurations are the tiers that call RegExp natives today: baseline code and optimized code,
-each taking every function at its first entry. Each later Step 5 increment adds its own: the
-regexp compiler's flags join this list when the shell has them (increment R3).
+The configurations (design 8.2): the interpreter with every regexp program compiled at its first
+use, the same in check mode (every native answer compared with the interpreter's; a difference
+traps), and baseline and optimized code taking every function at its first entry, with regexp
+code.
 """
 import os
 import subprocess
@@ -22,10 +23,11 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIGS = (
-    ("--jit-baseline", "--jit-threshold=1"),
-    ("--jit-opt=1", "--jit-threshold=1"),
+    ("--jit-regexp=1",),
+    ("--jit-regexp=1", "--jit-regexp-check"),
+    ("--jit-baseline", "--jit-threshold=1", "--jit-regexp=1"),
+    ("--jit-opt=1", "--jit-threshold=1", "--jit-regexp=1"),
 )
-
 
 def output(command):
     try:

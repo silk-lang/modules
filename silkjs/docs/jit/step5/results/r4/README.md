@@ -95,23 +95,24 @@ All eight print `done`. RegExp falls 191M from R3's 15,609M: its programs with w
 lookaheads and back references now run as native code. Crypto's count varies between runs by
 its compile count, as R0 and R3 noted.
 
-**After stacking on the pushed R3** (`8d1d708`, R3 merged with the branch at `d241361`; no
-conflict), the shell passes the type checks of `jit`, `jit/shell` and `jit/embed-smoke`,
-`silk test` in `jit` (143), `baseline_scripts.py` (81 scripts), `regexp_scripts.py` and the
+**After stacking on the pushed R3** (`8d1d708`, R3 merged with the branch at `d241361`) and
+merging the branch at `2ea2cee` (item 3c, `check.deps`, the 4x verification; no conflict), the
+shell passes the type checks of `jit`, `jit/shell` and `jit/embed-smoke`, `silk test` in `jit`
+(146), `baseline_scripts.py` (84 scripts), `regexp_scripts.py` and the
 corpus in the four configurations, and G3 from the same directory:
 
-| benchmark | M0 (`025179d`) | R4 on `8d1d708` | against M0 |
+| benchmark | M0 (`025179d`) | R4 merged with `2ea2cee` | against M0 |
 | --- | ---: | ---: | ---: |
-| richards | 1,763,212,466 | 1,405,284,167 | -20.30% |
-| deltablue | 6,684,639,549 | 4,973,879,920 | -25.59% |
-| crypto | 25,081,521,822 | 12,784,380,355 | -49.03% |
-| raytrace | 21,060,710,464 | 21,549,516,753 | +2.32% |
-| earley-boyer | 19,330,370,898 | 20,221,123,343 | +4.61% |
-| regexp | 15,583,885,735 | 15,098,096,829 | -3.12% |
-| splay | 1,773,529,495 | 1,805,264,237 | +1.79% |
-| navier-stokes | 14,016,975,112 | 14,017,811,815 | +0.01% |
+| richards | 1,763,212,466 | 1,315,274,120 | -25.40% |
+| deltablue | 6,684,639,549 | 4,983,597,528 | -25.45% |
+| crypto | 25,081,521,822 | 13,037,375,509 | -48.02% |
+| raytrace | 21,060,710,464 | 21,525,473,010 | +2.21% |
+| earley-boyer | 19,330,370,898 | 20,222,554,018 | +4.62% |
+| regexp | 15,583,885,735 | 15,098,747,179 | -3.11% |
+| splay | 1,773,529,495 | 1,808,893,901 | +1.99% |
+| navier-stokes | 14,016,975,112 | 14,017,831,877 | +0.01% |
 
-RegExp falls 193M from R3 merged (15,291M), as it fell 191M before merging.
+RegExp falls 192M from R3 merged (15,291M), as it fell 191M before merging.
 
 Seed 70159 is reported because `plain` and `regexp-check` (both of which run every match in the
 interpreter) reach the 60-second timeout while `regexp` finishes; run without a timeout, the

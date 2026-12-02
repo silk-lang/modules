@@ -825,8 +825,17 @@ spill area base, as today):
 | `ENTRY_VALUE_REGISTERS` (new) | `tag | payload << 8` | the ValueBits, +1 when heap |
 | `ENTRY_TAGGED_PAYLOAD` (new) | `register | (engine tag + 9) << 8 | constant << 16` | a known tag with the payload in a register (a `box.*` the exit names) or, register field 255, the constant (an `imm`), +1 when heap |
 | `ENTRY_ARGUMENT` (new, increment 3) | argument index | the frame's argument cell, +1 when heap: an `arg` read in place |
+| `ENTRY_OBJECT` (new, after 4x) | distance in bytes from the operand word to an 8-byte word after the exit tables, filled by an `Absolute64` relocation | `ValueBits.Object`, +1: a `callee` |
 | `ENTRY_VALUE_RETAIN` | frame offset | as today (+1 when heap) |
 | `ENTRY_INT_CONST`, `ENTRY_INT_FRAME`, `ENTRY_BOOL_FRAME`, `ENTRY_F64_FRAME` | | as today |
+
+A `callee k` (ssa_consts.callees, run after the uncounted pipeline) is the one closure of exact
+inline target k in an arm that an `is.callee` of k proved. It replaces the method value in that
+arm's `inline.frame` and exit slots, the only readers the verifier allows it. It has no units
+(SHAPE_CONSTANT); its place is the Object tag and the closure's symbol (`WORD_SYMBOL`), so
+`bodyRecords` writes it with a `movabs` and an exit names it by `ENTRY_OBJECT`. The method value
+then lives only through the tests and the general call, and the shape dispatch writes it on an
+arm only when the arm's block still reads it (`coversStart`).
 
 `ENTRY_VALUE` (hand over without a count) and `ENTRY_RELEASE` are used only by the old pipeline
 and are deleted at the end. The dump the common exit stub writes grows to 16 GPR words (by

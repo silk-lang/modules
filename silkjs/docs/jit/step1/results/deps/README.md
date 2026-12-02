@@ -40,7 +40,7 @@ against 2.5 at M5b. Two causes:
   backends and needs no new pass or op.
 - **The engine test for the k case was not kept.** In `jit_engine_tests` the optimizer did not
   reliably compile the function under test, so the test could pass without checking anything. The
-  baseline script `t80` covers the same cases, at thresholds 1, 5 and 60 and in both stress modes.
+  baseline script `t104` covers the same cases, at thresholds 1, 5 and 60 and in both stress modes.
 
 ## Measurements
 
@@ -73,7 +73,7 @@ No engine file changed, so the interpreter rule does not apply.
 - `ssa_tests`: `describeConstants` and `expectConstants` take `known`, which runs `watches` after
   `fold`. A read across a call with a constant global and a known read now gives one test
   (`tests 1`); it gave `tests 2` before the fix.
-- `tests/baseline/t80.js` (new): a known read, then a store into the class's own prototype by the
+- `tests/baseline/t104.js` (new; written as t80, renumbered into the Step 1 range in 66c5bbd4): a known read, then a store into the class's own prototype by the
   keyed form, the site form, an add, an inlined prototype method's store, in a loop, and a call that
   replaces the method or writes a constant global. Each read after must see the new value.
 - `scripts/gen_watches.py` (new; `gen_calls.py` now takes a generator class): programs with known
@@ -87,7 +87,7 @@ No engine file changed, so the interpreter rule does not apply.
   - flavours protos, method, globals, writes x 1500 (seed 73001): 1500 agree.
   - `gen_watches` 1500 programs: 0 failed (18917 register compiles).
   - `gen_calls` 300 programs: 0 failed.
-  - memcheck of `t80` in the dev shell, plain and both stress modes: 0 errors.
+  - memcheck of `t104` in the dev shell, plain and both stress modes: 0 errors.
 
 After merging the branch (item 3c, R3, then the 4x verification), on the rebuilt shell:
 
@@ -136,7 +136,7 @@ What was checked, by reading:
 What was run:
 
 - A mutant that reports every `put.field` as one that cannot end a watch (the `stores` list in
-  `lowerOptimized` all false): `t80` fails at thresholds 1, 5 and 60 and with reconcile, and
+  `lowerOptimized` all false): `t104` fails at thresholds 1, 5 and 60 and with reconcile, and
   `gen_watches` (seeds 9001 to 9200) fails 8 of 200. The tests see the boundary the change draws.
 - `tests/baseline/t106.js` (new): a prototype that is an object literal of the very shape a
   keyed store's site saw before the watch; a store site warmed on the prototype itself; a store
@@ -157,3 +157,47 @@ After merging the branch (step 5 R4, regexp source only), on the rebuilt shell (
 - baseline scripts: 85 scripts agree.
 - `gen_watches` 200 programs (seeds 11001 to 11200): 0 failed.
 - `silk test` in jit: 146 passed, 0 failed.
+
+### The helpers of `equals`, `instanceof`, `typeof` and keyed reads
+
+The review above left one item open: whether these four helpers can run JavaScript without
+leaving compiled code first. `ends` does not count them, so a watch ended inside one would go
+untested. Traced 2 December, on the tree of the callee change. None of them can: each answers
+from data alone or declines, and the code then leaves at the instruction's exit.
+
+- **`equals`** (`jitEquals` in jit_helpers, `js_compiled_objects.equals`). The slot backend's
+  `Op.Equals` and the register backend's general path (`equalsGeneral`, `helpers.EQUALS`) call
+  the same helper.
+  - Strict: `operators.strictIdentity` compares objects, symbols, booleans, null and undefined
+    by identity, and strings by `Strings.equal`.
+  - Loose: `operators.looseIdentity` settles string with string, nullish with nullish, and two
+    objects, symbols or booleans. It answers -1 for every other mix, an object against a
+    primitive included, and for a nullish value against document.all.
+  - Two numbers or two BigInts are compared by value (`primitives.equal`, strict mode).
+  - Anything else returns 2, and the code exits. So no `valueOf`, `toString` or
+    `Symbol.toPrimitive` runs.
+- **`instanceof`** (`jitInstanceOf`, `objectOps.quickInstanceOf`, the interpreter's own fast
+  path).
+  - The right side must be a bytecode or C function; a bound function or a proxy declines.
+  - On a cache miss, `instanceOfFill` reads `Symbol.hasInstance` and `prototype` with
+    `lookupField`, which declines an accessor (`JS_PROP_TMASK`) and an exotic object. The
+    method must be the ordinary `Function.prototype[Symbol.hasInstance]`
+    (`ordinaryHasInstanceRealm`), so a user `Symbol.hasInstance` declines.
+  - `inheritsFrom` walks shape prototypes and declines any exotic link but fast Arrays and
+    typed arrays; a proxy is exotic. `getPrototypeOf` traps never run.
+  - It writes only the runtime's `instanceCache`, never a shape or a slot.
+- **`typeof`** (`jitTypeof`, `js_compiled_objects.typeofAtom`): the value's tag, class id and
+  the class table's `call` entry. A proxy returns 0, and the code exits.
+- **Keyed reads** (`jitGetKey`, `js_compiled_objects.readKey`).
+  - Only a plain `JS_CLASS_OBJECT` that is not exotic, or an element read (`readElement`:
+    dense Arrays, typed arrays, fast arguments).
+  - Int, string and symbol keys go to `quickIndexRead` and `quickSymbolRead` (both
+    `getters.quickGet`) or to `namedStringRead`. Each declines an accessor at any level of
+    the chain and any exotic link but an Array, and never coerces the key: any other key kind
+    declines.
+  - A string key that is not already an atom declines, and no atom is made.
+
+`instanceof`, `typeof` and keyed reads also have no register template, so in register code
+(where F2's watches apply) they never appear. They matter only for F1's folded globals in the
+slot backend, where the same helpers decline the same way. Nothing here can end a watch, so no
+new gen_watches kind is needed.

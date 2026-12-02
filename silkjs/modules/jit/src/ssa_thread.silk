@@ -1,0 +1,294 @@
+//! Branch threading for the register backend (step 1 item 3d, results/gap): a branch on a
+//! block parameter whose value an incoming edge already knows, or has just computed, is taken
+//! on that edge instead of in the block.
+//!
+//! `a || b` and `a && b` translate to a join block whose parameter is the answer and whose
+//! branch tests it: the edge that tested `a` passes `a` itself, and the edge that computed `b`
+//! passes it. The backend then materializes the answer as a bool on each way in and tests it
+//! again at the join. Here, for each edge into a block that has no code (only `inline.frame`,
+//! which only marks an inlined body) and ends in a branch on one of its parameters, or in a
+//! jump to such a block:
+//!
+//! - an edge out of a `branch c` that passes `c` to that parameter knows it (true on the first
+//!   edge, false on the second): the edge goes straight to the branch's target for that value,
+//!   with the arguments the chain would have passed;
+//! - an edge out of a `jump` whose argument is the value the instruction right before the jump
+//!   computed: the jump becomes the branch itself, so the backend tests that instruction's
+//!   flags directly (tag.is, is.callee, equals, is.null and the compares fuse into it).
+//!
+//! Only forward edges are followed (blocks in reverse postorder), each one past the last, at
+//! most CHAIN blocks deep, so loops keep their shape.
+//! An edge skips a block only when nothing outside the blocks it skips uses that block's
+//! parameters (an instruction, an edge, an exit slot): past the skipped blocks the edge no
+//! longer passes through their definitions. A block left with no way in goes at the next compaction.
+import silk.collections.list { List }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.i32
+import silk.num.u32
+import silk.num.usize
+import ssa { Function, Block, Edge, Inst, Op, NONE, edgeCount, readsK }
+import ssa_verify { readsA, readsB }
+
+/// How many code-free blocks an edge is followed through.
+const CHAIN: u32 = 8
+
+/// Where an edge ends up through code-free blocks: a block and the arguments it gets, and what
+/// each parameter of a block passed through stands for (`from[i]` is `to[i]`): a later block
+/// of the chain may read an earlier one's parameter directly, its definition dominating it.
+struct Landing { target: u32, args: List<u32>, from: List<u32>, to: List<u32>, chain: List<u32> }
+
+/// Threads every edge it can (above); whether it changed anything. `f` must be compacted.
+pub effect fn thread(f: &mut Function) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let users = run usersOf(&f)
+  let mut changed = false
+  let mut b: u32 = 0
+  while b < f.blockCount() {
+    let block = f.blocks.get(u32.toUsize(b))
+    if block.instCount != 0 {
+      let termIndex = block.firstInst + block.instCount - 1
+      let term = f.inst(termIndex)
+      if term.op == Op.Branch {
+        let mut e: u32 = 0
+        while e < 2 {
+          if run threadKnown(&mut f, &users, b, term, e) { changed = true }
+          e = e + 1
+        }
+      } else if term.op == Op.Jump {
+        if run threadFresh(&mut f, &users, b, termIndex) { changed = true }
+      }
+    }
+    b = b + 1
+  }
+  return changed
+}
+
+/// Edge `e` (0: taken when true) of `branch c` ending block `from`: when the chain it enters
+/// branches on what the edge passed as `c`, the edge goes to that branch's target for the
+/// known value.
+effect fn threadKnown(f: &mut Function, users: &Users, from: u32, term: Inst, e: u32) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let index = term.edge + e
+  let edge = f.edge(index)
+  let mut args = List<u32>.make()
+  let mut g: u32 = 0
+  while g < edge.argCount { run args.append(f.edgeArg(edge, g)) g = g + 1 }
+  let mut at = run landing(&f, edge.target, move args)
+  let mut moved = false
+  let mut prev = from
+  let mut depth: u32 = 0
+  while depth < CHAIN {
+    if at.target <= prev { break }
+    prev = at.target
+    let block = f.blocks.get(u32.toUsize(at.target))
+    if !codeFree(&f, block) { break }
+    let last = f.terminator(block)
+    if last.op == Op.Jump {
+      // Before the branch, the blocks it passes may hold what the branch reads: their
+      // parameters are checked with the branch's block.
+      let next = run follow(&f, &at, last.edge)
+      if moved && !closed(&f, &users, &next.chain) { break }
+      at = move next
+    } else if last.op == Op.Branch {
+      let tested = valueOf(&at, last.a)
+      if tested != term.a { break }
+      let next = run follow(&f, &at, last.edge + e)
+      if !closed(&f, &users, &next.chain) { break }
+      at = move next
+      moved = true
+    } else { break }
+    depth = depth + 1
+  }
+  if !moved { return false }
+  run retarget(&mut f, index, &at)
+  return true
+}
+
+/// The jump ending block `from` (instruction `termIndex`): when the chain it enters branches on
+/// the value the instruction right before the jump computed, the jump becomes that branch.
+effect fn threadFresh(f: &mut Function, users: &Users, from: u32, termIndex: u32) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let block = f.blocks.get(u32.toUsize(from))
+  if block.instCount < 2 { return false }
+  let computed = f.inst(termIndex - 1).result
+  if computed == NONE { return false }
+  let term = f.inst(termIndex)
+  let edge = f.edge(term.edge)
+  let mut args = List<u32>.make()
+  let mut g: u32 = 0
+  while g < edge.argCount { run args.append(f.edgeArg(edge, g)) g = g + 1 }
+  let mut at = run landing(&f, edge.target, move args)
+  let mut prev = from
+  let mut depth: u32 = 0
+  while depth < CHAIN {
+    if at.target <= prev { return false }
+    prev = at.target
+    let here = f.blocks.get(u32.toUsize(at.target))
+    if !codeFree(&f, here) { return false }
+    let last = f.terminator(here)
+    if last.op == Op.Jump { at = run follow(&f, &at, last.edge) }
+    else if last.op == Op.Branch {
+      if valueOf(&at, last.a) != computed { return false }
+      // The jump becomes the branch, each edge with what the chain passes on it.
+      let yes = run follow(&f, &at, last.edge)
+      let no = run follow(&f, &at, last.edge + 1)
+      if !closed(&f, &users, &yes.chain) { return false }
+      let first = usize.toU32(f.edges.length())
+      run appendEdge(&mut f, &yes)
+      run appendEdge(&mut f, &no)
+      let mut branch = term
+      branch.op = Op.Branch
+      branch.a = computed
+      branch.edge = first
+      f.insts.set(u32.toUsize(termIndex), branch)
+      return true
+    } else { return false }
+    depth = depth + 1
+  }
+  return false
+}
+
+/// Whether a block has no code: only `inline.frame` before its terminator.
+fn codeFree(f: &Function, block: Block) -> bool {
+  if block.instCount == 0 { return false }
+  let mut i = block.firstInst
+  while i < block.firstInst + block.instCount - 1 {
+    if f.inst(i).op != Op.InlineFrame { return false }
+    i = i + 1
+  }
+  return true
+}
+
+/// Landing at `target` with `args`: its parameters stand for them.
+effect fn landing(f: &Function, target: u32, args: List<u32>) -> Landing ! OutOfMemoryError ? &mut Allocator {
+  let mut at = Landing { target: target, args: move args, from: List<u32>.make(), to: List<u32>.make(), chain: List<u32>.make() }
+  run bind(&f, &mut at)
+  return move at
+}
+/// Records what the parameters of `at.target` stand for.
+effect fn bind(f: &Function, at: &mut Landing) -> () ! OutOfMemoryError ? &mut Allocator {
+  let block = f.blocks.get(u32.toUsize(at.target))
+  let mut p: u32 = 0
+  while p < block.paramCount { run at.from.append(f.paramAt(block, p)) run at.to.append(at.args.get(u32.toUsize(p))) p = p + 1 }
+}
+/// The value `v` is on the way `at` describes: what a parameter of the chain stands for, else
+/// itself.
+fn valueOf(at: &Landing, v: u32) -> u32 {
+  let mut i: usize = 0
+  while i < at.from.length() {
+    if at.from.get(i) == v { return at.to.get(i) }
+    i = i + 1
+  }
+  return v
+}
+
+/// Where edge `index` out of `at.target`, entered with `at.args`, goes, with its arguments in
+/// terms of what entered.
+effect fn follow(f: &Function, at: &Landing, index: u32) -> Landing ! OutOfMemoryError ? &mut Allocator {
+  let edge = f.edge(index)
+  let mut args = List<u32>.make()
+  let mut g: u32 = 0
+  while g < edge.argCount { run args.append(valueOf(&at, f.edgeArg(edge, g))) g = g + 1 }
+  let mut next = Landing { target: edge.target, args: move args, from: List<u32>.make(), to: List<u32>.make(), chain: List<u32>.make() }
+  run next.from.appendSlice(at.from.asSlice())
+  run next.to.appendSlice(at.to.asSlice())
+  run next.chain.appendSlice(at.chain.asSlice())
+  run next.chain.append(at.target)
+  run bind(&f, &mut next)
+  return move next
+}
+
+/// Edge `index` goes to `at.target` with `at.args`.
+effect fn retarget(f: &mut Function, index: u32, at: &Landing) -> () ! OutOfMemoryError ? &mut Allocator {
+  let first = usize.toU32(f.edgeArgs.length())
+  let mut g: usize = 0
+  while g < at.args.length() { run f.edgeArgs.append(at.args.get(g)) g = g + 1 }
+  f.edges.set(u32.toUsize(index), Edge { target: at.target, firstArg: first, argCount: usize.toU32(at.args.length()) })
+}
+
+effect fn appendEdge(f: &mut Function, at: &Landing) -> () ! OutOfMemoryError ? &mut Allocator {
+  let first = usize.toU32(f.edgeArgs.length())
+  let mut g: usize = 0
+  while g < at.args.length() { run f.edgeArgs.append(at.args.get(g)) g = g + 1 }
+  run f.edges.append(Edge { target: at.target, firstArg: first, argCount: usize.toU32(at.args.length()) })
+}
+
+/// The blocks that use each value (instructions, edge arguments, exit slots), grouped by
+/// value: v's are `blocks[first[v]]` up to `blocks[first[v + 1]]`.
+struct Users { first: List<u32>, blocks: List<u32> }
+
+effect fn usersOf(f: &Function) -> Users ! OutOfMemoryError ? &mut Allocator {
+  let mut who = List<u32>.make()
+  let mut whereAt = List<u32>.make()
+  let mut i: u32 = 0
+  while i < usize.toU32(f.insts.length()) {
+    let inst = f.inst(i)
+    if readsA(inst.op) && inst.a != NONE { run who.append(inst.a) run whereAt.append(inst.block) }
+    if readsB(inst.op) && inst.b != NONE { run who.append(inst.b) run whereAt.append(inst.block) }
+    if readsK(inst.op) { run who.append(i32.wrappingToU32(inst.k)) run whereAt.append(inst.block) }
+    if inst.edge != NONE {
+      let mut e: u32 = 0
+      while e < edgeCount(inst.op) {
+        let edge = f.edge(inst.edge + e)
+        let mut g: u32 = 0
+        while g < edge.argCount { run who.append(f.edgeArg(edge, g)) run whereAt.append(inst.block) g = g + 1 }
+        e = e + 1
+      }
+    }
+    if inst.exit != NONE {
+      let exit = f.exit(inst.exit)
+      let mut k = exit.firstSlot
+      while k < exit.firstSlot + f.slotCount(exit) { run who.append(f.slots.get(u32.toUsize(k)).value) run whereAt.append(inst.block) k = k + 1 }
+    }
+    i = i + 1
+  }
+  let values = f.values.length()
+  let mut first = List<u32>.make()
+  run first.appendRepeated(0, values + 1)
+  let mut r: usize = 0
+  while r < who.length() {
+    let v = who.get(r)
+    if v != NONE && u32.toUsize(v) < values { let n = first.get(u32.toUsize(v) + 1) + 1 first.set(u32.toUsize(v) + 1, n) }
+    r = r + 1
+  }
+  let mut v: usize = 0
+  while v < values { let n = first.get(v + 1) + first.get(v) first.set(v + 1, n) v = v + 1 }
+  let mut next = List<u32>.make()
+  run next.appendSlice(first.asSlice())
+  let mut blocks = List<u32>.make()
+  run blocks.appendRepeated(0, u32.toUsize(first.get(values)))
+  r = 0
+  while r < who.length() {
+    let v = who.get(r)
+    if v != NONE && u32.toUsize(v) < values {
+      let k = next.get(u32.toUsize(v))
+      blocks.set(u32.toUsize(k), whereAt.get(r))
+      next.set(u32.toUsize(v), k + 1)
+    }
+    r = r + 1
+  }
+  return Users { first: move first, blocks: move blocks }
+}
+
+/// Whether the parameters of the blocks in `chain` are used only inside it.
+fn closed(f: &Function, users: &Users, chain: &List<u32>) -> bool {
+  let mut c: usize = 0
+  while c < chain.length() {
+    let block = f.blocks.get(u32.toUsize(chain.get(c)))
+    let mut p: u32 = 0
+    while p < block.paramCount {
+      let v = u32.toUsize(f.paramAt(block, p))
+      let mut k = u32.toUsize(users.first.get(v))
+      while k < u32.toUsize(users.first.get(v + 1)) {
+        if !inChain(chain, users.blocks.get(k)) { return false }
+        k = k + 1
+      }
+      p = p + 1
+    }
+    c = c + 1
+  }
+  return true
+}
+
+fn inChain(chain: &List<u32>, b: u32) -> bool {
+  let mut c: usize = 0
+  while c < chain.length() { if chain.get(c) == b { return true } c = c + 1 }
+  return false
+}

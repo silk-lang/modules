@@ -140,6 +140,78 @@ the register backend fell from 23 to 4 with F2 (not traced there). So the +15.3%
 merge, not with the backend changes here; it is reported to the coordinator as a G3 failure on
 the branch as merged. EarleyBoyer stays just under the line (+4.90%, as at M5b's +4.88%).
 
+## (d) Branch shapes, first commit: threading the joins of `||` and `&&`
+
+`a || b` and `a && b` (Richards' `isHeldOrSuspended`, inlined into the scheduler's loop) end in a
+join block whose parameter is the answer and whose branch tests it: the edge that tested `a`
+passes `a` itself, the edge that computed `b` passes the fresh bool. The backend materialized
+the answer on each way in (`sete; movzx`), moved it into the parameter and tested it again
+(`test eax, eax; jne`), and the compare that made `b` could not fuse into a branch.
+
+New pass `ssa_thread.silk`, last in `pipelineUncounted` (switch `--jit-no-thread`, PASS_THREAD):
+for each edge into a block that has no code (only `inline.frame`) and ends in a branch on one of
+its parameters, or in a jump to such a block, through at most eight blocks, forward edges only:
+
+- an edge out of `branch c` that passes `c` there knows it (true on the first edge, false on
+  the second) and goes straight to that branch's target for the value;
+- a `jump` whose argument is what the instruction right before it computed becomes the branch
+  itself, so the backend tests that instruction's flags (`equals`, the compares, `tag.is`,
+  `is.callee`, `is.null` fuse into it).
+
+An edge skips a block only when the block's parameters are used nowhere outside the blocks it
+skips (instructions, edges, exit slots): the first version skipped a join whose parameter an
+exit slot of a later block named (the || result held as a local), and the slot was left naming
+a value no longer defined on the new path; t79's new section trapped in `fixSlots` on it before
+the use check was added.
+
+Measured on the branch after the F2 and 5b verifications (`6ac7902`; their fixes made
+`check.deps` run 19.3 instructions an iteration in function 9 where it ran 2.5, handed to lane B):
+
+| | branch head `6ac7902` | with (b), `0f8e53d` | with (d), this commit |
+| --- | ---: | ---: | ---: |
+| Richards optimized code | 1,115.4M | 1,063.2M | 1,036.1M |
+| function 9, per schedule-loop iteration | 265.6 | 253.2 | 246.9 |
+
+On function 9 `equals` (4.7) and `ne.i32` (3.0) go into the branches that read them; the branches
+themselves cost 1.8 more, `unbox.i32` 0.65 less: 6.4 an iteration, 27.0M over the run. Files:
+[`opclass-richards-r8-6ac7902.txt`](opclass-richards-r8-6ac7902.txt),
+[`opclass-richards-r8-b1-6ac7902.txt`](opclass-richards-r8-b1-6ac7902.txt),
+[`opclass-richards-r8-d1.txt`](opclass-richards-r8-d1.txt). Tests: `ssa_thread_tests` (an `||` and an `&&` whose value is
+stored first: no branch tests a parameter afterwards; both fail with the pass off), and t79's
+new section (`||` and `&&` joins as conditions and as values used after the join, with operands
+of other kinds that take the exits).
+
+### Check (full level; no engine file changed)
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 134 passed, 0 failed (2 new) |
+| `baseline_scripts.py`, release shell | 81 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| memcheck, dev shell, `t79` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 3 runs, output equal to the release shell's |
+| the eight `x20-<bench>.js` | all print `done` |
+| differential, the eight configurations, 1,500, seeds 84001 to 85500 | 1,500 agree; register backend in `opt` 9,882 compiles, `opt-eager` 15,031, `opt-stress` 20,452, `opt-reconcile` 15,034 |
+| flavours `branch,intbranch,equality,tests,operators`, 500, seeds 85001 to 85500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree |
+| G3 | every benchmark within 5% of M0 (below) |
+
+**G3, by instruction count**, with M0's shell `~/bin/sjs-m0-025179d` run beside this commit's on
+the same path in the same session (counts move with the benchmark file's path, 5a
+verification):
+
+| benchmark | M0 | this commit | change |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,096,685 | 1,441,241,336 | -19.89% |
+| deltablue | 6,730,565,469 | 5,019,427,536 | -25.42% |
+| crypto | 25,123,057,250 | 13,979,599,119 | -44.36% |
+| raytrace | 21,110,212,544 | 21,596,562,757 | +2.30% |
+| earley-boyer | 19,389,686,361 | 20,277,986,869 | +4.58% |
+| regexp | 15,947,794,240 | 15,745,854,820 | -1.27% |
+| splay | 1,810,582,052 | 1,842,796,865 | +1.78% |
+| navier-stokes | 14,052,878,128 | 14,055,646,812 | +0.02% |
+
+Splay is back within the line: the F2 verification's fix (`501424b`) compiles the functions
+that were refused before.
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field
@@ -152,3 +224,9 @@ the branch as merged. EarleyBoyer stays just under the line (+4.90%, as at M5b's
   two of the eight values that hold registers through the dispatch would go: 7.6 register
   moves and about 2.5 frame moves an iteration, about 43M over the run, plus what the freed
   registers save in (a)'s loads.
+- **Lane B (F2, `ssa_consts`), repeated `check.deps`.** Since `501424b` (stores in inlined bodies
+  end prototype watches) function 9 has 132 `check.deps` and runs 19.3 of their instructions an
+  iteration (2.5 at M5b). The hot ones come in identical pairs with nothing between them that
+  could end a watch (two `cmp byte [r12 + 0x11162], 0; jne` at bytecode 194, 2.0 an iteration
+  each, and two at 159, 1.23 each). Dropping a `check.deps` that another dominates with no store,
+  call or safepoint between them would take most of the 16.8 back (about 70M over the run).

@@ -88,3 +88,10 @@ No engine file changed, so the interpreter rule does not apply.
   - `gen_watches` 1500 programs: 0 failed (18917 register compiles).
   - `gen_calls` 300 programs: 0 failed.
   - memcheck of `t80` in the dev shell, plain and both stress modes: 0 errors.
+
+After merging the branch (item 3c, R3, then the 4x verification), on the rebuilt shell:
+
+- `silk test` in jit: 145 passed, 0 failed.
+- baseline scripts: 84 scripts agree (t103 included).
+- differential, 8 configurations x 500 (seed 74001): 500 agree; flavours x 500 (seed 75001): 500 agree.
+- `gen_watches` 300 programs (seeds 2001 to 2300): 0 failed.

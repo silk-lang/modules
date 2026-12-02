@@ -1,0 +1,2337 @@
+//! `Host3d` state machine, shared `HostFonts` handoff, world-plane input/SVG hit dispatch,
+//! async shader compile polling, erased root adapters (`initErased`/`updateErased`), and `HeadlessHost3d`.
+//!
+//! Lifecycle progresses `AwaitLayoutAndPresenter` -> `Initializing` -> `Ready` (with recovery from `Lost`/`Failed`).
+//! Wrap `Host3d<C, P, M, O>` in a concrete `Component` struct for `h.child`/`h.childOn`. Shares one `Arc<FontCollection>`
+//! via `HostFonts`, stays idle (0% CPU) when static, uses zero-copy IOSurface presentation on macOS (CPU readback
+//! fallback elsewhere), and tears down engines idempotently before `Device` drop.
+import component3d { Component3d, Cx3d, Cx3dActions, PendingEngineOp }
+import font_collection.lib { FontCollection }
+import gfx.content { SvgHitResult }
+import gfx.engine { Engine, EngineStats }
+import gfx.error { GfxApiError }
+import gfx.frame { Frame }
+import gfx.handles { ShaderCompileId, SurfaceHandle }
+import gfx.lib { ShaderCompilePoll }
+import gfx_gpu.device { GfxDevice }
+import gfx_ui_bridge.canvas_target { CanvasEngine }
+import loom.cx { Cx }
+import loom.fibers { FiberErr, WakeTrigger }
+import loom.handle { Handle }
+import loom.raw_slot { RawSlot, takeRawSlot }
+import loom.subscriptions { Subscriptions }
+import loom.ui { Surface }
+import loom.view { Event, Node, Reply, View }
+import loom_window.canvas_host { CanvasHost }
+import loom_window.display_metrics { DisplayMetrics }
+import loom_window.host_clock { HostClock }
+import loom_window.host_pools { HostPools }
+import loom_window.program as program
+import pointer { PickResult, PointerActionBatch, PointerGestureTracker, pickScene3d, viewportToLocalAndNdc }
+import reconciler { ReconciledFrame, Reconciler3d, WorldPlaneKind }
+import scene_tree { EVENT3D_SVG_HIT, Scene3dArena }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.concurrency.scheduler { Scheduler }
+import silk.concurrency.sync { Arc }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy, Drop }
+import silk.core.result { Result }
+import silk.geometry.rect { Rect }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.pointer { Pointer }
+import silk.mem.shared { Shared }
+import silk.num.f32
+import silk.num.i64
+import silk.num.u32
+import silk.num.u64
+import silk.num.usize
+import silk.system.monotonic_clock { MonotonicClock }
+import subscriptions3d { Event3d, Host3dError, Host3dMsg, ShaderStatus, ShaderStatusEvent, Subscriptions3d }
+import ui_host_bridge { HostedMountEnv }
+import ui_protocol.css as css
+import ui_protocol.css { Keyword, Property, px, percent }
+import ui_protocol.input { Input }
+import ui_protocol.mutation { FIRST_ROOT }
+import ui_tree_window.canvas_frames { CanvasPresenter }
+import view3d {
+  CanvasDragEvent,
+  Node3d,
+  SvgHitEvent,
+  View3d,
+  ViewportInfo,
+  Wheel3dEvent,
+  buildScene3d,
+  dispatchScene3d,
+  dispatchSvgScene3d,
+}
+import webgpu.runtime { Device }
+import webgpu_sys.generated_webgpu as sys
+
+fn hostAlloc<A>(eff: once Effect<A ! OutOfMemoryError ? &mut Allocator>) -> A {
+  let mut allocator = Allocator.systemAllocatorProvider()
+  let res = run Effect.result(move eff) |> Effect.provideMut<Allocator>(&mut allocator)
+  return match move res {
+    Result<A, OutOfMemoryError>.Success { value } => move value
+    Result<A, OutOfMemoryError>.Failure { error } => {
+      drop error
+      Intrinsic.trap("loom-gfx: out of memory in Host3d")
+    }
+  }
+}
+
+/// Returns the stable pointer identity of the underlying `FontCollection` inside `fonts`.
+pub fn fontCollectionAddress(fonts: &Arc<FontCollection>) -> usize {
+  let raw = Pointer.fromRef<FontCollection>(fonts.get())
+  let opt = unsafe Intrinsic.pointerRequalify<*const FontCollection, ?*const FontCollection>(raw)
+  return Pointer.address<FontCollection>(opt)
+}
+
+/// Shared host font handoff (`cx.tryGet<HostFonts>()`) preserving zero-copy `Arc<FontCollection>`
+/// sharing across multiple viewports, remounts, and device-loss recreation.
+pub union HostFonts {
+  System,
+  Shared { pub fonts: Arc<FontCollection> },
+}
+
+impl Handle for HostFonts {
+  fn clone(self: &Self) -> HostFonts {
+    return match &self.* {
+      HostFonts.System => HostFonts.System
+      HostFonts.Shared { fonts } => HostFonts.Shared { fonts: Arc<FontCollection>.clone(&fonts) }
+    }
+  }
+}
+
+impl HostFonts {
+  pub fn clone(self: &Self) -> HostFonts {
+    return match &self.* {
+      HostFonts.System => HostFonts.System
+      HostFonts.Shared { fonts } => HostFonts.Shared { fonts: Arc<FontCollection>.clone(&fonts) }
+    }
+  }
+
+  pub fn shared(fonts: Arc<FontCollection>) -> HostFonts {
+    return HostFonts.Shared { fonts: move fonts }
+  }
+
+  pub effect fn resolve(self: &Self) -> Arc<FontCollection> ! OutOfMemoryError ? &mut Allocator {
+    return match &self.* {
+      HostFonts.Shared { fonts } => Arc<FontCollection>.clone(&fonts)
+      HostFonts.System => {
+        let fc = run program.systemFonts()
+        return move run Arc<FontCollection>.make(move fc)
+      }
+    }
+  }
+}
+
+struct HeadlessHost3dState {
+  nextHostId: u64,
+  activeHostId: u64,
+  activeDevice: Option<Device>,
+  createdCount: u64,
+  disposedCount: u64,
+  liveCount: u64,
+  renderCount: u64,
+  reconcileCount: u64,
+  lastPhysWidth: u32,
+  lastPhysHeight: u32,
+  lastScale: f32,
+  lastCssWidth: f32,
+  lastCssHeight: f32,
+  lastFontAddr: usize,
+  lastDisposedSurfaceCount: usize,
+  lastDisposedCustomMeshCount: usize,
+  capturePixels: bool,
+  lastReadback: Bytes,
+}
+
+/// Explicit headless Dawn instrumentation service registered only by [`Test3dHarness`].
+pub struct HeadlessHost3d {
+  inner: Shared<HeadlessHost3dState>,
+}
+
+impl Handle for HeadlessHost3d {
+  fn clone(self: &Self) -> HeadlessHost3d {
+    return HeadlessHost3d { inner: Shared<HeadlessHost3dState>.clone(&self.inner) }
+  }
+}
+
+impl HeadlessHost3d {
+  pub fn clone(self: &Self) -> HeadlessHost3d {
+    return HeadlessHost3d { inner: Shared<HeadlessHost3dState>.clone(&self.inner) }
+  }
+
+  pub effect fn make() -> HeadlessHost3d ! OutOfMemoryError ? &mut Allocator {
+    let state = run Shared<HeadlessHost3dState>.make(HeadlessHost3dState {
+      nextHostId: 1,
+      activeHostId: 0,
+      activeDevice: Option<Device>.none(),
+      createdCount: 0,
+      disposedCount: 0,
+      liveCount: 0,
+      renderCount: 0,
+      reconcileCount: 0,
+      lastPhysWidth: 0,
+      lastPhysHeight: 0,
+      lastScale: 1.0,
+      lastCssWidth: 0.0,
+      lastCssHeight: 0.0,
+      lastFontAddr: 0,
+      lastDisposedSurfaceCount: 0,
+      lastDisposedCustomMeshCount: 0,
+      capturePixels: false,
+      lastReadback: Bytes.make(),
+    })
+    return HeadlessHost3d { inner: move state }
+  }
+
+  pub fn allocHostId(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.withMut<u64>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> u64 {
+        let id = st.nextHostId
+        st.nextHostId = st.nextHostId + 1
+        return id
+      },
+    )
+  }
+
+  pub fn setCapturePixels(self: &Self, enabled: bool) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.capturePixels = enabled
+        return ()
+      },
+    )
+  }
+
+  pub fn capturePixelsEnabled(self: &Self) -> bool {
+    return Shared<HeadlessHost3dState>.with<bool>(&self.inner, |st| st.capturePixels)
+  }
+
+  pub fn onReadback(self: &Self, rgba: Bytes) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.lastReadback = move rgba
+        return ()
+      },
+    )
+  }
+
+  pub fn lastReadbackBytes(self: &Self) -> Bytes {
+    let prev = Shared<HeadlessHost3dState>.withMut<Bytes>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> Bytes {
+        return Intrinsic.replace(st.lastReadback, Bytes.make())
+      },
+    )
+    let cloned = move hostAlloc(Bytes.copy(Bytes.asSlice(&prev)))
+    let _restored = Shared<HeadlessHost3dState>.withMut<Bytes>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> Bytes {
+        return Intrinsic.replace(st.lastReadback, move prev)
+      },
+    )
+    return move cloned
+  }
+
+  pub fn onEngineCreated(
+    self: &Self,
+    hostId: u64,
+    devDup: Device,
+    physW: u32,
+    physH: u32,
+    cssW: f32,
+    cssH: f32,
+    scale: f32,
+    fontAddr: usize,
+  ) -> () {
+    let prev = Shared<HeadlessHost3dState>.withMut<Option<Device>>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> Option<Device> {
+        st.activeHostId = hostId
+        st.createdCount = st.createdCount + 1
+        st.liveCount = st.liveCount + 1
+        st.lastPhysWidth = physW
+        st.lastPhysHeight = physH
+        st.lastCssWidth = cssW
+        st.lastCssHeight = cssH
+        st.lastScale = scale
+        st.lastFontAddr = fontAddr
+        return Intrinsic.replace(st.activeDevice, Option<Device>.some(move devDup))
+      },
+    )
+    drop prev
+  }
+
+  pub fn clearActiveDevice(self: &Self, hostId: u64) -> () {
+    let taken = Shared<HeadlessHost3dState>.withMut<Option<Device>>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> Option<Device> {
+        if st.activeHostId == hostId {
+          st.activeHostId = 0
+          return Intrinsic.replace(st.activeDevice, Option<Device>.none())
+        }
+        return Option<Device>.none()
+      },
+    )
+    drop taken
+  }
+
+  pub fn onResize(
+    self: &Self,
+    physW: u32,
+    physH: u32,
+    cssW: f32,
+    cssH: f32,
+    scale: f32,
+  ) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.lastPhysWidth = physW
+        st.lastPhysHeight = physH
+        st.lastCssWidth = cssW
+        st.lastCssHeight = cssH
+        st.lastScale = scale
+        return ()
+      },
+    )
+  }
+
+  pub fn onRender(self: &Self) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.renderCount = st.renderCount + 1
+        return ()
+      },
+    )
+  }
+
+  pub fn onReconcile(self: &Self) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.reconcileCount = st.reconcileCount + 1
+        return ()
+      },
+    )
+  }
+
+  pub fn onDisposed(self: &Self, hostId: u64, surfCount: usize, meshCount: usize) -> () {
+    Shared<HeadlessHost3dState>.withMut<()>(
+      &self.inner,
+      |st: &mut HeadlessHost3dState| -> () {
+        st.disposedCount = st.disposedCount + 1
+        if st.liveCount > 0 {
+          st.liveCount = st.liveCount - 1
+        }
+        st.lastDisposedSurfaceCount = surfCount
+        st.lastDisposedCustomMeshCount = meshCount
+        if st.activeHostId == hostId {
+          st.activeHostId = 0
+        }
+        return ()
+      },
+    )
+  }
+
+  pub fn simulateDeviceLoss(self: &Self) -> bool {
+    let devOpt = Shared<HeadlessHost3dState>.with<Option<Device>>(
+      &self.inner,
+      |st: &HeadlessHost3dState| -> Option<Device> {
+        return match &st.activeDevice {
+          Option<Device>.Some { value } => Option<Device>.some(value.dup())
+          Option<Device>.None => Option<Device>.none()
+        }
+      },
+    )
+    if let Option<Device>.Some { value: dev } = move devOpt {
+      dev.simulateUnexpectedLossForTest(sys.WGPUDeviceLostReason_Unknown, b"loom-gfx headless simulated loss")
+      return true
+    }
+    return false
+  }
+
+  pub fn createdCount(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.with<u64>(&self.inner, |st| st.createdCount)
+  }
+
+  pub fn disposedCount(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.with<u64>(&self.inner, |st| st.disposedCount)
+  }
+
+  pub fn liveCount(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.with<u64>(&self.inner, |st| st.liveCount)
+  }
+
+  pub fn renderCount(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.with<u64>(&self.inner, |st| st.renderCount)
+  }
+
+  pub fn reconcileCount(self: &Self) -> u64 {
+    return Shared<HeadlessHost3dState>.with<u64>(&self.inner, |st| st.reconcileCount)
+  }
+
+  pub fn lastPhysWidth(self: &Self) -> u32 {
+    return Shared<HeadlessHost3dState>.with<u32>(&self.inner, |st| st.lastPhysWidth)
+  }
+
+  pub fn lastPhysHeight(self: &Self) -> u32 {
+    return Shared<HeadlessHost3dState>.with<u32>(&self.inner, |st| st.lastPhysHeight)
+  }
+
+  pub fn lastCssWidth(self: &Self) -> f32 {
+    return Shared<HeadlessHost3dState>.with<f32>(&self.inner, |st| st.lastCssWidth)
+  }
+
+  pub fn lastCssHeight(self: &Self) -> f32 {
+    return Shared<HeadlessHost3dState>.with<f32>(&self.inner, |st| st.lastCssHeight)
+  }
+
+  pub fn lastScale(self: &Self) -> f32 {
+    return Shared<HeadlessHost3dState>.with<f32>(&self.inner, |st| st.lastScale)
+  }
+
+  pub fn lastFontAddr(self: &Self) -> usize {
+    return Shared<HeadlessHost3dState>.with<usize>(&self.inner, |st| st.lastFontAddr)
+  }
+
+  pub fn lastDisposedSurfaceCount(self: &Self) -> usize {
+    return Shared<HeadlessHost3dState>.with<usize>(&self.inner, |st| st.lastDisposedSurfaceCount)
+  }
+
+  pub fn lastDisposedCustomMeshCount(self: &Self) -> usize {
+    return Shared<HeadlessHost3dState>.with<usize>(&self.inner, |st| st.lastDisposedCustomMeshCount)
+  }
+}
+
+effect fn applyPendingOpToEngine(
+  eng: &mut Engine,
+  op: &PendingEngineOp,
+) -> () ! GfxApiError ? &mut Allocator {
+  match &op.* {
+    PendingEngineOp.LoadFontBytes { bytes } => {
+      run eng.loadFont(bytes.asSlice())
+    }
+    PendingEngineOp.RegisterFont { bytes } => {
+      drop run eng.registerFont(bytes.asSlice())
+    }
+    PendingEngineOp.RegisterSvgAsset { url, mime, data } => {
+      run eng.registerSvgAsset(url.asSlice(), mime.asSlice(), data.asSlice())
+    }
+  }
+}
+
+effect fn flushOpsOnEngine(
+  eng: &mut Engine,
+  ops: &[PendingEngineOp],
+) -> () ! GfxApiError ? &mut Allocator {
+  let mut i: usize = 0
+  while i < ops.length {
+    run applyPendingOpToEngine(&mut eng, &ops[i])
+    i = i + 1
+  }
+}
+
+fn deviceLostReasonFromEngine(eng: &mut Engine) -> Option<u32> {
+  if !eng.pollDeviceLost() {
+    return Option<u32>.none()
+  }
+  return match move run Effect.result(eng.device()) {
+    Result<&GfxDevice, GfxApiError>.Failure { error } => {
+      match move error {
+        GfxApiError.DeviceLost { reason } => Option<u32>.some(reason)
+        GfxApiError other => {
+          drop other
+          Option<u32>.some(sys.WGPUDeviceLostReason_Unknown)
+        }
+      }
+    }
+    Result<&GfxDevice, GfxApiError>.Success { value } => {
+      drop value
+      Option<u32>.some(sys.WGPUDeviceLostReason_Unknown)
+    }
+  }
+}
+
+union HostedDriveCmd {
+  Surface { pub surface: SurfaceHandle },
+  FrameTick,
+  WakeToken { pub wakeToken: u64 },
+  Runnable,
+  DueDeadlines,
+}
+
+impl Copy for HostedDriveCmd {}
+
+effect fn dispatchHostedDrive(
+  reconciler: &mut Reconciler3d,
+  engine: &mut Engine,
+  cmd: HostedDriveCmd,
+  timeSec: f64,
+) -> bool ! GfxApiError | OutOfMemoryError ? &mut Allocator {
+  return match cmd {
+    HostedDriveCmd.Surface { surface } => run reconciler.hosted.driveBySurface(&mut engine, surface, timeSec)
+    HostedDriveCmd.FrameTick => run reconciler.hosted.driveForFrameTick(&mut engine, timeSec)
+    HostedDriveCmd.WakeToken { wakeToken } => run reconciler.hosted.driveByWakeToken(&mut engine, wakeToken, timeSec)
+    HostedDriveCmd.Runnable => run reconciler.hosted.driveRunnable(&mut engine, timeSec)
+    HostedDriveCmd.DueDeadlines => run reconciler.hosted.driveDueDeadlines(&mut engine, timeSec)
+  }
+}
+
+/// Non-generic GPU runtime owner inside `Host3d` ensuring deterministic teardown on drop or device loss.
+struct Host3dRuntime {
+  hostId: u64,
+  canvasEngine: Option<CanvasEngine>,
+  headlessEngine: Option<Engine>,
+  reconciler: Reconciler3d,
+  headlessHook: Option<HeadlessHost3d>,
+}
+
+impl Drop for Host3dRuntime {
+  fn drop(self: &mut Self) -> () {
+    self.teardown()
+  }
+}
+
+impl Host3dRuntime {
+  fn make(hostId: u64, headlessHook: Option<HeadlessHost3d>) -> Host3dRuntime {
+    return Host3dRuntime {
+      hostId: hostId,
+      canvasEngine: Option<CanvasEngine>.none(),
+      headlessEngine: Option<Engine>.none(),
+      reconciler: Reconciler3d.make(),
+      headlessHook: move headlessHook,
+    }
+  }
+
+  fn surfaceId(self: &Self) -> u32 {
+    if let Option<CanvasEngine>.Some { value: ce } = &self.canvasEngine {
+      return ce.surfaceId()
+    }
+    if self.headlessEngine.isSome() {
+      return 1
+    }
+    return 0
+  }
+
+  fn pollDeviceLost(self: &mut Self) -> Option<u32> {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return deviceLostReasonFromEngine(&mut eng)
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      return match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => deviceLostReasonFromEngine(&mut eng)
+        Result<&mut Engine, GfxApiError>.Failure { error } => {
+          match move error {
+            GfxApiError.DeviceLost { reason } => Option<u32>.some(reason)
+            GfxApiError other => {
+              drop other
+              Option<u32>.none()
+            }
+          }
+        }
+      }
+    }
+    return Option<u32>.none()
+  }
+
+  effect fn flushPendingOps(
+    self: &mut Self,
+    ops: &mut List<PendingEngineOp>,
+  ) -> Result<(), GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if ops.length() == 0 {
+      return Result<(), GfxApiError>.Success { value: () }
+    }
+    let slice = ops.asSlice()
+    let res = if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      move run Effect.result(flushOpsOnEngine(&mut eng, slice))
+    } else if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      let mut out = Result<(), GfxApiError>.Success { value: () }
+      match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => {
+          out = move run Effect.result(flushOpsOnEngine(&mut eng, slice))
+        }
+        Result<&mut Engine, GfxApiError>.Failure { error } => {
+          out = Result<(), GfxApiError>.Failure { error: move error }
+        }
+      }
+      move out
+    } else {
+      Result<(), GfxApiError>.Success { value: () }
+    }
+    drop slice
+    if let Result<(), GfxApiError>.Success { .. } = &res {
+      ops.clear()
+    }
+    return move res
+  }
+
+  effect fn reconcile(
+    self: &mut Self,
+    arena: &mut Scene3dArena,
+    rootIndex: u32,
+    scale: f32,
+    allocWake: fn(u64) -> WakeTrigger,
+    env: &HostedMountEnv,
+  ) -> Result<ReconciledFrame, GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      let raw = move run Effect.result(self.reconciler.reconcile(&mut eng, &mut arena, rootIndex, scale, allocWake, env))
+      return match move raw {
+        Result<ReconciledFrame, GfxApiError | OutOfMemoryError>.Success { value } => Result<ReconciledFrame, GfxApiError>.Success { value: move value }
+        Result<ReconciledFrame, GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+          GfxApiError ge => Result<ReconciledFrame, GfxApiError>.Failure { error: move ge }
+          OutOfMemoryError _ => Result<ReconciledFrame, GfxApiError>.Failure { error: GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      let engRes = move run Effect.result(ce.engine())
+      return match move engRes {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => {
+          let raw = move run Effect.result(self.reconciler.reconcile(&mut eng, &mut arena, rootIndex, scale, allocWake, env))
+          match move raw {
+            Result<ReconciledFrame, GfxApiError | OutOfMemoryError>.Success { value } => Result<ReconciledFrame, GfxApiError>.Success { value: move value }
+            Result<ReconciledFrame, GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+              GfxApiError ge => Result<ReconciledFrame, GfxApiError>.Failure { error: move ge }
+              OutOfMemoryError _ => Result<ReconciledFrame, GfxApiError>.Failure { error: GfxApiError.OutOfMemory }
+            }
+          }
+        }
+        Result<&mut Engine, GfxApiError>.Failure { error } => Result<ReconciledFrame, GfxApiError>.Failure { error: move error }
+      }
+    }
+    return Result<ReconciledFrame, GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  effect fn runHostedDrive(
+    self: &mut Self,
+    cmd: HostedDriveCmd,
+    timeSec: f64,
+  ) -> Result<bool, GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      let raw = move run Effect.result(dispatchHostedDrive(&mut self.reconciler, &mut eng, cmd, timeSec))
+      return match move raw {
+        Result<bool, GfxApiError | OutOfMemoryError>.Success { value } => Result<bool, GfxApiError>.Success { value: value }
+        Result<bool, GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+          GfxApiError ge => Result<bool, GfxApiError>.Failure { error: move ge }
+          OutOfMemoryError oom => { fail move oom }
+        }
+      }
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      return match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => {
+          let raw = move run Effect.result(dispatchHostedDrive(&mut self.reconciler, &mut eng, cmd, timeSec))
+          match move raw {
+            Result<bool, GfxApiError | OutOfMemoryError>.Success { value } => Result<bool, GfxApiError>.Success { value: value }
+            Result<bool, GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+              GfxApiError ge => Result<bool, GfxApiError>.Failure { error: move ge }
+              OutOfMemoryError oom => { fail move oom }
+            }
+          }
+        }
+        Result<&mut Engine, GfxApiError>.Failure { error } => {
+          Result<bool, GfxApiError>.Failure { error: move error }
+        }
+      }
+    }
+    return Result<bool, GfxApiError>.Success { value: false }
+  }
+
+  fn hostedWantsFrames(self: &Self) -> bool {
+    return self.reconciler.hosted.hasWantsFrames()
+  }
+
+  fn hostedPendingFeedback(self: &Self) -> bool {
+    return self.reconciler.hosted.hasPendingFeedback()
+  }
+
+  fn hostedHasRunnableWork(self: &Self) -> bool {
+    return self.reconciler.hosted.hasRunnableWork()
+  }
+
+  fn hostedEarliestDeadline(self: &Self) -> Option<u64> {
+    return self.reconciler.hosted.earliestDeadline()
+  }
+
+  fn hostedStrippedWarnings(self: &Self) -> u64 {
+    return self.reconciler.hosted.totalStrippedWarnings()
+  }
+
+  effect fn pollShaderGraph(
+    self: &mut Self,
+    cid: ShaderCompileId,
+  ) -> Result<ShaderCompilePoll, GfxApiError> {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return move run Effect.result(eng.pollShaderGraph(cid))
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      return match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => move run Effect.result(eng.pollShaderGraph(cid))
+        Result<&mut Engine, GfxApiError>.Failure { error } => Result<ShaderCompilePoll, GfxApiError>.Failure { error: move error }
+      }
+    }
+    return Result<ShaderCompilePoll, GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  effect fn uiDispatchInput(
+    self: &mut Self,
+    surf: SurfaceHandle,
+    input: Input,
+  ) -> Result<(), GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return move run Effect.result(eng.uiDispatchInput(surf, move input))
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      return match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => move run Effect.result(eng.uiDispatchInput(surf, move input))
+        Result<&mut Engine, GfxApiError>.Failure { error } => {
+          drop input
+          Result<(), GfxApiError>.Failure { error: move error }
+        }
+      }
+    }
+    drop input
+    return Result<(), GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  effect fn svgHitTest(
+    self: &mut Self,
+    surf: SurfaceHandle,
+    x: f32,
+    y: f32,
+    timeSec: f64,
+  ) -> Result<SvgHitResult, GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return move run Effect.result(eng.svgHitTest(surf, x, y, timeSec))
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      return match move run Effect.result(ce.engine()) {
+        Result<&mut Engine, GfxApiError>.Success { value: eng } => move run Effect.result(eng.svgHitTest(surf, x, y, timeSec))
+        Result<&mut Engine, GfxApiError>.Failure { error } => Result<SvgHitResult, GfxApiError>.Failure { error: move error }
+      }
+    }
+    return Result<SvgHitResult, GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  effect fn anySurfaceNeedsFrame(
+    self: &mut Self,
+    frame: &ReconciledFrame,
+    timeSec: f64,
+  ) -> bool {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return run self.reconciler.anySurfaceNeedsFrame(&mut eng, frame, timeSec)
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      if let Result<&mut Engine, GfxApiError>.Success { value: eng } = move run Effect.result(ce.engine()) {
+        return run self.reconciler.anySurfaceNeedsFrame(&mut eng, frame, timeSec)
+      }
+    }
+    return false
+  }
+
+  effect fn pick(
+    self: &mut Self,
+    frame: &ReconciledFrame,
+    physW: u32,
+    physH: u32,
+    ndcX: f32,
+    ndcY: f32,
+  ) -> Option<PickResult> {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return run pickScene3d(&mut eng, frame, physW, physH, ndcX, ndcY)
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      if let Result<&mut Engine, GfxApiError>.Success { value: eng } = move run Effect.result(ce.engine()) {
+        return run pickScene3d(&mut eng, frame, physW, physH, ndcX, ndcY)
+      }
+    }
+    return Option<PickResult>.None
+  }
+
+  effect fn resize(
+    self: &mut Self,
+    physW: u32,
+    physH: u32,
+  ) -> Result<(), GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      return move run Effect.result(eng.resize(physW, physH))
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      let raw = move run Effect.result(ce.resize(physW, physH))
+      return match move raw {
+        Result<(), GfxApiError | OutOfMemoryError>.Success { .. } => Result<(), GfxApiError>.Success { value: () }
+        Result<(), GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+          GfxApiError ge => Result<(), GfxApiError>.Failure { error: move ge }
+          OutOfMemoryError _ => Result<(), GfxApiError>.Failure { error: GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    return Result<(), GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  effect fn renderAndPresent(
+    self: &mut Self,
+    frame: &Frame<'_>,
+  ) -> Result<(), GfxApiError> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Engine>.Some { value: eng } = &mut self.headlessEngine {
+      let res = move run Effect.result(eng.render(frame))
+      if let Result<(), GfxApiError>.Success { .. } = &res {
+        if let Option<HeadlessHost3d>.Some { value: hook } = &self.headlessHook {
+          if hook.capturePixelsEnabled() {
+            if let Result<Bytes, GfxApiError>.Success { value: rgba } = move run Effect.result(eng.readbackRgba()) {
+              hook.onReadback(move rgba)
+            }
+          }
+        }
+      }
+      return move res
+    }
+    if let Option<CanvasEngine>.Some { value: ce } = &mut self.canvasEngine {
+      let raw = move run Effect.result(ce.renderAndPresent(frame))
+      return match move raw {
+        Result<(), GfxApiError | OutOfMemoryError>.Success { .. } => Result<(), GfxApiError>.Success { value: () }
+        Result<(), GfxApiError | OutOfMemoryError>.Failure { error } => match move error {
+          GfxApiError ge => Result<(), GfxApiError>.Failure { error: move ge }
+          OutOfMemoryError _ => Result<(), GfxApiError>.Failure { error: GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    return Result<(), GfxApiError>.Failure { error: GfxApiError.InvalidHandle }
+  }
+
+  fn teardown(self: &mut Self) -> () {
+    // Clear active Device dup handle strictly before Engine.dispose() so WebGPU destroys cleanly.
+    if let Option<HeadlessHost3d>.Some { value: hook } = &self.headlessHook {
+      hook.clearActiveDevice(self.hostId)
+    }
+
+    let headlessTaken = Intrinsic.replace(self.headlessEngine, Option<Engine>.none())
+    if let Option<Engine>.Some { value } = move headlessTaken {
+      let mut eng = move value
+      let mut surfCount: usize = 0
+      let mut meshCount: usize = 0
+      if !eng.isDeviceLost() {
+        hostAlloc(self.reconciler.disposeAll(&mut eng))
+        if let Result<EngineStats, GfxApiError>.Success { value: st } = move run Effect.result(eng.stats()) {
+          surfCount = st.surfaceCount
+          meshCount = st.customMeshCount
+        }
+      } else {
+        self.reconciler.closeHostedOnDeviceLoss()
+        self.reconciler = Reconciler3d.make()
+      }
+      eng.dispose()
+      if let Option<HeadlessHost3d>.Some { value: hook } = &self.headlessHook {
+        hook.onDisposed(self.hostId, surfCount, meshCount)
+      }
+    }
+
+    let canvasTaken = Intrinsic.replace(self.canvasEngine, Option<CanvasEngine>.none())
+    if let Option<CanvasEngine>.Some { value } = move canvasTaken {
+      let mut ce = move value
+      if let Result<&mut Engine, GfxApiError>.Success { value: eng } = move run Effect.result(ce.engine()) {
+        if !eng.isDeviceLost() {
+          hostAlloc(self.reconciler.disposeAll(&mut eng))
+        } else {
+          self.reconciler.closeHostedOnDeviceLoss()
+          self.reconciler = Reconciler3d.make()
+        }
+      } else {
+        self.reconciler.closeHostedOnDeviceLoss()
+        self.reconciler = Reconciler3d.make()
+      }
+      ce.dispose()
+    }
+  }
+}
+
+/// Explicit lifecycle state of [`Host3d`].
+pub enum Host3dPhase {
+  AwaitLayoutAndPresenter,
+  Initializing,
+  Ready,
+  Lost,
+  Failed,
+}
+
+fn computeViewport(bounds: Rect<f32>, scale: f32) -> ViewportInfo {
+  let cssW = f32.max(0.0, bounds.width())
+  let cssH = f32.max(0.0, bounds.height())
+  let effScale: f32 = if scale > 0.0 { scale } else { 1.0 }
+  let physW: u32 = if cssW > 0.0 { f32.toU32(f32.max(1.0, f32.round(cssW * effScale))) } else { 0 }
+  let physH: u32 = if cssH > 0.0 { f32.toU32(f32.max(1.0, f32.round(cssH * effScale))) } else { 0 }
+  return ViewportInfo {
+    cssWidth: cssW,
+    cssHeight: cssH,
+    physWidth: physW,
+    physHeight: physH,
+    scale: effScale,
+    originX: bounds.xMin,
+    originY: bounds.yMin,
+  }
+}
+
+fn finishSubscriptionsCollectHelper<M: 'static, T: 'static>(
+  phase: &Host3dPhase,
+  pendingShaderCompile: bool,
+  sceneDirty: bool,
+  viewportDirty: bool,
+  cachedSurfaceNeedsFrame: bool,
+  cachedChildWantsFrames: bool,
+  cachedChildPendingFeedback: bool,
+  subs3d: &Subscriptions3d<M>,
+  loomSubs: &mut Subscriptions<Host3dMsg<T>>,
+) -> () {
+  let needsDrive = match phase.* {
+    Host3dPhase.Initializing => true
+    Host3dPhase.Ready => subs3d.hasUserFrameSub
+      || pendingShaderCompile
+      || sceneDirty
+      || viewportDirty
+      || cachedSurfaceNeedsFrame
+      || cachedChildWantsFrames
+      || cachedChildPendingFeedback
+    _ => false
+  }
+  if needsDrive {
+    loomSubs.animationFrame("__host3d_drive", |nanos: u64| Host3dMsg<T>.DriveTick { nanos: nanos })
+  }
+  if let Host3dPhase.Ready = phase.* {
+    if subs3d.hasDeviceLostSub {
+      loomSubs.every("__host3d_loss_poll", 250000000, || Host3dMsg<T>.PollDeviceLost)
+    }
+  }
+}
+
+fn buildHostViewHelper<T: 'static>(
+  ready: bool,
+  vp: ViewportInfo,
+  surfId: u32,
+  h: &View<Host3dMsg<T>>,
+) -> Node<Host3dMsg<T>> {
+  let wrapper = h
+    .box()
+    .style(&[
+      css.width(percent(100.0)),
+      css.height(percent(100.0)),
+      css.minWidth(px(0.0)),
+      css.minHeight(px(0.0)),
+    ])
+    .onLayout(|bounds: Rect<f32>| Host3dMsg<T>.Laid { bounds: bounds })
+
+  if !ready {
+    return move wrapper
+  }
+  let cssW: u32 = if vp.cssWidth > 0.0 { f32.toU32(f32.max(1.0, f32.round(vp.cssWidth))) } else { 1 }
+  let cssH: u32 = if vp.cssHeight > 0.0 { f32.toU32(f32.max(1.0, f32.round(vp.cssHeight))) } else { 1 }
+  let surf = h
+    .surface(Surface { id: surfId, width: cssW, height: cssH, opaque: true })
+    .style(&[
+      css.width(percent(100.0)),
+      css.height(percent(100.0)),
+      css.minWidth(px(0.0)),
+      css.minHeight(px(0.0)),
+      css.declare(Property.UserSelect, css.keyword(Keyword.None)),
+    ])
+    .onPointerMoveWith(|ev: &Event| -> Reply<Host3dMsg<T>> {
+      return Reply<Host3dMsg<T>>.Emit {
+        message: Host3dMsg<T>.PointerMove { x: ev.x, y: ev.y, modifiers: ev.modifiers },
+      }
+    })
+    .onPointerDownWith(|ev: &Event| -> Reply<Host3dMsg<T>> {
+      return Reply<Host3dMsg<T>>.Emit {
+        message: Host3dMsg<T>.PointerDown {
+          x: ev.x,
+          y: ev.y,
+          button: ev.button,
+          modifiers: ev.modifiers,
+        },
+      }
+    })
+    .onPointerUpWith(|ev: &Event| -> Reply<Host3dMsg<T>> {
+      return Reply<Host3dMsg<T>>.Emit {
+        message: Host3dMsg<T>.PointerUp {
+          x: ev.x,
+          y: ev.y,
+          button: ev.button,
+          modifiers: ev.modifiers,
+        },
+      }
+    })
+    .onPointerLeave(Host3dMsg<T>.PointerLeave)
+    .onPointerCancel(Host3dMsg<T>.PointerCancel)
+    .onWheel(|ev: &Event| -> Reply<Host3dMsg<T>> {
+      return Reply<Host3dMsg<T>>.Emit {
+        message: Host3dMsg<T>.Wheel {
+          x: ev.x,
+          y: ev.y,
+          deltaX: ev.deltaX,
+          deltaY: ev.deltaY,
+          modifiers: ev.modifiers,
+        },
+      }
+    })
+  return move wrapper.children(&[move surf])
+}
+
+effect fn emitHostedContinue<T: 'static>() -> Host3dMsg<T> ! FiberErr {
+  return Host3dMsg<T>.HostedUiContinue
+}
+
+effect fn sleepUntilHostedDeadline<T: 'static>(dueNanos: u64) -> Host3dMsg<T>
+  ! FiberErr
+  ? &mut Scheduler | &mut MonotonicClock {
+  let nowMark = run MonotonicClock.now()
+  let d = nowMark.sinceOrigin()
+  let nowNanos = i64.toU64(d.wholeSeconds()) * 1000000000 + u32.toU64(d.subsecondNanoseconds())
+  if dueNanos > nowNanos {
+    run Effect.sleep(dueNanos - nowNanos)
+  }
+  return Host3dMsg<T>.HostedDeadline
+}
+
+union HostCxTarget<M: 'static, O: 'static> {
+  Direct { pub cx: *mut Cx<Host3dMsg<M>, O> },
+  Erased { pub cx: *mut Cx<Host3dMsg<RawSlot>, never> },
+}
+
+impl<M: 'static, O: 'static> Copy for HostCxTarget<M, O> {}
+
+struct HostCx<M: 'static, O: 'static> {
+  target: HostCxTarget<M, O>,
+}
+
+impl<M: 'static, O: 'static> HostCx<M, O> {
+  fn direct(cx: &mut Cx<Host3dMsg<M>, O>) -> HostCx<M, O> {
+    return HostCx<M, O> {
+      target: HostCxTarget<M, O>.Direct { cx: Pointer.fromMutRef<Cx<Host3dMsg<M>, O>>(&mut cx) },
+    }
+  }
+
+  fn erased(cx: &mut Cx<Host3dMsg<RawSlot>, never>) -> HostCx<M, O> {
+    return HostCx<M, O> {
+      target: HostCxTarget<M, O>.Erased { cx: Pointer.fromMutRef<Cx<Host3dMsg<RawSlot>, never>>(&mut cx) },
+    }
+  }
+
+  fn tryGet<T: Handle + 'static>(self: &Self) -> Option<T> {
+    let mut anchor: u8 = 0
+    return match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        move cx.tryGet<T>()
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        move cx.tryGet<T>()
+      }
+    }
+  }
+
+  fn makeCx3d(self: &mut Self, actions: &mut Cx3dActions, vp: ViewportInfo) -> Cx3d<M, O> {
+    let mut anchor: u8 = 0
+    return match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        Cx3d<M, O>.make(&mut cx, &mut actions, vp)
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        Cx3d<M, O>.makeErased(&mut cx, &mut actions, vp)
+      }
+    }
+  }
+
+  fn armHostedContinue(self: &mut Self) -> () {
+    let mut anchor: u8 = 0
+    match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.latest("__host3d_continue", emitHostedContinue<M>())
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.latest("__host3d_continue", emitHostedContinue<RawSlot>())
+      }
+    }
+  }
+
+  fn cancelHostedContinue(self: &mut Self) -> () {
+    let mut anchor: u8 = 0
+    match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.cancel("__host3d_continue")
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.cancel("__host3d_continue")
+      }
+    }
+  }
+
+  fn armHostedDeadline(self: &mut Self, dueNanos: u64) -> () {
+    let mut anchor: u8 = 0
+    match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.latest("__hosted_deadline", sleepUntilHostedDeadline<M>(dueNanos))
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.latest("__hosted_deadline", sleepUntilHostedDeadline<RawSlot>(dueNanos))
+      }
+    }
+  }
+
+  fn cancelHostedDeadline(self: &mut Self) -> () {
+    let mut anchor: u8 = 0
+    match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.cancel("__hosted_deadline")
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.cancel("__hosted_deadline")
+      }
+    }
+  }
+
+  fn allocWake(self: &Self, wakeToken: u64) -> WakeTrigger {
+    let mut anchor: u8 = 0
+    return match self.target {
+      HostCxTarget<M, O>.Direct { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.wakeTrigger(wakeToken, |tok: u64| -> Host3dMsg<M> {
+          return Host3dMsg<M>.HostedUiWake { wakeToken: tok }
+        })
+      }
+      HostCxTarget<M, O>.Erased { cx: ptr } => {
+        let cx = unsafe Pointer.borrowMut(&mut anchor, ptr)
+        cx.wakeTrigger(wakeToken, |tok: u64| -> Host3dMsg<RawSlot> {
+          return Host3dMsg<RawSlot>.HostedUiWake { wakeToken: tok }
+        })
+      }
+    }
+  }
+}
+
+fn translateErasedMsg<M: 'static>(message: Host3dMsg<RawSlot>) -> Host3dMsg<M> {
+  return match move message {
+    Host3dMsg<RawSlot>.Child { msg: slot } => Host3dMsg<M>.Child { msg: takeRawSlot<M>(move slot) }
+    Host3dMsg<RawSlot>.Laid { bounds } => Host3dMsg<M>.Laid { bounds: bounds }
+    Host3dMsg<RawSlot>.ScaleChanged { root, scale } => Host3dMsg<M>.ScaleChanged { root: root, scale: scale }
+    Host3dMsg<RawSlot>.DriveTick { nanos } => Host3dMsg<M>.DriveTick { nanos: nanos }
+    Host3dMsg<RawSlot>.PollDeviceLost => Host3dMsg<M>.PollDeviceLost
+    Host3dMsg<RawSlot>.HostedUiWake { wakeToken } => Host3dMsg<M>.HostedUiWake { wakeToken: wakeToken }
+    Host3dMsg<RawSlot>.HostedUiContinue => Host3dMsg<M>.HostedUiContinue
+    Host3dMsg<RawSlot>.HostedDeadline => Host3dMsg<M>.HostedDeadline
+    Host3dMsg<RawSlot>.PointerMove { x, y, modifiers } => Host3dMsg<M>.PointerMove { x: x, y: y, modifiers: modifiers }
+    Host3dMsg<RawSlot>.PointerDown { x, y, button, modifiers } => Host3dMsg<M>.PointerDown { x: x, y: y, button: button, modifiers: modifiers }
+    Host3dMsg<RawSlot>.PointerUp { x, y, button, modifiers } => Host3dMsg<M>.PointerUp { x: x, y: y, button: button, modifiers: modifiers }
+    Host3dMsg<RawSlot>.PointerLeave => Host3dMsg<M>.PointerLeave
+    Host3dMsg<RawSlot>.PointerCancel => Host3dMsg<M>.PointerCancel
+    Host3dMsg<RawSlot>.Wheel { x, y, deltaX, deltaY, modifiers } => Host3dMsg<M>.Wheel { x: x, y: y, deltaX: deltaX, deltaY: deltaY, modifiers: modifiers }
+  }
+}
+
+/// Stateful Loom slot bridging a declarative [`Component3d`] into any 2D Loom UI tree or `run3d` root.
+pub struct Host3d<C, P, M: 'static, O: 'static> {
+  model: C,
+  phase: Host3dPhase,
+  lostReason: u32,
+  runtime: Host3dRuntime,
+  cachedFonts: Option<Arc<FontCollection>>,
+  cachedHostClock: Option<HostClock>,
+  pendingOps: List<PendingEngineOp>,
+  pendingShaderCompile: Option<ShaderCompileId>,
+  armedHostedDeadline: Option<u64>,
+  lastHoveredUiSurface: Option<SurfaceHandle>,
+  layoutBounds: Rect<f32>,
+  hasLayout: bool,
+  scale: f32,
+  lastReportedViewport: ViewportInfo,
+  hasReportedViewport: bool,
+  sceneDirty: bool,
+  viewportDirty: bool,
+  cachedSurfaceNeedsFrame: bool,
+  cachedChildWantsFrames: bool,
+  cachedChildPendingFeedback: bool,
+  passId: u64,
+  arena: Scene3dArena,
+  lastFrame: ReconciledFrame,
+  gesture: PointerGestureTracker,
+  hasLastTickNanos: bool,
+  lastTickNanos: u64,
+  elapsedSec: f32,
+}
+
+impl<C: Component3d<P, M, O>, P, M: 'static, O: 'static> Host3d<C, P, M, O> {
+  fn currentViewport(self: &Self) -> ViewportInfo {
+    if !self.hasLayout {
+      return ViewportInfo.empty()
+    }
+    return computeViewport(self.layoutBounds, self.scale)
+  }
+
+  effect fn applyCx3dActions(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    actions: &mut Cx3dActions,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    while actions.pendingOps.length() > 0 {
+      let op = actions.pendingOps.remove(0)
+      run self.pendingOps.append(move op)
+    }
+    if actions.requestRender {
+      self.sceneDirty = true
+    }
+    if actions.requestRecreate {
+      match self.phase {
+        Host3dPhase.Lost => {
+          self.phase = Host3dPhase.Initializing
+          self.sceneDirty = true
+        }
+        Host3dPhase.Failed => {
+          self.phase = Host3dPhase.Initializing
+          self.sceneDirty = true
+        }
+        _ => {}
+      }
+    }
+    if let Host3dPhase.Ready = self.phase {
+      if self.pendingOps.length() > 0 {
+        let res = move run self.runtime.flushPendingOps(&mut self.pendingOps)
+        if let Result<(), GfxApiError>.Failure { error } = move res {
+          match move error {
+            GfxApiError.DeviceLost { reason } => {
+              run self.handleDeviceLost(props, &mut hcx, reason)
+            }
+            GfxApiError other => {
+              drop other
+              run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+            }
+          }
+        } else {
+          self.sceneDirty = true
+        }
+      }
+    }
+  }
+
+  effect fn deliverEvent3d(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    event: Event3d,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut subs = Subscriptions3d<M>.makeDeliver(event)
+    Component3d<P, M, O>.subscriptions(&self.model, props, &mut subs)
+    let mut msgs = subs.takeMessages()
+    while msgs.length() > 0 {
+      let m = msgs.remove(0)
+      let vp = self.currentViewport()
+      let mut actions = Cx3dActions.make()
+      let mut cx3d = hcx.makeCx3d(&mut actions, vp)
+      run Component3d<P, M, O>.update(&mut self.model, props, move m, &mut cx3d)
+      self.sceneDirty = true
+      run self.applyCx3dActions(props, &mut hcx, &mut actions)
+    }
+  }
+
+  effect fn handleDeviceLost(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    reason: u32,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    self.runtime.teardown()
+    self.gesture.reset()
+    self.pendingShaderCompile = Option<ShaderCompileId>.none()
+    self.armedHostedDeadline = Option<u64>.none()
+    self.lastHoveredUiSurface = Option<SurfaceHandle>.None
+    self.phase = Host3dPhase.Lost
+    self.lostReason = reason
+    self.sceneDirty = false
+    self.viewportDirty = false
+    self.cachedChildWantsFrames = false
+    self.cachedChildPendingFeedback = false
+    hcx.cancelHostedDeadline()
+    hcx.cancelHostedContinue()
+    run self.deliverEvent3d(props, &mut hcx, Event3d.DeviceLost { reason: reason })
+  }
+
+  fn resolveHostClock(self: &mut Self, hcx: &HostCx<M, O>) -> HostClock {
+    if let Option<HostClock>.Some { value } = &self.cachedHostClock {
+      return value.clone()
+    }
+    let resolved = match hcx.tryGet<HostClock>() {
+      Option<HostClock>.Some { value } => move value
+      Option<HostClock>.None => HostClock.system()
+    }
+    let out = resolved.clone()
+    self.cachedHostClock = Option<HostClock>.some(move resolved)
+    return move out
+  }
+
+  fn syncHostedScheduling(self: &mut Self, hcx: &mut HostCx<M, O>) -> () {
+    self.cachedChildWantsFrames = self.runtime.hostedWantsFrames()
+    self.cachedChildPendingFeedback = self.runtime.hostedPendingFeedback()
+    if self.runtime.hostedHasRunnableWork() {
+      hcx.armHostedContinue()
+    }
+    let nextDue = self.runtime.hostedEarliestDeadline()
+    match nextDue {
+      Option<u64>.Some { value: due } => {
+        let alreadyArmed = match self.armedHostedDeadline {
+          Option<u64>.Some { value: prev } => prev == due
+          Option<u64>.None => false
+        }
+        if !alreadyArmed {
+          self.armedHostedDeadline = Option<u64>.some(due)
+          hcx.armHostedDeadline(due)
+        }
+      }
+      Option<u64>.None => {
+        if self.armedHostedDeadline.isSome() {
+          self.armedHostedDeadline = Option<u64>.none()
+          hcx.cancelHostedDeadline()
+        }
+      }
+    }
+  }
+
+  effect fn handleHostedDriveMsg(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    cmd: HostedDriveCmd,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if let Host3dPhase.Ready = self.phase {
+      if run self.pollLostIfReady(props, &mut hcx) {
+        return ()
+      }
+      let res = move run self.runtime.runHostedDrive(cmd, f32.toF64(self.elapsedSec))
+      match move res {
+        Result<bool, GfxApiError>.Success { value: mutated } => {
+          if mutated {
+            self.sceneDirty = true
+          }
+        }
+        Result<bool, GfxApiError>.Failure { error } => {
+          match move error {
+            GfxApiError.DeviceLost { reason } => {
+              run self.handleDeviceLost(props, &mut hcx, reason)
+              return ()
+            }
+            GfxApiError other => {
+              drop other
+              run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+            }
+          }
+        }
+      }
+      if let Host3dPhase.Ready = self.phase {
+        self.syncHostedScheduling(&mut hcx)
+      }
+    }
+  }
+
+  effect fn pollLostIfReady(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+  ) -> bool ! OutOfMemoryError ? &mut Allocator {
+    if let Host3dPhase.Ready = self.phase {
+      if let Option<u32>.Some { value: reason } = self.runtime.pollDeviceLost() {
+        run self.handleDeviceLost(props, &mut hcx, reason)
+        return true
+      }
+    }
+    return false
+  }
+
+  effect fn resolveFonts(
+    self: &mut Self,
+    hcx: &HostCx<M, O>,
+  ) -> Arc<FontCollection> ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Arc<FontCollection>>.Some { value: existing } = &self.cachedFonts {
+      return Arc<FontCollection>.clone(&existing)
+    }
+    let resolved = match hcx.tryGet<HostFonts>() {
+      Option<HostFonts>.Some { value: hf } => move run hf.resolve()
+      Option<HostFonts>.None => move run HostFonts.System.resolve()
+    }
+    let out = Arc<FontCollection>.clone(&resolved)
+    self.cachedFonts = Option<Arc<FontCollection>>.some(move resolved)
+    return move out
+  }
+
+  effect fn tryInitializeEngine(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if !self.hasLayout {
+      return ()
+    }
+    let vp = self.currentViewport()
+    if vp.physWidth == 0 || vp.physHeight == 0 {
+      return ()
+    }
+
+    if let Option<HeadlessHost3d>.Some { value: hook } = &self.runtime.headlessHook {
+      let hookClone = hook.clone()
+      let fontsArc = run self.resolveFonts(&hcx)
+      let fontAddr = fontCollectionAddress(&fontsArc)
+      let created = move run Effect.result(Engine.headlessWithFonts(vp.physWidth, vp.physHeight, move fontsArc))
+      match move created {
+        Result<Engine, GfxApiError>.Success { value } => {
+          let mut eng = move value
+          let devDupOpt = match move run Effect.result(eng.device()) {
+            Result<&GfxDevice, GfxApiError>.Success { value: gdev } => Option<Device>.some(gdev.device.dup())
+            Result<&GfxDevice, GfxApiError>.Failure { error } => {
+              drop error
+              Option<Device>.none()
+            }
+          }
+          self.runtime.headlessEngine = Option<Engine>.some(move eng)
+          if let Option<Device>.Some { value: devDup } = move devDupOpt {
+            hookClone.onEngineCreated(
+              self.runtime.hostId,
+              move devDup,
+              vp.physWidth,
+              vp.physHeight,
+              vp.cssWidth,
+              vp.cssHeight,
+              vp.scale,
+              fontAddr,
+            )
+          }
+          self.phase = Host3dPhase.Ready
+          self.sceneDirty = true
+          self.viewportDirty = false
+          self.lastReportedViewport = vp
+          self.hasReportedViewport = true
+          let flushRes = move run self.runtime.flushPendingOps(&mut self.pendingOps)
+          if let Result<(), GfxApiError>.Failure { error } = move flushRes {
+            match move error {
+              GfxApiError.DeviceLost { reason } => {
+                run self.handleDeviceLost(props, &mut hcx, reason)
+                return ()
+              }
+              GfxApiError other => {
+                drop other
+                run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+              }
+            }
+          }
+          run self.deliverEvent3d(props, &mut hcx, Event3d.Resize { viewport: vp })
+          return ()
+        }
+        Result<Engine, GfxApiError>.Failure { error } => {
+          drop error
+          self.phase = Host3dPhase.Failed
+          run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.GpuInitFailed })
+          return ()
+        }
+      }
+    }
+
+    let presenterOpt = match hcx.tryGet<CanvasHost>() {
+      Option<CanvasHost>.Some { value: ch } => ch.presenter()
+      Option<CanvasHost>.None => Option<CanvasPresenter>.none()
+    }
+    let presenter = match move presenterOpt {
+      Option<CanvasPresenter>.Some { value } => move value
+      Option<CanvasPresenter>.None => {
+        return ()
+      }
+    }
+
+    let fontsArc = run self.resolveFonts(&hcx)
+    let created = move run Effect.result(
+      CanvasEngine.createWithFonts(&presenter, vp.physWidth, vp.physHeight, true, move fontsArc),
+    )
+    drop presenter
+    match move created {
+      Result<CanvasEngine, GfxApiError | OutOfMemoryError>.Success { value: ce } => {
+        self.runtime.canvasEngine = Option<CanvasEngine>.some(move ce)
+        self.phase = Host3dPhase.Ready
+        self.sceneDirty = true
+        self.viewportDirty = false
+        self.lastReportedViewport = vp
+        self.hasReportedViewport = true
+        let flushRes = move run self.runtime.flushPendingOps(&mut self.pendingOps)
+        if let Result<(), GfxApiError>.Failure { error } = move flushRes {
+          match move error {
+            GfxApiError.DeviceLost { reason } => {
+              run self.handleDeviceLost(props, &mut hcx, reason)
+              return ()
+            }
+            GfxApiError other => {
+              drop other
+              run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+            }
+          }
+        }
+        run self.deliverEvent3d(props, &mut hcx, Event3d.Resize { viewport: vp })
+      }
+      Result<CanvasEngine, GfxApiError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          OutOfMemoryError oom => { fail move oom }
+          GfxApiError ge => {
+            drop ge
+            self.phase = Host3dPhase.Failed
+            run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.GpuInitFailed })
+          }
+        }
+      }
+    }
+  }
+
+  effect fn reconcileCurrentScene(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+  ) -> bool ! OutOfMemoryError ? &mut Allocator {
+    self.passId = self.passId + 1
+    let passId = self.passId
+    let mut arena = Intrinsic.replace(self.arena, Scene3dArena.make())
+    let rootIdx = buildScene3d<M>(
+      &mut arena,
+      passId,
+      |s: &View3d<M>| -> Node3d<M> { return Component3d<P, M, O>.scene(&self.model, props, s) },
+    )
+    self.arena = move arena
+    let env = HostedMountEnv {
+      clock: self.resolveHostClock(&hcx),
+      pools: hcx.tryGet<HostPools>(),
+      timeSec: f32.toF64(self.elapsedSec),
+    }
+    let hcxRef: &HostCx<M, O> = &hcx.*
+    let res = move run self.runtime.reconcile(
+      &mut self.arena,
+      rootIdx,
+      self.scale,
+      |wakeToken: u64| -> WakeTrigger { return hcxRef.allocWake(wakeToken) },
+      &env,
+    )
+    match move res {
+      Result<ReconciledFrame, GfxApiError>.Success { value: reconciled } => {
+        let started = reconciled.shaderGraphStart
+        let shaderFailed = reconciled.shaderGraphFailed
+        let partialFailed = reconciled.reconcileFailed
+        self.lastFrame = move reconciled
+        if let Option<HeadlessHost3d>.Some { value: hook } = &self.runtime.headlessHook {
+          hook.onReconcile()
+        }
+        if let Option<ShaderCompileId>.Some { value: cid } = started {
+          if self.pendingShaderCompile.isSome() {
+            run self.deliverEvent3d(
+              props,
+              &mut hcx,
+              Event3d.ShaderStatus { event: ShaderStatusEvent { status: ShaderStatus.Superseded } },
+            )
+          }
+          self.pendingShaderCompile = Option<ShaderCompileId>.some(cid)
+        } else if shaderFailed {
+          self.pendingShaderCompile = Option<ShaderCompileId>.none()
+          run self.deliverEvent3d(
+            props,
+            &mut hcx,
+            Event3d.ShaderStatus { event: ShaderStatusEvent { status: ShaderStatus.Failed } },
+          )
+        }
+        if partialFailed {
+          run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+        }
+        self.syncHostedScheduling(&mut hcx)
+        return true
+      }
+      Result<ReconciledFrame, GfxApiError>.Failure { error } => {
+        match move error {
+          GfxApiError.DeviceLost { reason } => {
+            run self.handleDeviceLost(props, &mut hcx, reason)
+          }
+          GfxApiError other => {
+            drop other
+            run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ReconcileFailed })
+          }
+        }
+        return false
+      }
+    }
+  }
+
+  effect fn applyPointerBatch(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    batch: PointerActionBatch,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let passId = self.passId
+    let mut replayArena = Scene3dArena.make()
+    let mut msgs = List<M>.make()
+    let items = batch.dispatches.asSlice()
+    let mut i: usize = 0
+    while i < items.length {
+      let item = items[i]
+      dispatchScene3d<M>(
+        &mut replayArena,
+        passId,
+        item.nodeIndex,
+        item.kind,
+        item.event,
+        &mut msgs,
+        |s: &View3d<M>| -> Node3d<M> { return Component3d<P, M, O>.scene(&self.model, props, s) },
+      )
+      i = i + 1
+    }
+    drop items
+
+    // Dispatch onSvgHitWith when a non-drag click lands on an SVG world plane.
+    if let Option<PickResult>.Some { value: clickHit } = batch.clickHit {
+      if clickHit.isWorldPlane && clickHit.targetIndex < self.lastFrame.worldPlaneTargets.length() {
+        let wpRef = &self.lastFrame.worldPlaneTargets.asSlice()[clickHit.targetIndex]
+        let wpKind = wpRef.kind
+        let wpEventMask = wpRef.eventMask
+        let wpWidth = wpRef.width
+        let wpHeight = wpRef.height
+        let wpSurface = wpRef.surface
+        let wpKey = wpRef.key
+        let wpNodeIdx = wpRef.nodeIndex
+        drop wpRef
+        let isSvg = match wpKind {
+          WorldPlaneKind.Svg => true
+          WorldPlaneKind.Ui => false
+        }
+        if isSvg && u32.bitAnd(wpEventMask, EVENT3D_SVG_HIT) != 0 {
+          let surfX = clickHit.uvX * u32.toF32(wpWidth)
+          let surfY = clickHit.uvY * u32.toF32(wpHeight)
+          let hitRes = move run self.runtime.svgHitTest(wpSurface, surfX, surfY, f32.toF64(self.elapsedSec))
+          match move hitRes {
+            Result<SvgHitResult, GfxApiError>.Success { value: svgRes } => {
+              let svgEv = SvgHitEvent {
+                nodeKey: wpKey,
+                surfaceX: surfX,
+                surfaceY: surfY,
+                uvX: clickHit.uvX,
+                uvY: clickHit.uvY,
+                hit: svgRes,
+                pointer: batch.clickEvent,
+              }
+              dispatchSvgScene3d<M>(
+                &mut replayArena,
+                passId,
+                wpNodeIdx,
+                svgEv,
+                &mut msgs,
+                |s: &View3d<M>| -> Node3d<M> { return Component3d<P, M, O>.scene(&self.model, props, s) },
+              )
+            }
+            Result<SvgHitResult, GfxApiError>.Failure { error } => {
+              match move error {
+                GfxApiError.DeviceLost { reason } => {
+                  drop replayArena
+                  run self.handleDeviceLost(props, &mut hcx, reason)
+                  return ()
+                }
+                GfxApiError other => { drop other }
+              }
+            }
+          }
+        }
+      }
+    }
+    drop replayArena
+
+    while msgs.length() > 0 {
+      let msg = msgs.remove(0)
+      let vp = self.currentViewport()
+      let mut actions = Cx3dActions.make()
+      let mut cx3d = hcx.makeCx3d(&mut actions, vp)
+      run Component3d<P, M, O>.update(&mut self.model, props, move msg, &mut cx3d)
+      self.sceneDirty = true
+      run self.applyCx3dActions(props, &mut hcx, &mut actions)
+    }
+
+    if let Option<CanvasDragEvent>.Some { value: dragEv } = batch.drag {
+      run self.deliverEvent3d(props, &mut hcx, Event3d.CanvasDrag { event: dragEv })
+    }
+  }
+
+  effect fn dispatchAndDriveUiSurface(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    surf: SurfaceHandle,
+    input: Input,
+  ) -> bool ! OutOfMemoryError ? &mut Allocator {
+    if let Result<(), GfxApiError>.Failure { error } = move run self.runtime.uiDispatchInput(surf, move input) {
+      if let GfxApiError.DeviceLost { reason } = move error {
+        run self.handleDeviceLost(props, &mut hcx, reason)
+        return false
+      }
+    }
+    self.sceneDirty = true
+    let driveRes = move run self.runtime.runHostedDrive(
+      HostedDriveCmd.Surface { surface: surf },
+      f32.toF64(self.elapsedSec),
+    )
+    match move driveRes {
+      Result<bool, GfxApiError>.Success { value: mutated } => {
+        if mutated {
+          self.sceneDirty = true
+        }
+      }
+      Result<bool, GfxApiError>.Failure { error } => {
+        if let GfxApiError.DeviceLost { reason } = move error {
+          run self.handleDeviceLost(props, &mut hcx, reason)
+          return false
+        }
+      }
+    }
+    self.syncHostedScheduling(&mut hcx)
+    return true
+  }
+
+  effect fn forwardUiWorldPlaneInput(
+    self: &mut Self,
+    props: &P,
+    hcx: &mut HostCx<M, O>,
+    hitOpt: &Option<PickResult>,
+    kindTag: u32,
+    button: u32,
+    modifiers: u32,
+  ) -> bool ! OutOfMemoryError ? &mut Allocator {
+    // 0 = Move, 1 = Down, 2 = Up
+    let mut hitUiSurf = Option<SurfaceHandle>.None
+    let mut cssX: f32 = 0.0
+    let mut cssY: f32 = 0.0
+    if let Option<PickResult>.Some { value: hit } = &hitOpt.* {
+      if hit.isWorldPlane && hit.targetIndex < self.lastFrame.worldPlaneTargets.length() {
+        let wpRef = &self.lastFrame.worldPlaneTargets.asSlice()[hit.targetIndex]
+        if let WorldPlaneKind.Ui = wpRef.kind {
+          let effScale: f32 = if self.scale > 0.0 { self.scale } else { 1.0 }
+          cssX = hit.uvX * (u32.toF32(wpRef.width) / effScale)
+          cssY = hit.uvY * (u32.toF32(wpRef.height) / effScale)
+          hitUiSurf = Option<SurfaceHandle>.some(wpRef.surface)
+        }
+      }
+    }
+
+    if let Option<SurfaceHandle>.Some { value: prevSurf } = self.lastHoveredUiSurface {
+      let sameTarget = match hitUiSurf {
+        Option<SurfaceHandle>.Some { value: curSurf } => prevSurf.equals(&curSurf)
+        Option<SurfaceHandle>.None => false
+      }
+      if !sameTarget {
+        if !(run self.dispatchAndDriveUiSurface(props, &mut hcx, prevSurf, Input.PointerLeave)) {
+          return false
+        }
+      }
+    }
+    self.lastHoveredUiSurface = hitUiSurf
+
+    if let Option<SurfaceHandle>.Some { value: targetSurf } = hitUiSurf {
+      let input = if kindTag == 1 {
+        Input.PointerDown { x: cssX, y: cssY, button: button, modifiers: modifiers, clickCount: 1 }
+      } else if kindTag == 2 {
+        Input.PointerUp { x: cssX, y: cssY, button: button, modifiers: modifiers }
+      } else {
+        Input.PointerMove { x: cssX, y: cssY, modifiers: modifiers }
+      }
+      if !(run self.dispatchAndDriveUiSurface(props, &mut hcx, targetSurf, move input)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  effect fn initImpl(props: &P, hcx: &mut HostCx<M, O>) -> Host3d<C, P, M, O>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let initialScale: f32 = match hcx.tryGet<DisplayMetrics>() {
+      Option<DisplayMetrics>.Some { value: metrics } => metrics.scaleForRoot(FIRST_ROOT)
+      Option<DisplayMetrics>.None => 1.0
+    }
+    let headlessHook = hcx.tryGet<HeadlessHost3d>()
+    let hostId: u64 = match &headlessHook {
+      Option<HeadlessHost3d>.Some { value: hook } => hook.allocHostId()
+      Option<HeadlessHost3d>.None => 0
+    }
+
+    let mut actions = Cx3dActions.make()
+    let mut cx3d = hcx.makeCx3d(&mut actions, ViewportInfo.empty())
+    let model = run Component3d<P, M, O>.init(props, &mut cx3d)
+    let mut pendingOps = List<PendingEngineOp>.make()
+    while actions.pendingOps.length() > 0 {
+      let op = actions.pendingOps.remove(0)
+      run pendingOps.append(move op)
+    }
+
+    return Host3d<C, P, M, O> {
+      model: move model,
+      phase: Host3dPhase.AwaitLayoutAndPresenter,
+      lostReason: 0,
+      runtime: Host3dRuntime.make(hostId, move headlessHook),
+      cachedFonts: Option<Arc<FontCollection>>.none(),
+      cachedHostClock: Option<HostClock>.none(),
+      pendingOps: move pendingOps,
+      pendingShaderCompile: Option<ShaderCompileId>.none(),
+      armedHostedDeadline: Option<u64>.none(),
+      lastHoveredUiSurface: Option<SurfaceHandle>.None,
+      layoutBounds: Rect<f32> { xMin: 0.0, yMin: 0.0, xMax: 0.0, yMax: 0.0 },
+      hasLayout: false,
+      scale: if initialScale > 0.0 { initialScale } else { 1.0 },
+      lastReportedViewport: ViewportInfo.empty(),
+      hasReportedViewport: false,
+      sceneDirty: true,
+      viewportDirty: false,
+      cachedSurfaceNeedsFrame: false,
+      cachedChildWantsFrames: false,
+      cachedChildPendingFeedback: false,
+      passId: 0,
+      arena: Scene3dArena.make(),
+      lastFrame: ReconciledFrame.empty(),
+      gesture: PointerGestureTracker.make(),
+      hasLastTickNanos: false,
+      lastTickNanos: 0,
+      elapsedSec: 0.0,
+    }
+  }
+
+  effect fn updateImpl(
+    self: &mut Self,
+    props: &P,
+    message: Host3dMsg<M>,
+    hcx: &mut HostCx<M, O>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    match move message {
+      Host3dMsg<M>.Child { msg } => {
+        let vp = self.currentViewport()
+        let mut actions = Cx3dActions.make()
+        let mut cx3d = hcx.makeCx3d(&mut actions, vp)
+        run Component3d<P, M, O>.update(&mut self.model, props, move msg, &mut cx3d)
+        self.sceneDirty = true
+        run self.applyCx3dActions(props, &mut hcx, &mut actions)
+      }
+      Host3dMsg<M>.Laid { bounds } => {
+        if let Option<DisplayMetrics>.Some { value: metrics } = hcx.tryGet<DisplayMetrics>() {
+          let mScale = metrics.scaleForRoot(FIRST_ROOT)
+          if mScale > 0.0 {
+            self.scale = mScale
+          }
+        }
+        self.layoutBounds = bounds
+        self.hasLayout = true
+        let vp = self.currentViewport()
+        match self.phase {
+          Host3dPhase.AwaitLayoutAndPresenter => {
+            run self.tryInitializeEngine(props, &mut hcx)
+          }
+          Host3dPhase.Initializing => {
+            run self.tryInitializeEngine(props, &mut hcx)
+          }
+          Host3dPhase.Ready => {
+            if vp.physWidth == 0 || vp.physHeight == 0 {
+              return ()
+            }
+            let physChanged = !self.hasReportedViewport
+              || vp.physWidth != self.lastReportedViewport.physWidth
+              || vp.physHeight != self.lastReportedViewport.physHeight
+            let cssChanged = !self.hasReportedViewport
+              || vp.cssWidth != self.lastReportedViewport.cssWidth
+              || vp.cssHeight != self.lastReportedViewport.cssHeight
+            if physChanged {
+              let res = move run self.runtime.resize(vp.physWidth, vp.physHeight)
+              if let Result<(), GfxApiError>.Failure { error } = move res {
+                match move error {
+                  GfxApiError.DeviceLost { reason } => {
+                    run self.handleDeviceLost(props, &mut hcx, reason)
+                    return ()
+                  }
+                  GfxApiError other => {
+                    drop other
+                    run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ResizeFailed })
+                    return ()
+                  }
+                }
+              }
+              if let Option<HeadlessHost3d>.Some { value: hook } = &self.runtime.headlessHook {
+                hook.onResize(vp.physWidth, vp.physHeight, vp.cssWidth, vp.cssHeight, vp.scale)
+              }
+              self.viewportDirty = true
+              self.sceneDirty = true
+            }
+            if physChanged || cssChanged {
+              self.lastReportedViewport = vp
+              self.hasReportedViewport = true
+              run self.deliverEvent3d(props, &mut hcx, Event3d.Resize { viewport: vp })
+            }
+          }
+          _ => {}
+        }
+      }
+      Host3dMsg<M>.ScaleChanged { root, scale } => {
+        if root != FIRST_ROOT || scale <= 0.0 {
+          return ()
+        }
+        let scaleChanged = scale != self.scale
+        self.scale = scale
+        match self.phase {
+          Host3dPhase.AwaitLayoutAndPresenter => {
+            if scaleChanged {
+              run self.tryInitializeEngine(props, &mut hcx)
+            }
+          }
+          Host3dPhase.Initializing => {
+            if scaleChanged {
+              run self.tryInitializeEngine(props, &mut hcx)
+            }
+          }
+          Host3dPhase.Ready => {
+            if !self.hasLayout || !scaleChanged {
+              return ()
+            }
+            let vp = self.currentViewport()
+            if vp.physWidth == 0 || vp.physHeight == 0 {
+              return ()
+            }
+            let physChanged = !self.hasReportedViewport
+              || vp.physWidth != self.lastReportedViewport.physWidth
+              || vp.physHeight != self.lastReportedViewport.physHeight
+            if physChanged {
+              let res = move run self.runtime.resize(vp.physWidth, vp.physHeight)
+              if let Result<(), GfxApiError>.Failure { error } = move res {
+                match move error {
+                  GfxApiError.DeviceLost { reason } => {
+                    run self.handleDeviceLost(props, &mut hcx, reason)
+                    return ()
+                  }
+                  GfxApiError other => {
+                    drop other
+                    run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.ResizeFailed })
+                    return ()
+                  }
+                }
+              }
+            }
+            if let Option<HeadlessHost3d>.Some { value: hook } = &self.runtime.headlessHook {
+              hook.onResize(vp.physWidth, vp.physHeight, vp.cssWidth, vp.cssHeight, vp.scale)
+            }
+            self.viewportDirty = true
+            self.sceneDirty = true
+            self.lastReportedViewport = vp
+            self.hasReportedViewport = true
+            run self.deliverEvent3d(props, &mut hcx, Event3d.ScaleChanged { scale: scale })
+            if physChanged {
+              run self.deliverEvent3d(props, &mut hcx, Event3d.Resize { viewport: vp })
+            }
+          }
+          _ => {}
+        }
+      }
+      Host3dMsg<M>.PollDeviceLost => {
+        drop run self.pollLostIfReady(props, &mut hcx)
+      }
+      Host3dMsg<M>.HostedUiWake { wakeToken } => {
+        run self.handleHostedDriveMsg(props, &mut hcx, HostedDriveCmd.WakeToken { wakeToken: wakeToken })
+      }
+      Host3dMsg<M>.HostedUiContinue => {
+        run self.handleHostedDriveMsg(props, &mut hcx, HostedDriveCmd.Runnable)
+      }
+      Host3dMsg<M>.HostedDeadline => {
+        self.armedHostedDeadline = Option<u64>.none()
+        run self.handleHostedDriveMsg(props, &mut hcx, HostedDriveCmd.DueDeadlines)
+      }
+      Host3dMsg<M>.DriveTick { nanos } => {
+        let dtSec: f32 = if self.hasLastTickNanos {
+          let dtNanos: u64 = if nanos >= self.lastTickNanos { nanos - self.lastTickNanos } else { 0 }
+          u64.toF32(dtNanos) / 1000000000.0
+        } else {
+          0.0
+        }
+        let timeSec = self.elapsedSec + dtSec
+        self.hasLastTickNanos = true
+        self.lastTickNanos = nanos
+        self.elapsedSec = timeSec
+
+        if let Host3dPhase.Initializing = self.phase {
+          run self.tryInitializeEngine(props, &mut hcx)
+        }
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+
+          let hostedRes = move run self.runtime.runHostedDrive(HostedDriveCmd.FrameTick, f32.toF64(timeSec))
+          let hostedMutated = match move hostedRes {
+            Result<bool, GfxApiError>.Success { value } => value
+            Result<bool, GfxApiError>.Failure { error } => {
+              match move error {
+                GfxApiError.DeviceLost { reason } => {
+                  run self.handleDeviceLost(props, &mut hcx, reason)
+                  return ()
+                }
+                GfxApiError other => {
+                  drop other
+                  run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.RenderFailed })
+                  false
+                }
+              }
+            }
+          }
+          if hostedMutated {
+            self.sceneDirty = true
+          }
+
+          if let Option<ShaderCompileId>.Some { value: cid } = self.pendingShaderCompile {
+            let pollRes = move run self.runtime.pollShaderGraph(cid)
+            match move pollRes {
+              Result<ShaderCompilePoll, GfxApiError>.Success { value: st } => match move st {
+                ShaderCompilePoll.Pending => {}
+                ShaderCompilePoll.Ready => {
+                  self.pendingShaderCompile = Option<ShaderCompileId>.none()
+                  self.sceneDirty = true
+                  run self.deliverEvent3d(
+                    props,
+                    &mut hcx,
+                    Event3d.ShaderStatus { event: ShaderStatusEvent { status: ShaderStatus.Applied } },
+                  )
+                }
+                ShaderCompilePoll.InactiveOrStale => {
+                  self.pendingShaderCompile = Option<ShaderCompileId>.none()
+                  run self.deliverEvent3d(
+                    props,
+                    &mut hcx,
+                    Event3d.ShaderStatus { event: ShaderStatusEvent { status: ShaderStatus.Superseded } },
+                  )
+                }
+              }
+              Result<ShaderCompilePoll, GfxApiError>.Failure { error } => {
+                match move error {
+                  GfxApiError.DeviceLost { reason } => {
+                    run self.handleDeviceLost(props, &mut hcx, reason)
+                    return ()
+                  }
+                  GfxApiError other => {
+                    drop other
+                    self.pendingShaderCompile = Option<ShaderCompileId>.none()
+                    run self.deliverEvent3d(
+                      props,
+                      &mut hcx,
+                      Event3d.ShaderStatus { event: ShaderStatusEvent { status: ShaderStatus.Failed } },
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          if let Host3dPhase.Ready = self.phase {
+            let mut probe = Subscriptions3d<M>.makeProbe()
+            Component3d<P, M, O>.subscriptions(&self.model, props, &mut probe)
+            let hasUserFrame = probe.hasUserFrameSub
+            if hasUserFrame {
+              run self.deliverEvent3d(props, &mut hcx, Event3d.FrameTick { dtSec: dtSec, timeSec: timeSec })
+            }
+            if let Host3dPhase.Ready = self.phase {
+              if self.sceneDirty || self.viewportDirty || hasUserFrame || self.cachedSurfaceNeedsFrame {
+                if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+                  return ()
+                }
+                let frame = Frame {
+                  mood: self.lastFrame.mood,
+                  timeSec: timeSec,
+                  camera: self.lastFrame.camera,
+                  sun: self.lastFrame.sun,
+                  postfx: self.lastFrame.postfx,
+                  prismOrb: self.lastFrame.prismOrb,
+                  pointLights: self.lastFrame.pointLights.asSlice(),
+                  draws: self.lastFrame.draws.asSlice(),
+                }
+                let renderRes = move run self.runtime.renderAndPresent(&frame)
+                match move renderRes {
+                  Result<(), GfxApiError>.Success { .. } => {
+                    self.sceneDirty = false
+                    self.viewportDirty = false
+                    self.cachedSurfaceNeedsFrame = run self.runtime.anySurfaceNeedsFrame(
+                      &self.lastFrame,
+                      f32.toF64(timeSec),
+                    )
+                    if let Option<HeadlessHost3d>.Some { value: hook } = &self.runtime.headlessHook {
+                      hook.onRender()
+                    }
+                  }
+                  Result<(), GfxApiError>.Failure { error } => {
+                    match move error {
+                      GfxApiError.DeviceLost { reason } => {
+                        run self.handleDeviceLost(props, &mut hcx, reason)
+                      }
+                      GfxApiError other => {
+                        drop other
+                        run self.deliverEvent3d(props, &mut hcx, Event3d.Error { error: Host3dError.RenderFailed })
+                      }
+                    }
+                  }
+                }
+              }
+              if let Host3dPhase.Ready = self.phase {
+                self.syncHostedScheduling(&mut hcx)
+              }
+            }
+          }
+        }
+      }
+      Host3dMsg<M>.PointerMove { x, y, modifiers } => {
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+          if self.sceneDirty {
+            if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+              return ()
+            }
+          }
+          let vp = self.currentViewport()
+          let pt = viewportToLocalAndNdc(x, y, self.layoutBounds)
+          let hitOpt = if pt.valid {
+            run self.runtime.pick(&self.lastFrame, vp.physWidth, vp.physHeight, pt.ndcX, pt.ndcY)
+          } else {
+            Option<PickResult>.None
+          }
+          if !(run self.forwardUiWorldPlaneInput(props, &mut hcx, &hitOpt, 0, 0, modifiers)) {
+            return ()
+          }
+          let batch = run self.gesture.onPointerMove(&self.lastFrame, hitOpt, pt, modifiers)
+          run self.applyPointerBatch(props, &mut hcx, move batch)
+        }
+      }
+      Host3dMsg<M>.PointerDown { x, y, button, modifiers } => {
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+          if self.sceneDirty {
+            if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+              return ()
+            }
+          }
+          let vp = self.currentViewport()
+          let pt = viewportToLocalAndNdc(x, y, self.layoutBounds)
+          let hitOpt = if pt.valid {
+            run self.runtime.pick(&self.lastFrame, vp.physWidth, vp.physHeight, pt.ndcX, pt.ndcY)
+          } else {
+            Option<PickResult>.None
+          }
+          if !(run self.forwardUiWorldPlaneInput(props, &mut hcx, &hitOpt, 1, button, modifiers)) {
+            return ()
+          }
+          let batch = run self.gesture.onPointerDown(&self.lastFrame, hitOpt, pt, button, modifiers)
+          run self.applyPointerBatch(props, &mut hcx, move batch)
+        }
+      }
+      Host3dMsg<M>.PointerUp { x, y, button, modifiers } => {
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+          if self.sceneDirty {
+            if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+              return ()
+            }
+          }
+          let vp = self.currentViewport()
+          let pt = viewportToLocalAndNdc(x, y, self.layoutBounds)
+          let hitOpt = if pt.valid {
+            run self.runtime.pick(&self.lastFrame, vp.physWidth, vp.physHeight, pt.ndcX, pt.ndcY)
+          } else {
+            Option<PickResult>.None
+          }
+          if !(run self.forwardUiWorldPlaneInput(props, &mut hcx, &hitOpt, 2, button, modifiers)) {
+            return ()
+          }
+          let batch = run self.gesture.onPointerUp(&self.lastFrame, hitOpt, pt, button, modifiers)
+          run self.applyPointerBatch(props, &mut hcx, move batch)
+        }
+      }
+      Host3dMsg<M>.PointerLeave => {
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+          if self.sceneDirty {
+            if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+              return ()
+            }
+          }
+          let noneHit = Option<PickResult>.None
+          if !(run self.forwardUiWorldPlaneInput(props, &mut hcx, &noneHit, 0, 0, 0)) {
+            return ()
+          }
+          let batch = run self.gesture.onPointerLeave(&self.lastFrame)
+          run self.applyPointerBatch(props, &mut hcx, move batch)
+        }
+      }
+      Host3dMsg<M>.PointerCancel => {
+        if let Host3dPhase.Ready = self.phase {
+          if run self.pollLostIfReady(props, &mut hcx) {
+            return ()
+          }
+          if self.sceneDirty {
+            if !(run self.reconcileCurrentScene(props, &mut hcx)) {
+              return ()
+            }
+          }
+          let noneHit = Option<PickResult>.None
+          if !(run self.forwardUiWorldPlaneInput(props, &mut hcx, &noneHit, 0, 0, 0)) {
+            return ()
+          }
+          let batch = run self.gesture.onPointerCancel(&self.lastFrame)
+          run self.applyPointerBatch(props, &mut hcx, move batch)
+        }
+      }
+      Host3dMsg<M>.Wheel { x, y, deltaX, deltaY, modifiers } => {
+        if let Host3dPhase.Ready = self.phase {
+          let pt = viewportToLocalAndNdc(x, y, self.layoutBounds)
+          if pt.valid {
+            run self.deliverEvent3d(props, &mut hcx, Event3d.Wheel {
+              event: Wheel3dEvent {
+                localX: pt.localX,
+                localY: pt.localY,
+                deltaX: deltaX,
+                deltaY: deltaY,
+                modifiers: modifiers,
+              },
+            })
+          }
+        }
+      }
+    }
+  }
+
+  /// Initializes host state (no blocking GPU calls) and constructs child `Component3d`.
+  pub effect fn init(props: &P, cx: &mut Cx<Host3dMsg<M>, O>) -> Host3d<C, P, M, O>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut hcx = HostCx<M, O>.direct(&mut cx)
+    return move run Host3d<C, P, M, O>.initImpl(props, &mut hcx)
+  }
+
+  /// Type-erased `RawSlot` initializer used by [`Run3dRoot`].
+  pub effect fn initErased(props: &P, cx: &mut Cx<Host3dMsg<RawSlot>, never>) -> Host3d<C, P, M, O>
+    ! OutOfMemoryError
+    ? &mut Allocator {
+    let mut hcx = HostCx<M, O>.erased(&mut cx)
+    return move run Host3d<C, P, M, O>.initImpl(props, &mut hcx)
+  }
+
+  /// Processes Loom, layout, scale, frame-drive, pointer, wheel, and device-loss messages.
+  pub effect fn update(
+    self: &mut Self,
+    props: &P,
+    message: Host3dMsg<M>,
+    cx: &mut Cx<Host3dMsg<M>, O>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut hcx = HostCx<M, O>.direct(&mut cx)
+    run self.updateImpl(props, move message, &mut hcx)
+  }
+
+  /// Type-erased `RawSlot` message handler used by [`Run3dRoot`].
+  pub effect fn updateErased(
+    self: &mut Self,
+    props: &P,
+    message: Host3dMsg<RawSlot>,
+    cx: &mut Cx<Host3dMsg<RawSlot>, never>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut hcx = HostCx<M, O>.erased(&mut cx)
+    run self.updateImpl(props, translateErasedMsg<M>(move message), &mut hcx)
+  }
+
+  /// Forwards parent prop changes to `Component3d.propsChanged` and marks scene dirty.
+  pub effect fn propsChanged(
+    self: &mut Self,
+    old: &P,
+    props: &P,
+    cx: &mut Cx<Host3dMsg<M>, O>,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    let mut hcx = HostCx<M, O>.direct(&mut cx)
+    let vp = self.currentViewport()
+    let mut actions = Cx3dActions.make()
+    let mut cx3d = hcx.makeCx3d(&mut actions, vp)
+    run Component3d<P, M, O>.propsChanged(&mut self.model, old, props, &mut cx3d)
+    self.sceneDirty = true
+    run self.applyCx3dActions(props, &mut hcx, &mut actions)
+  }
+
+  /// Registers Loom subscriptions (`scale`, `__host3d_drive`, `__host3d_loss_poll`) and forwards `Component3d.subscriptions`.
+  pub fn subscriptions(
+    self: &Self,
+    props: &P,
+    loomSubs: &mut Subscriptions<Host3dMsg<M>>,
+  ) -> () {
+    loomSubs.scale(|root: u32, scale: f32| Host3dMsg<M>.ScaleChanged { root: root, scale: scale })
+    let mut subs3d = Subscriptions3d<M>.makeCollect(&mut loomSubs)
+    Component3d<P, M, O>.subscriptions(&self.model, props, &mut subs3d)
+    finishSubscriptionsCollectHelper<M, M>(
+      &self.phase,
+      self.pendingShaderCompile.isSome(),
+      self.sceneDirty,
+      self.viewportDirty,
+      self.cachedSurfaceNeedsFrame,
+      self.cachedChildWantsFrames,
+      self.cachedChildPendingFeedback,
+      &subs3d,
+      &mut loomSubs,
+    )
+  }
+
+  /// Type-erased `RawSlot` subscription collector used by [`Run3dRoot`].
+  pub fn subscriptionsErased(
+    self: &Self,
+    props: &P,
+    loomSubs: &mut Subscriptions<Host3dMsg<RawSlot>>,
+  ) -> () {
+    loomSubs.scale(|root: u32, scale: f32| Host3dMsg<RawSlot>.ScaleChanged { root: root, scale: scale })
+    let mut subs3d = Subscriptions3d<M>.makeCollectErased(&mut loomSubs)
+    Component3d<P, M, O>.subscriptions(&self.model, props, &mut subs3d)
+    finishSubscriptionsCollectHelper<M, RawSlot>(
+      &self.phase,
+      self.pendingShaderCompile.isSome(),
+      self.sceneDirty,
+      self.viewportDirty,
+      self.cachedSurfaceNeedsFrame,
+      self.cachedChildWantsFrames,
+      self.cachedChildPendingFeedback,
+      &subs3d,
+      &mut loomSubs,
+    )
+  }
+
+  /// Renders the flex-safe layout container and interactive `h.surface` when `Ready`.
+  pub fn view(self: &Self, _props: &P, h: &View<Host3dMsg<M>>) -> Node<Host3dMsg<M>> {
+    let ready = if let Host3dPhase.Ready = self.phase { true } else { false }
+    let surfId = if ready { self.runtime.surfaceId() } else { 0 }
+    return move buildHostViewHelper<M>(ready, self.currentViewport(), surfId, h)
+  }
+
+  /// Type-erased `RawSlot` view builder used by [`Run3dRoot`].
+  pub fn viewErased(self: &Self, _props: &P, h: &View<Host3dMsg<RawSlot>>) -> Node<Host3dMsg<RawSlot>> {
+    let ready = if let Host3dPhase.Ready = self.phase { true } else { false }
+    let surfId = if ready { self.runtime.surfaceId() } else { 0 }
+    return move buildHostViewHelper<RawSlot>(ready, self.currentViewport(), surfId, h)
+  }
+}

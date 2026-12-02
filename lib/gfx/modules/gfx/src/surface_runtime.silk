@@ -1,0 +1,2244 @@
+//! Target-neutral UI/SVG surface runtime, DAG composition, Mode 2, custom meshes, and extrusions.
+//!
+//! Strictly isolated from `target`, `engine`, and `raycast` so both `gfx.Engine` and `gfx-engine`
+//! (`reactor.silk` under `profile.fullFeatures`) can share one single source of truth.
+import content {
+  PlaneRaycastHit,
+  ShapedTextExtrudeOptions,
+  ShapedTextMeshResult,
+  SvgExtrudeOptions,
+  SvgExtrudeResult,
+  SvgHitResult,
+  SvgSecurityMode,
+  UiExtrudeOptions,
+  UiExtrudeResult,
+  UiHitMirrorEntry,
+}
+import error { GfxApiError }
+import font_collection.lib { FontCollection }
+import font_faces.database { FontDatabase }
+import frame { SparseDraw, WorldPlane }
+import gfx_gpu.device { GfxDevice, GfxError }
+import gfx_gpu.slot_map { Handle, SlotMap }
+import gfx_math.bounds { Aabb }
+import gfx_math.vec4 { Vec3 }
+import gfx_motion.extrude_text { ExtrudeConfig }
+import gfx_motion.font_registry { FontRegistry, FontRegistryError }
+import gfx_motion.shaped_text { ShapedTextExtrudeResult, ShapedTextOptions, extrudeShapedTextToPbrMesh }
+import gfx_motion.ui_host { ExternalSurfaceBinding, HitMirrorEntry, UiHost, UiHostError }
+import gfx_motion.vector_text { VectorTextError }
+import gfx_render.resources { GpuMesh, GpuTexture, MeshHandle, ResourceStore, TextureHandle }
+import gfx_scene_pipeline.frame_dag { DagError, DagGraph, DagNodeKind }
+import gfx_scene_pipeline.sparse_pbr { SparseMeshDrawData }
+import gfx_scene_pipeline.surface_plane_3d { LinearMipPreparer, SurfacePlaneDraw, raycastPlanes }
+import gfx_svg.extrude_svg { SvgExtrudeError, SvgExtrudeResult as RawSvgExtrudeResult, extrudeSvgToPbrMesh }
+import gfx_svg.host { HostAssetStore, SvgHost, SvgHostError }
+import handles { CustomMeshHandle, SurfaceHandle }
+import material { Material }
+import silk.collections.list { List }
+import silk.concurrency.sync { Arc }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.f64
+import silk.num.u32
+import silk.num.usize
+import ui_protocol.input { Input }
+import ui_protocol.mutation { Mutation }
+import ui_protocol.record { Event }
+import ui_protocol.root { RootEvent }
+import ui_protocol.snapshot { FrameSnapshot }
+import webgpu.resources { TextureView }
+import webgpu_sys.generated_webgpu as sys
+
+/// Per-surface metadata tracked in `SlotMap<SurfaceEntry>`.
+pub union SurfaceEntry {
+  Ui {
+    pub uiSurfaceId: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dagNodeId: u32,
+    pub linearMipTex: TextureHandle,
+    pub linearMipW: u32,
+    pub linearMipH: u32,
+    pub mipDirty: bool,
+  },
+  Svg {
+    pub docId: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dagNodeId: u32,
+    pub linearMipTex: TextureHandle,
+    pub linearMipW: u32,
+    pub linearMipH: u32,
+    pub mipDirty: bool,
+  },
+}
+
+impl Copy for SurfaceEntry {}
+
+/// Retained 3D world-space surface plane entry.
+pub struct WorldPlaneEntry {
+  pub surface: SurfaceHandle,
+  pub model: [f32; 16],
+  pub halfWidth: f32,
+  pub halfHeight: f32,
+  pub opacity: f32,
+  pub doubleSided: bool,
+}
+
+impl Copy for WorldPlaneEntry {}
+
+/// Retained sparse PBR draw entry referencing custom/extruded meshes and optional albedo surfaces.
+pub struct SparseDrawEntry {
+  pub mesh: CustomMeshHandle,
+  pub albedoSurface: Option<SurfaceHandle>,
+  pub premultipliedAlbedo: bool,
+  pub model: [f32; 16],
+  pub baseColor: [f32; 4],
+  pub emissiveAndCutoff: [f32; 4],
+  pub mrClearcoat: [f32; 4],
+  pub sheenTrans: [f32; 4],
+  pub transmissionParams: [f32; 4],
+  pub attenuationAndFlags: [f32; 4],
+  pub doubleSided: bool,
+  pub castShadows: bool,
+  pub transparent: bool,
+}
+
+impl Copy for SparseDrawEntry {}
+
+struct UiSlotTarget {
+  slotH: Handle,
+  uiId: u32,
+  dagId: u32,
+}
+
+impl Copy for UiSlotTarget {}
+
+effect fn captureUiApplyErr(
+  res: Result<(), UiHostError | OutOfMemoryError>,
+) -> Option<GfxApiError> ! GfxApiError {
+  return match move res {
+    Result<(), UiHostError | OutOfMemoryError>.Success { .. } => Option<GfxApiError>.none()
+    Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+      let apiErr = mapUiErr(move error)
+      match move apiErr {
+        GfxApiError.UiMutationFailed { mutationIndex, detail } => {
+          Option<GfxApiError>.some(GfxApiError.UiMutationFailed {
+            mutationIndex: mutationIndex,
+            detail: move detail,
+          })
+        }
+        GfxApiError other => {
+          fail move other
+        }
+      }
+    }
+  }
+}
+
+fn mapGfxErr(err: GfxError) -> GfxApiError {
+  return match move err {
+    GfxError.DeviceLost { reason } => GfxApiError.DeviceLost { reason: reason }
+    GfxError.StaleDeviceResource { .. } => GfxApiError.StaleDeviceResource
+    GfxError.InvalidHandle => GfxApiError.InvalidHandle
+    GfxError.OutOfMemory => GfxApiError.OutOfMemory
+    GfxError other => GfxApiError.Gpu { inner: move other }
+  }
+}
+
+fn mapUiErr(err: UiHostError | OutOfMemoryError) -> GfxApiError {
+  return match move err {
+    OutOfMemoryError _ => GfxApiError.OutOfMemory
+    UiHostError uhe => match move uhe {
+      UiHostError.Gfx { inner } => mapGfxErr(move inner)
+      UiHostError.InvalidWire { .. } => GfxApiError.UiWireInvalid
+      UiHostError.MutationFailed { inner } => GfxApiError.UiMutationFailed {
+        mutationIndex: inner.mutationIndex,
+        detail: move inner.detail,
+      }
+      UiHostError.InvalidSurface => GfxApiError.InvalidHandle
+      UiHostError.InvalidSize => GfxApiError.InvalidFrame { detail: "invalid UI surface size or scale" }
+      UiHostError.Tree { .. } => GfxApiError.InvalidFrame { detail: "UI tree operation failed" }
+    }
+  }
+}
+
+fn mapSvgErr(err: SvgHostError | OutOfMemoryError) -> GfxApiError {
+  return match move err {
+    OutOfMemoryError _ => GfxApiError.OutOfMemory
+    SvgHostError she => match move she {
+      SvgHostError.Gfx { inner } => mapGfxErr(move inner)
+      SvgHostError.InvalidDocument => GfxApiError.InvalidHandle
+      SvgHostError.InvalidSize => GfxApiError.InvalidFrame { detail: "invalid SVG surface dimensions" }
+      _ => GfxApiError.SvgInvalid
+    }
+  }
+}
+
+fn mat4Finite(m: &[f32; 16]) -> bool {
+  let mut i: usize = 0
+  while i < 16 {
+    if !f32.isFinite(m[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn materialFinite(m: &Material) -> bool {
+  return f32.isFinite(m.baseColor[0]) && f32.isFinite(m.baseColor[1]) && f32.isFinite(m.baseColor[2]) && f32.isFinite(m.baseColor[3])
+    && f32.isFinite(m.emissiveColor[0]) && f32.isFinite(m.emissiveColor[1]) && f32.isFinite(m.emissiveColor[2])
+    && f32.isFinite(m.alphaCutoff) && f32.isFinite(m.metallic) && f32.isFinite(m.roughness)
+    && f32.isFinite(m.clearcoat) && f32.isFinite(m.clearcoatRoughness)
+    && f32.isFinite(m.sheenColor[0]) && f32.isFinite(m.sheenColor[1]) && f32.isFinite(m.sheenColor[2])
+    && f32.isFinite(m.sheenRoughness)
+    && f32.isFinite(m.transmission) && f32.isFinite(m.ior) && f32.isFinite(m.thickness)
+    && f32.isFinite(m.attenuationDistance) && m.attenuationDistance >= 0.0
+    && f32.isFinite(m.attenuationColor[0]) && f32.isFinite(m.attenuationColor[1]) && f32.isFinite(m.attenuationColor[2])
+}
+
+/// Manages UI/SVG hosts, surface DAG, linearized mip planes, custom meshes, and 3D extrusions.
+pub struct SurfaceRuntime {
+  pub engineId: u64,
+  pub deviceGeneration: u64,
+  pub fonts: FontRegistry,
+  pub uiHost: Option<UiHost>,
+  pub svgHost: Option<SvgHost>,
+  pub hostAssets: HostAssetStore,
+  pub surfaces: SlotMap<SurfaceEntry>,
+  pub liveSurfaceCount: usize,
+  pub overlaySurfaces: List<SurfaceHandle>,
+  pub overlayTextures: List<TextureHandle>,
+  pub dag: DagGraph,
+  pub nextDagId: u32,
+  pub mipPreparer: LinearMipPreparer,
+  pub worldPlanes: List<WorldPlaneEntry>,
+  pub mode2Root: Option<SurfaceHandle>,
+  pub mode2CanvasId: u32,
+  pub mode2SceneTex: TextureHandle,
+  pub mode2SceneW: u32,
+  pub mode2SceneH: u32,
+  pub customMeshes: SlotMap<MeshHandle>,
+  pub liveCustomMeshCount: usize,
+  pub sparseDraws: List<SparseDrawEntry>,
+}
+
+impl SurfaceRuntime {
+  pub effect fn make(
+    engineId: u64,
+    deviceGeneration: u64,
+  ) -> SurfaceRuntime ! GfxApiError ? &mut Allocator {
+    let fonts = match move run Effect.result(FontRegistry.make()) {
+      Result<FontRegistry, OutOfMemoryError>.Success { value } => move value
+      Result<FontRegistry, OutOfMemoryError>.Failure { .. } => {
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    return SurfaceRuntime {
+      engineId: engineId,
+      deviceGeneration: deviceGeneration,
+      fonts: move fonts,
+      uiHost: Option<UiHost>.none(),
+      svgHost: Option<SvgHost>.none(),
+      hostAssets: HostAssetStore.make(),
+      surfaces: SlotMap<SurfaceEntry>.make(),
+      liveSurfaceCount: 0,
+      overlaySurfaces: List<SurfaceHandle>.make(),
+      overlayTextures: List<TextureHandle>.make(),
+      dag: DagGraph.make(),
+      nextDagId: 1,
+      mipPreparer: LinearMipPreparer.make(),
+      worldPlanes: List<WorldPlaneEntry>.make(),
+      mode2Root: Option<SurfaceHandle>.none(),
+      mode2CanvasId: 0,
+      mode2SceneTex: TextureHandle.invalid(),
+      mode2SceneW: 0,
+      mode2SceneH: 0,
+      customMeshes: SlotMap<MeshHandle>.make(),
+      liveCustomMeshCount: 0,
+      sparseDraws: List<SparseDrawEntry>.make(),
+    }
+  }
+
+  pub fn makeWithFonts(
+    engineId: u64,
+    deviceGeneration: u64,
+    sharedFonts: Arc<FontCollection>,
+  ) -> SurfaceRuntime {
+    return SurfaceRuntime {
+      engineId: engineId,
+      deviceGeneration: deviceGeneration,
+      fonts: FontRegistry.fromShared(move sharedFonts),
+      uiHost: Option<UiHost>.none(),
+      svgHost: Option<SvgHost>.none(),
+      hostAssets: HostAssetStore.make(),
+      surfaces: SlotMap<SurfaceEntry>.make(),
+      liveSurfaceCount: 0,
+      overlaySurfaces: List<SurfaceHandle>.make(),
+      overlayTextures: List<TextureHandle>.make(),
+      dag: DagGraph.make(),
+      nextDagId: 1,
+      mipPreparer: LinearMipPreparer.make(),
+      worldPlanes: List<WorldPlaneEntry>.make(),
+      mode2Root: Option<SurfaceHandle>.none(),
+      mode2CanvasId: 0,
+      mode2SceneTex: TextureHandle.invalid(),
+      mode2SceneW: 0,
+      mode2SceneH: 0,
+      customMeshes: SlotMap<MeshHandle>.make(),
+      liveCustomMeshCount: 0,
+      sparseDraws: List<SparseDrawEntry>.make(),
+    }
+  }
+
+  /// Deterministically drops UI/SVG hosts and GPU surface state strictly BEFORE `fonts`.
+  pub fn teardown(self: Self) -> () {
+    let mut owned = move self
+    owned.overlayTextures.clear()
+    owned.sparseDraws.clear()
+    owned.worldPlanes.clear()
+    owned.overlaySurfaces.clear()
+    owned.mode2Root = Option<SurfaceHandle>.none()
+    owned.mode2SceneTex = TextureHandle.invalid()
+    owned.mipPreparer = LinearMipPreparer.make()
+    drop Intrinsic.replace(owned.customMeshes, SlotMap<MeshHandle>.make())
+    drop Intrinsic.replace(owned.surfaces, SlotMap<SurfaceEntry>.make())
+    owned.liveCustomMeshCount = 0
+    owned.liveSurfaceCount = 0
+    // Strict invariant: `UiHost` (`UiTree<'static>`) and `SvgHost` borrow `fonts` and MUST drop first.
+    owned.uiHost = Option<UiHost>.none()
+    owned.svgHost = Option<SvgHost>.none()
+    drop owned
+  }
+
+  pub fn fontEpoch(self: &Self) -> u64 {
+    return self.fonts.fontEpoch()
+  }
+
+  pub fn validateSurfaceHandle(self: &Self, h: SurfaceHandle) -> Option<Handle> {
+    if h.engineId() == 0
+      || h.engineId() != self.engineId
+      || h.deviceGeneration() == 0
+      || h.deviceGeneration() != self.deviceGeneration
+    {
+      return Option<Handle>.None
+    }
+    let slotH = Handle { index: h.slot(), generation: h.generation() }
+    if !slotH.isValid() || !self.surfaces.contains(slotH) {
+      return Option<Handle>.None
+    }
+    return Option<Handle>.some(slotH)
+  }
+
+  pub fn validateCustomMeshHandle(self: &Self, h: CustomMeshHandle) -> Option<MeshHandle> {
+    if h.engineId() == 0
+      || h.engineId() != self.engineId
+      || h.deviceGeneration() == 0
+      || h.deviceGeneration() != self.deviceGeneration
+    {
+      return Option<MeshHandle>.None
+    }
+    let slotH = Handle { index: h.slot(), generation: h.generation() }
+    return match self.customMeshes.get(slotH) {
+      Option<&MeshHandle>.Some { value } => Option<MeshHandle>.some(value.*)
+      Option<&MeshHandle>.None => Option<MeshHandle>.None
+    }
+  }
+
+  effect fn ensureUiHost(self: &mut Self) -> () ! GfxApiError ? &mut Allocator {
+    if self.uiHost.isNone() {
+      let host = match move run Effect.result(UiHost.makeEmpty(&mut self.fonts)) {
+        Result<UiHost, UiHostError | OutOfMemoryError>.Success { value } => move value
+        Result<UiHost, UiHostError | OutOfMemoryError>.Failure { error } => {
+          fail mapUiErr(move error)
+        }
+      }
+      self.uiHost = Option<UiHost>.some(move host)
+    }
+  }
+
+  effect fn ensureSvgHost(self: &mut Self) -> () ! GfxApiError ? &mut Allocator {
+    if self.svgHost.isNone() {
+      let host = match move run Effect.result(
+        SvgHost.makeWithBase(self.fonts.baseDatabase(), self.fonts.baseFontCount()),
+      ) {
+        Result<SvgHost, OutOfMemoryError>.Success { value } => move value
+        Result<SvgHost, OutOfMemoryError>.Failure { .. } => {
+          fail GfxApiError.OutOfMemory
+        }
+      }
+      self.svgHost = Option<SvgHost>.some(move host)
+    }
+  }
+
+  pub effect fn registerFont(self: &mut Self, bytes: &[u8]) -> u32 ! GfxApiError ? &mut Allocator {
+    return match move run Effect.result(self.fonts.registerFont(bytes)) {
+      Result<u32, FontRegistryError | OutOfMemoryError>.Success { value } => value
+      Result<u32, FontRegistryError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          FontRegistryError _ => { fail GfxApiError.FontInvalid }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  pub effect fn createUiSurface(
+    self: &mut Self,
+    width: u32,
+    height: u32,
+  ) -> SurfaceHandle ! GfxApiError ? &mut Allocator {
+    if width == 0 || height == 0 {
+      fail GfxApiError.InvalidFrame { detail: "UI surface dimensions must be nonzero" }
+    }
+    drop run self.ensureUiHost()
+    let uiId = match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.createSurface(width, height)) {
+          Result<u32, UiHostError | OutOfMemoryError>.Success { value } => value
+          Result<u32, UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => {
+        fail GfxApiError.InvalidHandle
+      }
+    }
+
+    let dagNodeId = self.nextDagId
+    self.nextDagId = self.nextDagId + 1
+    match move run Effect.result(self.dag.upsertNode(dagNodeId, DagNodeKind.UiSurface)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => {
+        fail GfxApiError.OutOfMemory
+      }
+    }
+
+    let slotH = match move run Effect.result(
+      self.surfaces.insert(SurfaceEntry.Ui {
+        uiSurfaceId: uiId,
+        width: width,
+        height: height,
+        dagNodeId: dagNodeId,
+        linearMipTex: TextureHandle.invalid(),
+        linearMipW: 0,
+        linearMipH: 0,
+        mipDirty: true,
+      }),
+    ) {
+      Result<Handle, OutOfMemoryError>.Success { value } => value
+      Result<Handle, OutOfMemoryError>.Failure { .. } => {
+        self.dag.removeNode(dagNodeId)
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    self.liveSurfaceCount = self.liveSurfaceCount + 1
+    return SurfaceHandle.fromParts(self.engineId, slotH.index, slotH.generation, self.deviceGeneration)
+  }
+
+  fn getUiSurfaceId(self: &Self, h: SurfaceHandle) -> Option<u32> {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { return Option<u32>.None }
+    }
+    return match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: e } => match e.* {
+        SurfaceEntry.Ui { uiSurfaceId, .. } => Option<u32>.some(uiSurfaceId)
+        SurfaceEntry.Svg { .. } => Option<u32>.None
+      }
+      Option<&SurfaceEntry>.None => Option<u32>.None
+    }
+  }
+
+  effect fn resolveUiSlotTarget(self: &Self, h: SurfaceHandle) -> UiSlotTarget ! GfxApiError {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    return match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: e } => match e.* {
+        SurfaceEntry.Ui { uiSurfaceId, dagNodeId, .. } => {
+          UiSlotTarget { slotH: slotH, uiId: uiSurfaceId, dagId: dagNodeId }
+        }
+        SurfaceEntry.Svg { .. } => { fail GfxApiError.InvalidHandle }
+      }
+      Option<&SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  effect fn finishUiApply(
+    self: &mut Self,
+    target: UiSlotTarget,
+    partialErr: Option<GfxApiError>,
+  ) -> () ! GfxApiError {
+    self.dag.markDirty(target.dagId)
+    if let Option<&mut SurfaceEntry>.Some { value: eMut } = self.surfaces.getMut(target.slotH) {
+      if let SurfaceEntry.Ui { mipDirty, .. } = &mut eMut.* {
+        mipDirty = true
+      }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move partialErr {
+      fail move err
+    }
+  }
+
+  pub effect fn uiApplyWire(
+    self: &mut Self,
+    h: SurfaceHandle,
+    wire: &[u8],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let target = run self.resolveUiSlotTarget(h)
+    let partialErr = match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        move run captureUiApplyErr(move run Effect.result(ui.applyWireTo(target.uiId, wire)))
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    run self.finishUiApply(target, move partialErr)
+  }
+
+  /// Applies plain-data Loom `Mutation` items to an isolated UI surface handle.
+  pub effect fn uiApplyMutations(
+    self: &mut Self,
+    h: SurfaceHandle,
+    mutations: List<Mutation>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let target = run self.resolveUiSlotTarget(h)
+    let partialErr = match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        move run captureUiApplyErr(move run Effect.result(ui.applyMutationsTo(target.uiId, move mutations)))
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    run self.finishUiApply(target, move partialErr)
+  }
+
+  pub effect fn uiDispatchInput(
+    self: &mut Self,
+    h: SurfaceHandle,
+    input: Input,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let uiId = match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: e } => match e.* {
+        SurfaceEntry.Ui { uiSurfaceId, .. } => uiSurfaceId
+        SurfaceEntry.Svg { .. } => { fail GfxApiError.InvalidHandle }
+      }
+      Option<&SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.dispatchInput(uiId, move input)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    if let Option<&mut SurfaceEntry>.Some { value: eMut } = self.surfaces.getMut(slotH) {
+      if let SurfaceEntry.Ui { mipDirty, .. } = &mut eMut.* {
+        mipDirty = true
+      }
+    }
+  }
+
+  pub effect fn uiTakeEvents(
+    self: &mut Self,
+    h: SurfaceHandle,
+    out: &mut List<Event>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.takeEvents(uiId, &mut out)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  /// Controls whether logical `RootEventKind.Resized` events are queued for UI surface `h`.
+  pub effect fn setUiSurfaceEmitResizeEvents(
+    self: &mut Self,
+    h: SurfaceHandle,
+    enabled: bool,
+  ) -> () ! GfxApiError {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.setSurfaceEmitResizeEvents(uiId, enabled)) {
+          Result<(), UiHostError>.Success { .. } => {}
+          Result<(), UiHostError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  /// Syncs fonts and lays out UI surface `h` at `timeSec`.
+  pub effect fn uiLayoutSurface(
+    self: &mut Self,
+    h: SurfaceHandle,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.layoutSurface(uiId, &self.fonts, timeSec)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  /// Drains pending `RootEvent` records for UI surface `h` with `ev.root == FIRST_ROOT`.
+  pub effect fn uiTakeRootEvents(
+    self: &mut Self,
+    h: SurfaceHandle,
+    out: &mut List<RootEvent>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.takeRootEvents(uiId, &mut out)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  /// Captures an immutable per-surface `FrameSnapshot` for UI surface `h`.
+  pub effect fn uiCollectSnapshot(
+    self: &mut Self,
+    h: SurfaceHandle,
+    timeSec: f64,
+    appliedSeq: u64,
+  ) -> FrameSnapshot ! GfxApiError ? &mut Allocator {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    return match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.collectSurfaceSnapshot(uiId, &self.fonts, timeSec, appliedSeq)) {
+          Result<FrameSnapshot, UiHostError | OutOfMemoryError>.Success { value } => move value
+          Result<FrameSnapshot, UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn uiFocusSurface(
+    self: &mut Self,
+    h: SurfaceHandle,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.focusRoot(uiId)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapUiErr(move error)
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  /// Returns the number of unconsumed `RootEvent` records currently buffered on the shared `UiTree`.
+  pub fn uiRootEventCount(self: &Self) -> usize {
+    return match &self.uiHost {
+      Option<UiHost>.Some { value: ui } => ui.uiTree().rootEvents.length()
+      Option<UiHost>.None => 0
+    }
+  }
+
+  pub effect fn createSvgSurfaceWithMode(
+    self: &mut Self,
+    markup: &[u8],
+    mode: SvgSecurityMode,
+    width: u32,
+    height: u32,
+  ) -> SurfaceHandle ! GfxApiError ? &mut Allocator {
+    if markup.length == 0 {
+      fail GfxApiError.SvgInvalid
+    }
+    if width == 0 || height == 0 {
+      fail GfxApiError.InvalidFrame { detail: "SVG surface dimensions must be nonzero" }
+    }
+    drop run self.ensureSvgHost()
+    let docId = match &mut self.svgHost {
+      Option<SvgHost>.Some { value: svg } => {
+        match move run Effect.result(svg.syncFonts(self.fonts.fontEpoch(), self.fonts.fontSources())) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+        }
+        match move run Effect.result(
+          svg.createDocument(
+            markup,
+            mode,
+            width,
+            height,
+            self.fonts.fontEpoch(),
+            self.fonts.fontSources(),
+            &self.hostAssets,
+          ),
+        ) {
+          Result<u32, SvgHostError | OutOfMemoryError>.Success { value } => value
+          Result<u32, SvgHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapSvgErr(move error)
+          }
+        }
+      }
+      Option<SvgHost>.None => { fail GfxApiError.SvgInvalid }
+    }
+
+    let dagNodeId = self.nextDagId
+    self.nextDagId = self.nextDagId + 1
+    match move run Effect.result(self.dag.upsertNode(dagNodeId, DagNodeKind.SvgSurface)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+    }
+
+    let slotH = match move run Effect.result(
+      self.surfaces.insert(SurfaceEntry.Svg {
+        docId: docId,
+        width: width,
+        height: height,
+        dagNodeId: dagNodeId,
+        linearMipTex: TextureHandle.invalid(),
+        linearMipW: 0,
+        linearMipH: 0,
+        mipDirty: true,
+      }),
+    ) {
+      Result<Handle, OutOfMemoryError>.Success { value } => value
+      Result<Handle, OutOfMemoryError>.Failure { .. } => {
+        self.dag.removeNode(dagNodeId)
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    self.liveSurfaceCount = self.liveSurfaceCount + 1
+    return SurfaceHandle.fromParts(self.engineId, slotH.index, slotH.generation, self.deviceGeneration)
+  }
+
+  pub effect fn destroySurface(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    h: SurfaceHandle,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+
+    let mut idx: usize = 0
+    while idx < self.overlaySurfaces.length() {
+      if self.overlaySurfaces.asSlice()[idx].equals(&h) {
+        drop self.overlaySurfaces.remove(idx)
+      } else {
+        idx = idx + 1
+      }
+    }
+    idx = 0
+    while idx < self.worldPlanes.length() {
+      if self.worldPlanes.asSlice()[idx].surface.equals(&h) {
+        drop self.worldPlanes.remove(idx)
+      } else {
+        idx = idx + 1
+      }
+    }
+    idx = 0
+    while idx < self.sparseDraws.length() {
+      let sd = self.sparseDraws.asSlice()[idx]
+      let matches = match sd.albedoSurface {
+        Option<SurfaceHandle>.Some { value: sh } => sh.equals(&h)
+        Option<SurfaceHandle>.None => false
+      }
+      if matches {
+        drop self.sparseDraws.remove(idx)
+      } else {
+        idx = idx + 1
+      }
+    }
+    if let Option<SurfaceHandle>.Some { value: m2r } = self.mode2Root {
+      if m2r.equals(&h) {
+        self.mode2Root = Option<SurfaceHandle>.none()
+        self.mode2CanvasId = 0
+      }
+    }
+
+    let removed = match move run Effect.result(self.surfaces.remove(slotH)) {
+      Result<Option<SurfaceEntry>, OutOfMemoryError>.Success { value } => move value
+      Result<Option<SurfaceEntry>, OutOfMemoryError>.Failure { .. } => {
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    match move removed {
+      Option<SurfaceEntry>.Some { value: entry } => {
+        if self.liveSurfaceCount > 0 {
+          self.liveSurfaceCount = self.liveSurfaceCount - 1
+        }
+        match move entry {
+          SurfaceEntry.Ui { uiSurfaceId, dagNodeId, linearMipTex, .. } => {
+            self.dag.removeNode(dagNodeId)
+            if linearMipTex.handle.isValid() {
+              drop run Effect.result(resources.destroyTexture(gfx, linearMipTex))
+            }
+            if let Option<UiHost>.Some { value: ui } = &mut self.uiHost {
+              drop run Effect.result(ui.destroySurface(gfx, &mut resources, uiSurfaceId))
+            }
+          }
+          SurfaceEntry.Svg { docId, dagNodeId, linearMipTex, .. } => {
+            self.dag.removeNode(dagNodeId)
+            if linearMipTex.handle.isValid() {
+              drop run Effect.result(resources.destroyTexture(gfx, linearMipTex))
+            }
+            if let Option<SvgHost>.Some { value: svg } = &mut self.svgHost {
+              drop run Effect.result(svg.destroyDocument(gfx, &mut resources, docId))
+            }
+          }
+        }
+      }
+      Option<SurfaceEntry>.None => {
+        fail GfxApiError.InvalidHandle
+      }
+    }
+  }
+
+  pub effect fn resizeSurface(
+    self: &mut Self,
+    h: SurfaceHandle,
+    width: u32,
+    height: u32,
+  ) -> () ! GfxApiError {
+    if width == 0 || height == 0 {
+      fail GfxApiError.InvalidFrame { detail: "surface resize dimensions must be nonzero" }
+    }
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let entry = match self.surfaces.getMut(slotH) {
+      Option<&mut SurfaceEntry>.Some { value } => move value
+      Option<&mut SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let mut dagToMark: u32 = 0
+    match &mut entry.* {
+      SurfaceEntry.Ui { uiSurfaceId, dagNodeId, width: wField, height: hField, mipDirty, .. } => {
+        match &mut self.uiHost {
+          Option<UiHost>.Some { value: ui } => {
+            match move run Effect.result(ui.resizeSurface(uiSurfaceId, width, height)) {
+              Result<(), UiHostError>.Success { .. } => {}
+              Result<(), UiHostError>.Failure { error } => { fail mapUiErr(move error) }
+            }
+            wField = width
+            hField = height
+            mipDirty = true
+            dagToMark = dagNodeId
+          }
+          Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+        }
+      }
+      SurfaceEntry.Svg { docId, dagNodeId, width: wField, height: hField, mipDirty, .. } => {
+        match &mut self.svgHost {
+          Option<SvgHost>.Some { value: svg } => {
+            match move run Effect.result(svg.resizeDocument(docId, width, height)) {
+              Result<(), SvgHostError>.Success { .. } => {}
+              Result<(), SvgHostError>.Failure { error } => { fail mapSvgErr(move error) }
+            }
+            wField = width
+            hField = height
+            mipDirty = true
+            dagToMark = dagNodeId
+          }
+          Option<SvgHost>.None => { fail GfxApiError.InvalidHandle }
+        }
+      }
+    }
+    if dagToMark != 0 {
+      self.dag.markDirty(dagToMark)
+    }
+  }
+
+  pub effect fn setSurfaceScale(
+    self: &mut Self,
+    h: SurfaceHandle,
+    scale: f32,
+  ) -> () ! GfxApiError {
+    if !f32.isFinite(scale) || scale <= 0.0 {
+      fail GfxApiError.InvalidFrame { detail: "surface scale must be finite and > 0" }
+    }
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let entry = match self.surfaces.getMut(slotH) {
+      Option<&mut SurfaceEntry>.Some { value } => move value
+      Option<&mut SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let mut dagToMark: u32 = 0
+    match &mut entry.* {
+      SurfaceEntry.Ui { uiSurfaceId, dagNodeId, mipDirty, .. } => {
+        match &mut self.uiHost {
+          Option<UiHost>.Some { value: ui } => {
+            match move run Effect.result(ui.setSurfaceScale(uiSurfaceId, scale)) {
+              Result<(), UiHostError>.Success { .. } => {}
+              Result<(), UiHostError>.Failure { error } => { fail mapUiErr(move error) }
+            }
+            mipDirty = true
+            dagToMark = dagNodeId
+          }
+          Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+        }
+      }
+      SurfaceEntry.Svg { .. } => {
+        fail GfxApiError.InvalidHandle
+      }
+    }
+    if dagToMark != 0 {
+      self.dag.markDirty(dagToMark)
+    }
+  }
+
+  pub effect fn registerSvgAsset(
+    self: &mut Self,
+    url: &[u8],
+    mime: &[u8],
+    data: &[u8],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    match move run Effect.result(self.hostAssets.registerAsset(url, data, mime)) {
+      Result<(), OutOfMemoryError>.Success { .. } => {}
+      Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+    }
+  }
+
+  pub fn removeSvgAsset(self: &mut Self, url: &[u8]) -> bool {
+    return self.hostAssets.removeAsset(url)
+  }
+
+  effect fn svgHitTestDoc(
+    self: &mut Self,
+    h: SurfaceHandle,
+    x: f64,
+    y: f64,
+  ) -> SvgHitResult ! GfxApiError ? &mut Allocator {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let docId = match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: e } => match e.* {
+        SurfaceEntry.Svg { docId, .. } => docId
+        SurfaceEntry.Ui { .. } => { fail GfxApiError.InvalidHandle }
+      }
+      Option<&SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+    return match &mut self.svgHost {
+      Option<SvgHost>.Some { value: svg } => {
+        match move run Effect.result(svg.hitTestDocument(docId, x, y)) {
+          Result<SvgHitResult, SvgHostError | OutOfMemoryError>.Success { value } => value
+          Result<SvgHitResult, SvgHostError | OutOfMemoryError>.Failure { error } => {
+            fail mapSvgErr(move error)
+          }
+        }
+      }
+      Option<SvgHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn svgHitTest(
+    self: &mut Self,
+    h: SurfaceHandle,
+    x: f32,
+    y: f32,
+    timeSec: f64,
+  ) -> SvgHitResult ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(x) || !f32.isFinite(y) || !f64.isFinite(timeSec) {
+      fail GfxApiError.InvalidFrame { detail: "svgHitTest coordinates/time must be finite" }
+    }
+    return run self.svgHitTestDoc(h, f32.toF64(x), f32.toF64(y))
+  }
+
+  pub effect fn svgHitTestF64(
+    self: &mut Self,
+    h: SurfaceHandle,
+    x: f64,
+    y: f64,
+  ) -> SvgHitResult ! GfxApiError ? &mut Allocator {
+    return run self.svgHitTestDoc(h, x, y)
+  }
+
+  pub effect fn surfaceNeedsFrame(
+    self: &Self,
+    h: SurfaceHandle,
+    timeSec: f64,
+  ) -> bool ! GfxApiError {
+    if !f64.isFinite(timeSec) {
+      fail GfxApiError.InvalidFrame { detail: "surfaceNeedsFrame timeSec must be finite" }
+    }
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    return match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: entry } => match entry.* {
+        SurfaceEntry.Ui { uiSurfaceId, .. } => {
+          match &self.uiHost {
+            Option<UiHost>.Some { value: ui } => {
+              match run Effect.result(ui.needsBakeSurface(uiSurfaceId, &self.fonts)) {
+                Result<bool, UiHostError>.Success { value } => value
+                Result<bool, UiHostError>.Failure { error } => { fail mapUiErr(move error) }
+              }
+            }
+            Option<UiHost>.None => true
+          }
+        }
+        SurfaceEntry.Svg { docId, .. } => {
+          match &self.svgHost {
+            Option<SvgHost>.Some { value: svg } => {
+              match run Effect.result(
+                svg.needsBakeDocument(docId, timeSec, self.fonts.fontEpoch(), &self.hostAssets),
+              ) {
+                Result<bool, SvgHostError>.Success { value } => value
+                Result<bool, SvgHostError>.Failure { error } => { fail mapSvgErr(move error) }
+              }
+            }
+            Option<SvgHost>.None => true
+          }
+        }
+      }
+      Option<&SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  fn getDagNodeId(self: &Self, h: SurfaceHandle) -> Option<u32> {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { return Option<u32>.None }
+    }
+    return match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value: e } => match e.* {
+        SurfaceEntry.Ui { dagNodeId, .. } => Option<u32>.some(dagNodeId)
+        SurfaceEntry.Svg { dagNodeId, .. } => Option<u32>.some(dagNodeId)
+      }
+      Option<&SurfaceEntry>.None => Option<u32>.None
+    }
+  }
+
+  pub effect fn connectSurfaces(
+    self: &mut Self,
+    producer: SurfaceHandle,
+    consumer: SurfaceHandle,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let prodId = match self.getDagNodeId(producer) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let consId = match self.getDagNodeId(consumer) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match move run Effect.result(self.dag.addEdge(prodId, consId)) {
+      Result<(), DagError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), DagError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          DagError.SurfaceCycle => { fail GfxApiError.SurfaceCycle }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  pub effect fn disconnectSurfaces(
+    self: &mut Self,
+    producer: SurfaceHandle,
+    consumer: SurfaceHandle,
+  ) -> () ! GfxApiError {
+    let prodId = match self.getDagNodeId(producer) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let consId = match self.getDagNodeId(consumer) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    drop self.dag.removeEdge(prodId, consId)
+  }
+
+  pub effect fn setOverlaySurfaces(
+    self: &mut Self,
+    surfaces: &[SurfaceHandle],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let mut next = List<SurfaceHandle>.make()
+    let mut i: usize = 0
+    while i < surfaces.length {
+      if self.validateSurfaceHandle(surfaces[i]).isNone() {
+        fail GfxApiError.InvalidHandle
+      }
+      match move run Effect.result(next.append(surfaces[i])) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+    self.overlaySurfaces = move next
+  }
+
+  pub effect fn setWorldPlanes(
+    self: &mut Self,
+    planes: &[WorldPlane],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let mut next = List<WorldPlaneEntry>.make()
+    let mut i: usize = 0
+    while i < planes.length {
+      let p = planes[i]
+      if self.validateSurfaceHandle(p.surface).isNone() {
+        fail GfxApiError.InvalidHandle
+      }
+      if !mat4Finite(&p.model)
+        || !f32.isFinite(p.halfWidth) || p.halfWidth <= 0.0
+        || !f32.isFinite(p.halfHeight) || p.halfHeight <= 0.0
+        || !f32.isFinite(p.opacity) || p.opacity < 0.0 || p.opacity > 1.0
+      {
+        fail GfxApiError.InvalidFrame { detail: "invalid WorldPlane transform or dimensions" }
+      }
+      match move run Effect.result(
+        next.append(WorldPlaneEntry {
+          surface: p.surface,
+          model: p.model,
+          halfWidth: p.halfWidth,
+          halfHeight: p.halfHeight,
+          opacity: p.opacity,
+          doubleSided: p.doubleSided,
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+    self.worldPlanes = move next
+  }
+
+  pub effect fn raycastWorldPlanes(
+    self: &Self,
+    origin: Vec3,
+    dir: Vec3,
+  ) -> Option<PlaneRaycastHit> ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(origin.x) || !f32.isFinite(origin.y) || !f32.isFinite(origin.z)
+      || !f32.isFinite(dir.x) || !f32.isFinite(dir.y) || !f32.isFinite(dir.z)
+    {
+      fail GfxApiError.InvalidFrame { detail: "raycastWorldPlanes ray must be finite" }
+    }
+    if self.worldPlanes.length() == 0 {
+      return Option<PlaneRaycastHit>.None
+    }
+    let mut draws = List<SurfacePlaneDraw>.make()
+    let slice = self.worldPlanes.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      let wp = slice[i]
+      match move run Effect.result(
+        draws.append(SurfacePlaneDraw {
+          surfaceId: usize.toU32(i),
+          model: wp.model,
+          halfWidth: wp.halfWidth,
+          halfHeight: wp.halfHeight,
+          opacity: wp.opacity,
+          doubleSided: wp.doubleSided,
+          linearMipTexture: TextureHandle.invalid(),
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+    let hit = raycastPlanes(origin, dir, draws.asSlice())
+    if hit.hit {
+      return Option<PlaneRaycastHit>.some(hit)
+    }
+    return Option<PlaneRaycastHit>.None
+  }
+
+  pub effect fn setMode2Root(
+    self: &mut Self,
+    root: Option<SurfaceHandle>,
+    canvasSurfaceId: u32,
+  ) -> () ! GfxApiError {
+    let h = match root {
+      Option<SurfaceHandle>.Some { value } => value
+      Option<SurfaceHandle>.None => {
+        self.mode2Root = Option<SurfaceHandle>.none()
+        self.mode2CanvasId = 0
+        return ()
+      }
+    }
+    if self.getUiSurfaceId(h).isNone() {
+      fail GfxApiError.InvalidHandle
+    }
+    self.mode2Root = Option<SurfaceHandle>.some(h)
+    self.mode2CanvasId = canvasSurfaceId
+  }
+
+  pub effect fn createCustomMesh(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    label: &[u8],
+    vertices: &[f32],
+    indices: &[u32],
+  ) -> CustomMeshHandle ! GfxApiError ? &mut Allocator {
+    if vertices.length == 0 || (vertices.length % 12) != 0 || indices.length == 0 || (indices.length % 3) != 0 {
+      fail GfxApiError.InvalidFrame { detail: "custom mesh requires non-empty 12-float vertices and triangle indices" }
+    }
+    let vertCount = usize.toU32(vertices.length / 12)
+    let mut vi: usize = 0
+    while vi < vertices.length {
+      if !f32.isFinite(vertices[vi]) {
+        fail GfxApiError.InvalidFrame { detail: "custom mesh vertex contains non-finite value" }
+      }
+      vi = vi + 1
+    }
+    let mut ii: usize = 0
+    while ii < indices.length {
+      if indices[ii] >= vertCount {
+        fail GfxApiError.InvalidFrame { detail: "custom mesh index out of range" }
+      }
+      ii = ii + 1
+    }
+
+    let meshHandle = match move run Effect.result(resources.createPbrMesh(gfx, label, vertices, indices)) {
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Success { value } => value
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    let slotH = match move run Effect.result(self.customMeshes.insert(meshHandle)) {
+      Result<Handle, OutOfMemoryError>.Success { value } => value
+      Result<Handle, OutOfMemoryError>.Failure { .. } => {
+        drop run Effect.result(resources.destroyMesh(gfx, meshHandle))
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    self.liveCustomMeshCount = self.liveCustomMeshCount + 1
+    return CustomMeshHandle.fromParts(self.engineId, slotH.index, slotH.generation, self.deviceGeneration)
+  }
+
+  pub effect fn destroyCustomMesh(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    h: CustomMeshHandle,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if h.engineId() == 0 || h.engineId() != self.engineId || h.deviceGeneration() == 0 || h.deviceGeneration() != self.deviceGeneration {
+      fail GfxApiError.InvalidHandle
+    }
+    let slotH = Handle { index: h.slot(), generation: h.generation() }
+    if !slotH.isValid() || !self.customMeshes.contains(slotH) {
+      fail GfxApiError.InvalidHandle
+    }
+
+    let mut kept = List<SparseDrawEntry>.make()
+    let dSlice = self.sparseDraws.asSlice()
+    let mut i: usize = 0
+    while i < dSlice.length {
+      if !dSlice[i].mesh.equals(&h) {
+        match move run Effect.result(kept.append(dSlice[i])) {
+          Result<(), OutOfMemoryError>.Success { .. } => {}
+          Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+        }
+      }
+      i = i + 1
+    }
+    self.sparseDraws = move kept
+
+    let removed = match move run Effect.result(self.customMeshes.remove(slotH)) {
+      Result<Option<MeshHandle>, OutOfMemoryError>.Success { value } => value
+      Result<Option<MeshHandle>, OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+    }
+    if let Option<MeshHandle>.Some { value: mh } = removed {
+      if self.liveCustomMeshCount > 0 {
+        self.liveCustomMeshCount = self.liveCustomMeshCount - 1
+      }
+      drop run Effect.result(resources.destroyMesh(gfx, mh))
+    }
+  }
+
+  pub effect fn customMeshLocalBounds(
+    self: &Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    h: CustomMeshHandle,
+  ) -> Option<Aabb> ! GfxApiError {
+    let mh = match self.validateCustomMeshHandle(h) {
+      Option<MeshHandle>.Some { value } => value
+      Option<MeshHandle>.None => { return Option<Aabb>.None }
+    }
+    let mesh = match run Effect.result(resources.getMesh(gfx, mh)) {
+      Result<&GpuMesh, GfxError>.Success { value } => value
+      Result<&GpuMesh, GfxError>.Failure { error } => { fail mapGfxErr(move error) }
+    }
+    return Option<Aabb>.some(mesh.localBounds)
+  }
+
+  pub effect fn setSparseDraws(
+    self: &mut Self,
+    draws: &[SparseDraw],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let mut next = List<SparseDrawEntry>.make()
+    let mut i: usize = 0
+    while i < draws.length {
+      let d = draws[i]
+      if self.validateCustomMeshHandle(d.meshHandle).isNone() {
+        fail GfxApiError.InvalidHandle
+      }
+      if let Option<SurfaceHandle>.Some { value: sh } = d.albedoSurface {
+        if self.validateSurfaceHandle(sh).isNone() {
+          fail GfxApiError.InvalidHandle
+        }
+      }
+      if !mat4Finite(&d.model) || !materialFinite(&d.material) {
+        fail GfxApiError.InvalidFrame { detail: "invalid SparseDraw transform or material" }
+      }
+      let attenDist: f32 = if d.material.attenuationDistance == 0.0 {
+        1000000000.0
+      } else {
+        d.material.attenuationDistance
+      }
+      let attenColor: [f32; 3] = if d.material.attenuationDistance == 0.0 {
+        [1.0, 1.0, 1.0]
+      } else {
+        d.material.attenuationColor
+      }
+      let mut flagBits: f32 = if d.material.isUnlit { 1.0 } else { 0.0 }
+      if d.premultipliedAlbedo {
+        flagBits = flagBits + 2.0
+      }
+      match move run Effect.result(
+        next.append(SparseDrawEntry {
+          mesh: d.meshHandle,
+          albedoSurface: d.albedoSurface,
+          premultipliedAlbedo: d.premultipliedAlbedo,
+          model: d.model,
+          baseColor: d.material.baseColor,
+          emissiveAndCutoff: [d.material.emissiveColor[0], d.material.emissiveColor[1], d.material.emissiveColor[2], d.material.alphaCutoff],
+          mrClearcoat: [d.material.metallic, d.material.roughness, d.material.clearcoat, d.material.clearcoatRoughness],
+          sheenTrans: [d.material.sheenColor[0], d.material.sheenColor[1], d.material.sheenColor[2], d.material.sheenRoughness],
+          transmissionParams: [d.material.transmission, d.material.ior, d.material.thickness, attenDist],
+          attenuationAndFlags: [attenColor[0], attenColor[1], attenColor[2], flagBits],
+          doubleSided: d.doubleSided,
+          castShadows: d.castShadows,
+          transparent: d.transparent,
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+    self.sparseDraws = move next
+  }
+
+  /// Replaces retained sparse draws from pre-packed [`SparseDrawEntry`] structs (without lossy unpack/repack).
+  pub effect fn setSparseDrawEntries(
+    self: &mut Self,
+    entries: &[SparseDrawEntry],
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let mut next = List<SparseDrawEntry>.make()
+    let mut i: usize = 0
+    while i < entries.length {
+      let e = entries[i]
+      if self.validateCustomMeshHandle(e.mesh).isNone() {
+        fail GfxApiError.InvalidHandle
+      }
+      if let Option<SurfaceHandle>.Some { value: sh } = e.albedoSurface {
+        if self.validateSurfaceHandle(sh).isNone() {
+          fail GfxApiError.InvalidHandle
+        }
+      }
+      if !mat4Finite(&e.model) {
+        fail GfxApiError.InvalidFrame { detail: "invalid SparseDrawEntry transform" }
+      }
+      match move run Effect.result(next.append(e)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+    self.sparseDraws = move next
+  }
+
+  effect fn uploadShapedExtrude(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    label: &[u8],
+    res: &ShapedTextExtrudeResult,
+  ) -> ShapedTextMeshResult ! GfxApiError ? &mut Allocator {
+    if res.mesh.triangleCount == 0 || res.mesh.vertices.length() == 0 || res.mesh.indices.length() == 0 {
+      fail GfxApiError.TextExtrudeFailed
+    }
+    let meshHandle = match move run Effect.result(
+      resources.createPbrMesh(gfx, label, res.mesh.vertices.asSlice(), res.mesh.indices.asSlice()),
+    ) {
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Success { value } => value
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    let slotH = match move run Effect.result(self.customMeshes.insert(meshHandle)) {
+      Result<Handle, OutOfMemoryError>.Success { value } => value
+      Result<Handle, OutOfMemoryError>.Failure { .. } => {
+        drop run Effect.result(resources.destroyMesh(gfx, meshHandle))
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    self.liveCustomMeshCount = self.liveCustomMeshCount + 1
+    return ShapedTextMeshResult {
+      mesh: CustomMeshHandle.fromParts(self.engineId, slotH.index, slotH.generation, self.deviceGeneration),
+      minBounds: [res.mesh.minX, res.mesh.minY, res.mesh.minZ],
+      maxBounds: [res.mesh.maxX, res.mesh.maxY, res.mesh.maxZ],
+      triangleCount: res.mesh.triangleCount,
+      glyphCount: res.glyphCount,
+      lineCount: res.lineCount,
+      nonOutlineGlyphCount: res.nonOutlineGlyphCount,
+    }
+  }
+
+  pub effect fn extrudeShapedText(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    opts: &ShapedTextExtrudeOptions<'_, '_, '_>,
+  ) -> ShapedTextMeshResult ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(opts.fontSizePx) || opts.fontSizePx <= 0.0
+      || !f32.isFinite(opts.depth) || opts.depth <= 0.0
+      || !f32.isFinite(opts.bevelSize) || opts.bevelSize < 0.0
+      || !f32.isFinite(opts.scale) || opts.scale <= 0.0
+    {
+      fail GfxApiError.TextExtrudeFailed
+    }
+    if !self.fonts.hasFonts() {
+      fail GfxApiError.FontNotLoaded
+    }
+    let shapedOpts = ShapedTextOptions {
+      text: opts.text,
+      family: opts.family,
+      fontSizePx: opts.fontSizePx,
+      maxWidthPx: opts.maxWidthPx,
+      rtl: opts.rtl,
+      weight: opts.weight,
+      variations: opts.variations,
+    }
+    let cfg = ExtrudeConfig {
+      depth: opts.depth,
+      bevelSize: opts.bevelSize,
+      bevelSegments: opts.bevelSegments,
+      curveTolerance: 0.18,
+      scale: opts.scale,
+    }
+    let ext = match move run Effect.result(extrudeShapedTextToPbrMesh(&mut self.fonts, &shapedOpts, cfg)) {
+      Result<ShapedTextExtrudeResult, VectorTextError | OutOfMemoryError>.Success { value } => move value
+      Result<ShapedTextExtrudeResult, VectorTextError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+          VectorTextError ve => {
+            match move ve {
+              VectorTextError.InvalidFont => { fail GfxApiError.FontInvalid }
+              VectorTextError.OutOfMemory => { fail GfxApiError.OutOfMemory }
+              _ => { fail GfxApiError.TextExtrudeFailed }
+            }
+          }
+        }
+      }
+    }
+    return run self.uploadShapedExtrude(gfx, &mut resources, b"gfx-shaped-text", &ext)
+  }
+
+  pub effect fn extrudeUiSurface(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    h: SurfaceHandle,
+    opts: UiExtrudeOptions,
+  ) -> UiExtrudeResult ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(opts.depth) || opts.depth <= 0.0
+      || !f32.isFinite(opts.bevelSize) || opts.bevelSize < 0.0
+      || !f32.isFinite(opts.scale) || opts.scale <= 0.0
+      || !f64.isFinite(opts.timeSec)
+    {
+      fail GfxApiError.TextExtrudeFailed
+    }
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    if !self.fonts.hasFonts() {
+      fail GfxApiError.FontNotLoaded
+    }
+    let cfg = ExtrudeConfig {
+      depth: opts.depth,
+      bevelSize: opts.bevelSize,
+      bevelSegments: opts.bevelSegments,
+      curveTolerance: 0.18,
+      scale: opts.scale,
+    }
+    let ext = match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.extrudeSurfaceText(uiId, &self.fonts, opts.timeSec, cfg)) {
+          Result<ShapedTextExtrudeResult, UiHostError | VectorTextError | OutOfMemoryError>.Success { value } => move value
+          Result<ShapedTextExtrudeResult, UiHostError | VectorTextError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+              UiHostError uhe => { fail mapUiErr(move uhe) }
+              VectorTextError ve => {
+                match move ve {
+                  VectorTextError.InvalidFont => { fail GfxApiError.FontInvalid }
+                  VectorTextError.OutOfMemory => { fail GfxApiError.OutOfMemory }
+                  _ => { fail GfxApiError.TextExtrudeFailed }
+                }
+              }
+            }
+          }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let r = run self.uploadShapedExtrude(gfx, &mut resources, b"gfx-ui-text", &ext)
+    return UiExtrudeResult {
+      mesh: r.mesh,
+      minBounds: r.minBounds,
+      maxBounds: r.maxBounds,
+      triangleCount: r.triangleCount,
+      glyphCount: r.glyphCount,
+      lineCount: r.lineCount,
+      nonOutlineGlyphCount: r.nonOutlineGlyphCount,
+    }
+  }
+
+  pub effect fn extrudeSvg(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    markup: &[u8],
+    opts: SvgExtrudeOptions,
+  ) -> SvgExtrudeResult ! GfxApiError ? &mut Allocator {
+    if markup.length == 0 {
+      fail GfxApiError.SvgInvalid
+    }
+    if opts.width == 0 || opts.height == 0
+      || !f32.isFinite(opts.depth) || opts.depth <= 0.0
+      || !f32.isFinite(opts.bevelSize) || opts.bevelSize < 0.0
+      || !f32.isFinite(opts.scale) || opts.scale <= 0.0
+    {
+      fail GfxApiError.InvalidFrame { detail: "invalid SvgExtrudeOptions" }
+    }
+    drop run self.ensureSvgHost()
+    let cfg = ExtrudeConfig {
+      depth: opts.depth,
+      bevelSize: opts.bevelSize,
+      bevelSegments: opts.bevelSegments,
+      curveTolerance: 0.18,
+      scale: opts.scale,
+    }
+    let fontEpoch = self.fonts.fontEpoch()
+    let fontSources = self.fonts.fontSources()
+    let ext = match &mut self.svgHost {
+      Option<SvgHost>.Some { value: svg } => {
+        match move run Effect.result(
+          extrudeSvgToPbrMesh(
+            &mut svg,
+            markup,
+            opts.mode,
+            opts.width,
+            opts.height,
+            fontEpoch,
+            fontSources,
+            &self.hostAssets,
+            cfg,
+            opts.fallbackPlane,
+          ),
+        ) {
+          Result<RawSvgExtrudeResult, SvgExtrudeError | OutOfMemoryError>.Success { value } => move value
+          Result<RawSvgExtrudeResult, SvgExtrudeError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+              SvgExtrudeError se => {
+                match move se {
+                  SvgExtrudeError.Host { inner } => { fail mapSvgErr(move inner) }
+                  SvgExtrudeError.UnsupportedFeature { feature } => {
+                    fail GfxApiError.UnsupportedSvgExtrusion { feature: feature }
+                  }
+                  SvgExtrudeError.EmptyGeometry => { fail GfxApiError.SvgInvalid }
+                }
+              }
+            }
+          }
+        }
+      }
+      Option<SvgHost>.None => { fail GfxApiError.SvgInvalid }
+    }
+    if ext.mesh.triangleCount == 0 || ext.mesh.vertices.length() == 0 || ext.mesh.indices.length() == 0 {
+      fail GfxApiError.SvgInvalid
+    }
+    let meshHandle = match move run Effect.result(
+      resources.createPbrMesh(gfx, b"gfx-svg-extrude", ext.mesh.vertices.asSlice(), ext.mesh.indices.asSlice()),
+    ) {
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Success { value } => value
+      Result<MeshHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    let slotH = match move run Effect.result(self.customMeshes.insert(meshHandle)) {
+      Result<Handle, OutOfMemoryError>.Success { value } => value
+      Result<Handle, OutOfMemoryError>.Failure { .. } => {
+        drop run Effect.result(resources.destroyMesh(gfx, meshHandle))
+        fail GfxApiError.OutOfMemory
+      }
+    }
+    self.liveCustomMeshCount = self.liveCustomMeshCount + 1
+    return SvgExtrudeResult {
+      mesh: CustomMeshHandle.fromParts(self.engineId, slotH.index, slotH.generation, self.deviceGeneration),
+      minBounds: [ext.mesh.minX, ext.mesh.minY, ext.mesh.minZ],
+      maxBounds: [ext.mesh.maxX, ext.mesh.maxY, ext.mesh.maxZ],
+      triangleCount: ext.mesh.triangleCount,
+      fellBackToPlane: ext.fellBackToPlane,
+      unsupportedFeature: ext.unsupportedFeature,
+    }
+  }
+
+  pub effect fn uiHitSnapshot(
+    self: &mut Self,
+    h: SurfaceHandle,
+    timeSec: f64,
+    out: &mut List<UiHitMirrorEntry>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    out.clear()
+    if !f64.isFinite(timeSec) {
+      fail GfxApiError.InvalidFrame { detail: "uiHitSnapshot timeSec must be finite" }
+    }
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let mut entries = List<HitMirrorEntry>.make()
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.collectHitMirror(uiId, &self.fonts, timeSec, &mut entries)) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => { fail mapUiErr(move error) }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let slice = entries.asSlice()
+    let mut i: usize = 0
+    while i < slice.length {
+      let e = slice[i]
+      match move run Effect.result(
+        out.append(UiHitMirrorEntry {
+          nodeId: e.nodeId,
+          minX: e.minX,
+          minY: e.minY,
+          maxX: e.maxX,
+          maxY: e.maxY,
+          ambiguous: e.ambiguous,
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+  }
+
+  pub effect fn uiHitTest(
+    self: &mut Self,
+    h: SurfaceHandle,
+    x: f32,
+    y: f32,
+    timeSec: f64,
+  ) -> Option<u32> ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(x) || !f32.isFinite(y) || !f64.isFinite(timeSec) {
+      fail GfxApiError.InvalidFrame { detail: "uiHitTest coordinates/time must be finite" }
+    }
+    let uiId = match self.getUiSurfaceId(h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let nodeId = match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(ui.hitTestSurface(uiId, &self.fonts, timeSec, x, y)) {
+          Result<u32, UiHostError | OutOfMemoryError>.Success { value } => value
+          Result<u32, UiHostError | OutOfMemoryError>.Failure { error } => { fail mapUiErr(move error) }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+    if nodeId == 0 {
+      return Option<u32>.None
+    }
+    return Option<u32>.some(nodeId)
+  }
+
+  pub fn svgFontDatabase(self: &Self) -> Option<&FontDatabase> {
+    return match &self.svgHost {
+      Option<SvgHost>.Some { value: svg } => Option<&FontDatabase>.some(svg.fontDatabase())
+      Option<SvgHost>.None => Option<&FontDatabase>.None
+    }
+  }
+
+  effect fn markDagIfHandleNeedsBake(
+    self: &mut Self,
+    h: SurfaceHandle,
+    timeSec: f64,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Handle>.Some { value: slotH } = self.validateSurfaceHandle(h) {
+      if let Option<&SurfaceEntry>.Some { value: entry } = self.surfaces.get(slotH) {
+        match entry.* {
+          SurfaceEntry.Ui { uiSurfaceId, dagNodeId, .. } => {
+            if let Option<UiHost>.Some { value: ui } = &self.uiHost {
+              let dirty = match run Effect.result(ui.needsBakeSurface(uiSurfaceId, &self.fonts)) {
+                Result<bool, UiHostError>.Success { value } => value
+                Result<bool, UiHostError>.Failure { .. } => false
+              }
+              if dirty {
+                self.dag.markDirty(dagNodeId)
+              }
+            }
+          }
+          SurfaceEntry.Svg { docId, dagNodeId, .. } => {
+            if let Option<SvgHost>.Some { value: svg } = &self.svgHost {
+              let dirty = match run Effect.result(
+                svg.needsBakeDocument(docId, timeSec, self.fonts.fontEpoch(), &self.hostAssets),
+              ) {
+                Result<bool, SvgHostError>.Success { value } => value
+                Result<bool, SvgHostError>.Failure { .. } => false
+              }
+              if dirty {
+                self.dag.markDirty(dagNodeId)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  effect fn forwardDagDirtyToHandle(
+    self: &mut Self,
+    h: SurfaceHandle,
+    nid: u32,
+    allowSvg: bool,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if let Option<Handle>.Some { value: slotH } = self.validateSurfaceHandle(h) {
+      if let Option<&mut SurfaceEntry>.Some { value: entry } = self.surfaces.getMut(slotH) {
+        match &mut entry.* {
+          SurfaceEntry.Ui { uiSurfaceId, dagNodeId, mipDirty, .. } => {
+            if dagNodeId == nid {
+              mipDirty = true
+              if let Option<UiHost>.Some { value: ui } = &mut self.uiHost {
+                drop run Effect.result(ui.markSurfaceDirty(uiSurfaceId))
+              }
+            }
+          }
+          SurfaceEntry.Svg { docId, dagNodeId, mipDirty, .. } => {
+            if allowSvg && dagNodeId == nid {
+              mipDirty = true
+              if let Option<SvgHost>.Some { value: svg } = &mut self.svgHost {
+                drop run Effect.result(svg.markDocumentDirty(docId))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  pub effect fn propagateDagAndDirty(
+    self: &mut Self,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let mut ordered = List<u32>.make()
+    match move run Effect.result(self.dag.topologicalOrder(&mut ordered)) {
+      Result<(), DagError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), DagError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          DagError.SurfaceCycle => { fail GfxApiError.SurfaceCycle }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+    let ovCount = self.overlaySurfaces.length()
+    let mut si: usize = 0
+    while si < ovCount {
+      let sh = self.overlaySurfaces.asSlice()[si]
+      match move run Effect.result(self.markDagIfHandleNeedsBake(sh, timeSec)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      si = si + 1
+    }
+    let wpCount = self.worldPlanes.length()
+    si = 0
+    while si < wpCount {
+      let sh = self.worldPlanes.asSlice()[si].surface
+      match move run Effect.result(self.markDagIfHandleNeedsBake(sh, timeSec)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      si = si + 1
+    }
+    if let Option<SurfaceHandle>.Some { value: m2h } = self.mode2Root {
+      match move run Effect.result(self.markDagIfHandleNeedsBake(m2h, timeSec)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+    }
+
+    self.dag.propagateDirty(ordered.asSlice())
+    let oSlice = ordered.asSlice()
+    let mut oi: usize = 0
+    while oi < oSlice.length {
+      let nid = oSlice[oi]
+      if self.dag.isDirty(nid) {
+        let mut k: usize = 0
+        while k < ovCount {
+          let sh = self.overlaySurfaces.asSlice()[k]
+          drop run Effect.result(self.forwardDagDirtyToHandle(sh, nid, true))
+          k = k + 1
+        }
+        k = 0
+        while k < wpCount {
+          let sh = self.worldPlanes.asSlice()[k].surface
+          drop run Effect.result(self.forwardDagDirtyToHandle(sh, nid, true))
+          k = k + 1
+        }
+        if let Option<SurfaceHandle>.Some { value: m2h } = self.mode2Root {
+          drop run Effect.result(self.forwardDagDirtyToHandle(m2h, nid, false))
+        }
+        self.dag.clearDirty(nid)
+      }
+      oi = oi + 1
+    }
+  }
+
+  effect fn bakeSurfaceSlot(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    slotH: Handle,
+    timeSec: f64,
+    outTex: &mut TextureHandle,
+    outDidBake: &mut bool,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let entry = match self.surfaces.get(slotH) {
+      Option<&SurfaceEntry>.Some { value } => value.*
+      Option<&SurfaceEntry>.None => { fail GfxApiError.InvalidHandle }
+    }
+    match entry {
+      SurfaceEntry.Ui { uiSurfaceId, .. } => {
+        match &mut self.uiHost {
+          Option<UiHost>.Some { value: ui } => {
+            let wasDirty = match run Effect.result(ui.needsBakeSurface(uiSurfaceId, &self.fonts)) {
+              Result<bool, UiHostError>.Success { value } => value
+              Result<bool, UiHostError>.Failure { .. } => true
+            }
+            let tex = match move run Effect.result(
+              ui.bakeSurfaceIfDirty(gfx, &mut resources, &self.fonts, uiSurfaceId, timeSec, &[]),
+            ) {
+              Result<TextureHandle, UiHostError | OutOfMemoryError>.Success { value } => value
+              Result<TextureHandle, UiHostError | OutOfMemoryError>.Failure { error } => {
+                fail mapUiErr(move error)
+              }
+            }
+            outTex.* = tex
+            outDidBake.* = wasDirty
+          }
+          Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+        }
+      }
+      SurfaceEntry.Svg { docId, .. } => {
+        let epoch = self.fonts.fontEpoch()
+        let sources = self.fonts.fontSources()
+        match &mut self.svgHost {
+          Option<SvgHost>.Some { value: svg } => {
+            let wasDirty = match run Effect.result(svg.needsBakeDocument(docId, timeSec, epoch, &self.hostAssets)) {
+              Result<bool, SvgHostError>.Success { value } => value
+              Result<bool, SvgHostError>.Failure { .. } => true
+            }
+            let tex = match move run Effect.result(
+              svg.bakeDocumentIfDirty(gfx, &mut resources, docId, timeSec, epoch, sources, &self.hostAssets),
+            ) {
+              Result<TextureHandle, SvgHostError | OutOfMemoryError>.Success { value } => value
+              Result<TextureHandle, SvgHostError | OutOfMemoryError>.Failure { error } => {
+                fail mapSvgErr(move error)
+              }
+            }
+            outTex.* = tex
+            outDidBake.* = wasDirty
+          }
+          Option<SvgHost>.None => { fail GfxApiError.InvalidHandle }
+        }
+      }
+    }
+  }
+
+  /// Eagerly bakes a surface handle once (used for immediate SVG load validation).
+  pub effect fn bakeSurfaceOnce(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    h: SurfaceHandle,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let slotH = match self.validateSurfaceHandle(h) {
+      Option<Handle>.Some { value } => value
+      Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let mut tex = TextureHandle.invalid()
+    let mut didBake = false
+    run self.bakeSurfaceSlot(gfx, &mut resources, slotH, timeSec, &mut tex, &mut didBake)
+  }
+
+  pub effect fn refreshOverlayTextures(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    self.overlayTextures.clear()
+    let count = self.overlaySurfaces.length()
+    if count == 0 {
+      return ()
+    }
+    let mut i: usize = 0
+    while i < count {
+      let sh = self.overlaySurfaces.asSlice()[i]
+      let slotH = match self.validateSurfaceHandle(sh) {
+        Option<Handle>.Some { value } => value
+        Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+      }
+      let mut tex = TextureHandle.invalid()
+      let mut didBake = false
+      run self.bakeSurfaceSlot(gfx, &mut resources, slotH, timeSec, &mut tex, &mut didBake)
+      match move run Effect.result(self.overlayTextures.append(tex)) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+  }
+
+  effect fn ensureSurfaceLinearMip(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    slotH: Handle,
+    timeSec: f64,
+  ) -> TextureHandle ! GfxApiError ? &mut Allocator {
+    let mut srcTex = TextureHandle.invalid()
+    let mut didBake = false
+    run self.bakeSurfaceSlot(gfx, &mut resources, slotH, timeSec, &mut srcTex, &mut didBake)
+    let srcRec = match run Effect.result(resources.getTexture(gfx, srcTex)) {
+      Result<&GpuTexture, GfxError>.Success { value } => value
+      Result<&GpuTexture, GfxError>.Failure { error } => { fail mapGfxErr(move error) }
+    }
+    let w = srcRec.width
+    let h = srcRec.height
+
+    let mut existingMip = TextureHandle.invalid()
+    let mut existingW: u32 = 0
+    let mut existingH: u32 = 0
+    let mut isMipDirty = didBake
+    if let Option<&SurfaceEntry>.Some { value: e } = self.surfaces.get(slotH) {
+      match e.* {
+        SurfaceEntry.Ui { linearMipTex, linearMipW, linearMipH, mipDirty, .. } => {
+          existingMip = linearMipTex
+          existingW = linearMipW
+          existingH = linearMipH
+          if mipDirty { isMipDirty = true }
+        }
+        SurfaceEntry.Svg { linearMipTex, linearMipW, linearMipH, mipDirty, .. } => {
+          existingMip = linearMipTex
+          existingW = linearMipW
+          existingH = linearMipH
+          if mipDirty { isMipDirty = true }
+        }
+      }
+    }
+
+    let mut targetMip = existingMip
+    if !targetMip.handle.isValid() || existingW != w || existingH != h {
+      if targetMip.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, targetMip))
+      }
+      targetMip = match move run Effect.result(
+        resources.createMipmappedRenderTarget(gfx, b"gfx-plane-mip", w, h, sys.WGPUTextureFormat_RGBA16Float),
+      ) {
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail mapGfxErr(move ge) }
+            OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+          }
+        }
+      }
+      isMipDirty = true
+    }
+    if isMipDirty {
+      match move run Effect.result(self.mipPreparer.prepare(gfx, &resources.*, srcTex, targetMip)) {
+        Result<(), GfxError | OutOfMemoryError>.Success { .. } => {}
+        Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail mapGfxErr(move ge) }
+            OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+          }
+        }
+      }
+    }
+    if let Option<&mut SurfaceEntry>.Some { value: eMut } = self.surfaces.getMut(slotH) {
+      match &mut eMut.* {
+        SurfaceEntry.Ui { linearMipTex, linearMipW, linearMipH, mipDirty, .. } => {
+          linearMipTex = targetMip
+          linearMipW = w
+          linearMipH = h
+          mipDirty = false
+        }
+        SurfaceEntry.Svg { linearMipTex, linearMipW, linearMipH, mipDirty, .. } => {
+          linearMipTex = targetMip
+          linearMipW = w
+          linearMipH = h
+          mipDirty = false
+        }
+      }
+    }
+    return targetMip
+  }
+
+  pub effect fn prepareWorldPlanes(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    timeSec: f64,
+    outDraws: &mut List<SurfacePlaneDraw>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    outDraws.clear()
+    let count = self.worldPlanes.length()
+    if count == 0 {
+      return ()
+    }
+    let mut i: usize = 0
+    while i < count {
+      let wp = self.worldPlanes.asSlice()[i]
+      let slotH = match self.validateSurfaceHandle(wp.surface) {
+        Option<Handle>.Some { value } => value
+        Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+      }
+      let targetMip = run self.ensureSurfaceLinearMip(gfx, &mut resources, slotH, timeSec)
+      match move run Effect.result(
+        outDraws.append(SurfacePlaneDraw {
+          surfaceId: usize.toU32(i),
+          model: wp.model,
+          halfWidth: wp.halfWidth,
+          halfHeight: wp.halfHeight,
+          opacity: wp.opacity,
+          doubleSided: wp.doubleSided,
+          linearMipTexture: targetMip,
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+  }
+
+  pub effect fn prepareSparseDraws(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    timeSec: f64,
+    outDraws: &mut List<SparseMeshDrawData>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    outDraws.clear()
+    let count = self.sparseDraws.length()
+    if count == 0 {
+      return ()
+    }
+    let mut i: usize = 0
+    while i < count {
+      let sd = self.sparseDraws.asSlice()[i]
+      let mh = match self.validateCustomMeshHandle(sd.mesh) {
+        Option<MeshHandle>.Some { value } => value
+        Option<MeshHandle>.None => { fail GfxApiError.InvalidHandle }
+      }
+      let mut albedoTex = TextureHandle.invalid()
+      if let Option<SurfaceHandle>.Some { value: sh } = sd.albedoSurface {
+        let slotH = match self.validateSurfaceHandle(sh) {
+          Option<Handle>.Some { value } => value
+          Option<Handle>.None => { fail GfxApiError.InvalidHandle }
+        }
+        albedoTex = run self.ensureSurfaceLinearMip(gfx, &mut resources, slotH, timeSec)
+      }
+      match move run Effect.result(
+        outDraws.append(SparseMeshDrawData {
+          mesh: mh,
+          albedoTexture: albedoTex,
+          premultipliedAlbedo: sd.premultipliedAlbedo,
+          model: sd.model,
+          baseColor: sd.baseColor,
+          emissiveAndCutoff: sd.emissiveAndCutoff,
+          mrClearcoat: sd.mrClearcoat,
+          sheenTrans: sd.sheenTrans,
+          transmissionParams: sd.transmissionParams,
+          attenuationAndFlags: sd.attenuationAndFlags,
+          doubleSided: sd.doubleSided,
+          castShadows: sd.castShadows,
+          transparent: sd.transparent,
+        }),
+      ) {
+        Result<(), OutOfMemoryError>.Success { .. } => {}
+        Result<(), OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+      i = i + 1
+    }
+  }
+
+  pub fn hasMode2Root(self: &Self) -> bool {
+    return self.mode2Root.isSome()
+  }
+
+  pub effect fn prepareMode2SceneTexture(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &mut ResourceStore,
+    width: u32,
+    height: u32,
+    format: u32,
+  ) -> TextureHandle ! GfxApiError ? &mut Allocator {
+    if !self.mode2SceneTex.handle.isValid() || self.mode2SceneW != width || self.mode2SceneH != height {
+      if self.mode2SceneTex.handle.isValid() {
+        drop run Effect.result(resources.destroyTexture(gfx, self.mode2SceneTex))
+      }
+      self.mode2SceneTex = match move run Effect.result(
+        resources.createRenderTarget(gfx, b"gfx-m2-scene", width, height, format),
+      ) {
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Success { value } => value
+        Result<TextureHandle, GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail mapGfxErr(move ge) }
+            OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+          }
+        }
+      }
+      self.mode2SceneW = width
+      self.mode2SceneH = height
+    }
+    return self.mode2SceneTex
+  }
+
+  pub effect fn renderMode2ToView(
+    self: &mut Self,
+    gfx: &GfxDevice,
+    resources: &ResourceStore,
+    targetView: &TextureView,
+    format: u32,
+    width: u32,
+    height: u32,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    let m2h = match self.mode2Root {
+      Option<SurfaceHandle>.Some { value } => value
+      Option<SurfaceHandle>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let uiId = match self.getUiSurfaceId(m2h) {
+      Option<u32>.Some { value } => value
+      Option<u32>.None => { fail GfxApiError.InvalidHandle }
+    }
+    let binding = ExternalSurfaceBinding {
+      surfaceId: self.mode2CanvasId,
+      texture: self.mode2SceneTex,
+    }
+    match &mut self.uiHost {
+      Option<UiHost>.Some { value: ui } => {
+        match move run Effect.result(
+          ui.renderMode2SurfaceToView(
+            gfx,
+            resources,
+            &self.fonts,
+            uiId,
+            targetView,
+            format,
+            width,
+            height,
+            timeSec,
+            &[binding],
+          ),
+        ) {
+          Result<(), UiHostError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), UiHostError | OutOfMemoryError>.Failure { error } => { fail mapUiErr(move error) }
+        }
+      }
+      Option<UiHost>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+}
+

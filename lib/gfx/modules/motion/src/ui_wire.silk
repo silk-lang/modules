@@ -35,8 +35,12 @@ import ui_js_calls.lib {
   unpackMarks,
 }
 import ui_js_calls.stylesheets as stylesheets
+import ui_protocol.mutation { FIRST_ROOT, NO_SURFACE }
 import ui_protocol.options { RootOptions }
+import ui_protocol.root { RootEvent }
+import ui_protocol.stylesheet { StyleSource }
 import ui_tree.legacy { Atom, Attribute, Batch, CssProperty, Declaration, Keyframe, Mutation, NONE, TreeError, UiTree, VirtualItem, VirtualOptions }
+import ui_tree.style_load { Request as StyleRequest }
 
 pub const OP_CREATE: u8 = 1
 pub const OP_APPEND: u8 = 2
@@ -598,6 +602,8 @@ pub struct SurfaceNamespace {
   pub resources: IdMap,
   pub families: IdMap,
   keyframes: List<StoredKeyframes>,
+  pub subscribedGeometry: List<u32>,
+  pub subscribedGeometryDirty: bool,
   pub rootOpen: bool,
   pub keyframeSheetAdopted: bool,
 }
@@ -609,9 +615,26 @@ impl SurfaceNamespace {
       resources: IdMap.make(),
       families: IdMap.make(),
       keyframes: List<StoredKeyframes>.make(),
+      subscribedGeometry: List<u32>.make(),
+      subscribedGeometryDirty: false,
       rootOpen: false,
       keyframeSheetAdopted: false,
     }
+  }
+
+  /// Maps a caller-local node ID to its engine-global node ID if present.
+  pub fn globalNodeOf(self: &Self, localId: u32) -> Option<u32> {
+    return self.nodes.lookupGlobal(localId)
+  }
+
+  /// Maps a caller-local resource ID to its engine-global resource ID if present.
+  pub fn globalResourceOf(self: &Self, localId: u32) -> Option<u32> {
+    return self.resources.lookupGlobal(localId)
+  }
+
+  /// Strictly maps an engine-global node ID back to this surface's local ID, or `None` if foreign.
+  pub fn lookupLocalNode(self: &Self, globalId: u32) -> Option<u32> {
+    return self.nodes.lookupLocal(globalId)
   }
 
   /// Reverse-maps an engine-global node ID back to this surface's caller-local node ID.
@@ -663,10 +686,16 @@ struct StagedEntry {
   action: StageAction,
 }
 
+struct FamilyNamePair {
+  localId: u32,
+  names: String,
+}
+
 struct WireStage {
   tempNodes: List<IdPair>,
   tempResources: List<IdPair>,
   tempFamilies: List<IdPair>,
+  tempFamilyNames: List<FamilyNamePair>,
   tempKeyframes: List<StoredKeyframes>,
   actions: List<StagedEntry>,
 }
@@ -677,6 +706,7 @@ impl WireStage {
       tempNodes: List<IdPair>.make(),
       tempResources: List<IdPair>.make(),
       tempFamilies: List<IdPair>.make(),
+      tempFamilyNames: List<FamilyNamePair>.make(),
       tempKeyframes: List<StoredKeyframes>.make(),
       actions: List<StagedEntry>.make(),
     }
@@ -686,6 +716,7 @@ impl WireStage {
     self.tempNodes.clear()
     self.tempResources.clear()
     self.tempFamilies.clear()
+    self.tempFamilyNames.clear()
     self.tempKeyframes.clear()
     self.actions.clear()
   }
@@ -1694,4 +1725,890 @@ pub effect fn applyWireIsolated(
 
 effect fn unexpectedPass2WireErr(_e: UiWireError) -> never ! UiWireError {
   fail UiWireError.InvalidOpcode
+}
+
+// ============================================================================
+// Phase 4a: Exhaustive 58-Variant Plain-Data Mutation Isolation
+// ============================================================================
+
+fn resolveTempResource(ns: &SurfaceNamespace, stage: &WireStage, localId: u32) -> Option<u32> {
+  let temp = stage.tempResources.asSlice()
+  let mut i = temp.length
+  while i > 0 {
+    i = i - 1
+    if temp[i].localId == localId {
+      if temp[i].globalId == MISSING_GLOBAL_ID {
+        return Option<u32>.None
+      }
+      return Option<u32>.some(temp[i].globalId)
+    }
+  }
+  return ns.resources.lookupGlobal(localId)
+}
+
+effect fn getOrAllocResource(
+  ids: &mut GlobalIdAllocator,
+  ns: &SurfaceNamespace,
+  stage: &mut WireStage,
+  localId: u32,
+  mutEndAfterPush: usize,
+) -> u32 ! OutOfMemoryError ? &mut Allocator {
+  if localId == 0 {
+    return 0
+  }
+  return match resolveTempResource(ns, &stage.*, localId) {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => {
+      let gRes = ids.allocResource()
+      run stage.tempResources.append(IdPair { localId: localId, globalId: gRes })
+      run stage.actions.append(StagedEntry {
+        mutEnd: mutEndAfterPush,
+        action: StageAction.MapResource { localId: localId, globalId: gRes },
+      })
+      gRes
+    }
+  }
+}
+
+fn lookupTempFamilyName<'a>(stage: &'a WireStage, localId: u32) -> Option<string<'a>> {
+  let slice = stage.tempFamilyNames.asSlice()
+  let mut i = slice.length
+  while i > 0 {
+    i = i - 1
+    if slice[i].localId == localId {
+      return Option<string<'a>>.some(String.view(&slice[i].names))
+    }
+  }
+  return Option<string<'a>>.None
+}
+
+effect fn compileRawCssBytesSlice(cssBytes: &[u8]) -> Option<Bytes> ! OutOfMemoryError ? &mut Allocator {
+  let compiled = move run Effect.result(
+    css_compile.compile(cssBytes, &Options.make()),
+  )
+  return match move compiled {
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Success { value: sheet } => {
+      Option<Bytes>.some(move run sheet.encode())
+    }
+    Result<Sheet, CompileError | CssError | OutOfMemoryError>.Failure { error } => {
+      match move error {
+        OutOfMemoryError oom => { fail move oom }
+        CompileError _ => Option<Bytes>.None
+        CssError _ => Option<Bytes>.None
+      }
+    }
+  }
+}
+
+/// Immediately drains pending stylesheet requests and failed-load queues on shared `UiTree`.
+pub effect fn settleImmediateStyleAndLoads(
+  tree: &mut UiTree<'static>,
+) -> bool ! OutOfMemoryError ? &mut Allocator {
+  let mut changed = false
+  let mut styleReqs: List<StyleRequest> = tree.takeStyleLoads()
+  while styleReqs.length() > 0 {
+    let req = styleReqs.remove(0)
+    if tree.styleLoadCurrent(req.ticket) {
+      let compiled = match &req.source {
+        StyleSource.Text { bytes } => move run compileRawCssBytesSlice(bytes.asSlice())
+        StyleSource.Url { .. } => Option<Bytes>.None
+      }
+      if run tree.settleStyleSheet(req.ticket, move compiled) {
+        changed = true
+      }
+    } else {
+      drop req
+    }
+  }
+  let mut loads = run tree.takeLoads()
+  while loads.length() > 0 {
+    let ld = loads.remove(0)
+    match move ld {
+      Mutation.LoadImage { resource, .. } => {
+        run tree.settleSource(resource, false)
+        changed = true
+      }
+      Mutation.LoadIcon { resource, .. } => {
+        run tree.settleSource(resource, false)
+        changed = true
+      }
+      Mutation.LoadFontFace { face, .. } => {
+        tree.failFontFace(face)
+        changed = true
+      }
+      _ => {
+        changed = true
+      }
+    }
+  }
+  return changed
+}
+
+effect fn serializeKeyframeDeclarations(
+  tree: &UiTree<'static>,
+  ns: &SurfaceNamespace,
+  stage: &WireStage,
+  decls: &[Declaration],
+) -> String ! OutOfMemoryError ? &mut Allocator {
+  let mut out = Bytes.make()
+  let mut i: usize = 0
+  while i < decls.length {
+    if i > 0 {
+      run Bytes.append(&mut out, b"; ")
+    }
+    let mut handled = false
+    if decls[i].property == CssProperty.FontFamily {
+      if let Option<f32>.Some { value: num } = prop_convert.number(&decls[i].value) {
+        if num >= 0.0 && num <= 4294967295.0 {
+          let localFam = f32.toU32(num)
+          let famOpt = match lookupTempFamilyName(stage, localFam) {
+            Option<string<'_>>.Some { value } => Option<string<'_>>.some(value)
+            Option<string<'_>>.None => tree.fontFamilyText(resolveFamily(ns, stage, localFam))
+          }
+          if let Option<string<'_>>.Some { value: famText } = famOpt {
+            run Bytes.append(&mut out, b"font-family: ")
+            run Bytes.append(&mut out, String.utf8Bytes(famText))
+            if decls[i].important {
+              run Bytes.append(&mut out, b" !important")
+            }
+            handled = true
+          }
+        }
+      }
+    }
+    if !handled {
+      run prop_values.writeDeclaration(&mut out, &decls[i])
+    }
+    i = i + 1
+  }
+  let viewRes = String.fromUtf8(Bytes.asSlice(&out))
+  return match move viewRes {
+    Result<string<'_>, InvalidUtf8>.Success { value } => move run String.copy(value)
+    Result<string<'_>, InvalidUtf8>.Failure { .. } => move run String.copy("")
+  }
+}
+
+effect fn flushSegmentAndSettle(
+  tree: &mut UiTree<'static>,
+  ns: &mut SurfaceNamespace,
+  stage: &mut WireStage,
+  mutations: &mut List<Mutation>,
+  mutIndices: &mut List<u32>,
+) -> () ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  let res = move run Effect.result(
+    flushSegment(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices),
+  )
+  drop run settleImmediateStyleAndLoads(&mut tree)
+  match move res {
+    Result<(), UiMutationFailure | OutOfMemoryError>.Success { .. } => {}
+    Result<(), UiMutationFailure | OutOfMemoryError>.Failure { error } => {
+      fail move error
+    }
+  }
+}
+
+/// Applies plain-data `Mutation` items strictly within `rootId`'s isolated namespace and root context.
+///
+/// Matches all 58 `Mutation` variants exhaustively (no wildcard arm). Returns `true` if visual,
+/// style, content, or root state changed on `rootId`.
+pub effect fn applyMutationsIsolated(
+  tree: &mut UiTree<'static>,
+  ids: &mut GlobalIdAllocator,
+  ns: &mut SurfaceNamespace,
+  rootId: u32,
+  mut input: List<Mutation>,
+) -> bool ! UiMutationFailure | OutOfMemoryError ? &mut Allocator {
+  let mut stage = WireStage.make()
+  let mut mutations = List<Mutation>.make()
+  let mut mutIndices = List<u32>.make()
+  let mut visuallyDirty = false
+  let count = input.length()
+  let mut idx: usize = 0
+
+  while idx < count {
+    let mIdx = usize.toU32(idx)
+    let m = input.remove(0)
+    match move m {
+      Mutation.SetCustomProperty { id, state, name, value, important } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCustomProperty { id: gNode, state: state, name: move name, value: move value, important: important },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetStyleSheetOrder { root, sheets } => {
+        let mut sheetsMut = move sheets
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop sheetsMut
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root ID in batch") }
+        }
+        let sSlice = sheetsMut.asSlice()
+        let mut s: usize = 0
+        while s < sSlice.length {
+          if sSlice[s] == RESERVED_KEYFRAME_SHEET_ID {
+            drop sSlice
+            run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+            drop sheetsMut
+            input.clear()
+            fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("stylesheet ID collides with reserved keyframes sheet") }
+          }
+          s = s + 1
+        }
+        drop sSlice
+        if ns.keyframeSheetAdopted {
+          run sheetsMut.append(RESERVED_KEYFRAME_SHEET_ID)
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetStyleSheetOrder { root: rootId, sheets: move sheetsMut },
+        )
+        visuallyDirty = true
+      }
+      Mutation.LoadStyleSheet { root, sheet, source } => {
+        if let StyleSource.Url { .. } = &source {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop source
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported remote stylesheet URL load in UiHost") }
+        }
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop source
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.LoadStyleSheet { root: rootId, sheet: sheet, source: move source },
+        )
+        visuallyDirty = true
+      }
+      Mutation.AdoptStyleSheet { root, sheet, bytes } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop bytes
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.AdoptStyleSheet { root: rootId, sheet: sheet, bytes: move bytes },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ReplaceStyleSheet { root, sheet, bytes } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          drop bytes
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.ReplaceStyleSheet { root: rootId, sheet: sheet, bytes: move bytes },
+        )
+        visuallyDirty = true
+      }
+      Mutation.RemoveStyleSheet { root, sheet } => {
+        if root != FIRST_ROOT || sheet == RESERVED_KEYFRAME_SHEET_ID {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid stylesheet root or reserved sheet ID") }
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.RemoveStyleSheet { root: rootId, sheet: sheet },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetAnchor { id, target, options } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let gTarget = resolveNode(&ns.*, &stage, target)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetAnchor { id: gNode, target: gTarget, options: options },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearAnchor { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearAnchor { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.SetVirtualList { id, count: vCount, options } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetVirtualList { id: gNode, count: vCount, options: options },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetVirtualItems { id, items } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let mut remapped = List<VirtualItem>.make()
+        let sl = items.asSlice()
+        let mut vi: usize = 0
+        while vi < sl.length {
+          run remapped.append(VirtualItem {
+            index: sl[vi].index,
+            id: resolveNode(&ns.*, &stage, sl[vi].id),
+          })
+          vi = vi + 1
+        }
+        drop sl
+        drop items
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetVirtualItems { id: gNode, items: move remapped },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearVirtualList { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearVirtualList { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.Create { id, kind } => {
+        let existing = resolveTempNode(&ns.*, &stage, id)
+        let gNode = match existing {
+          Option<u32>.Some { value } => value
+          Option<u32>.None => ids.allocNode()
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Create { id: gNode, kind: kind })
+        if existing.isNone() {
+          run stage.tempNodes.append(IdPair { localId: id, globalId: gNode })
+          run stage.actions.append(StagedEntry {
+            mutEnd: mutations.length(),
+            action: StageAction.MapNode { localId: id, globalId: gNode },
+          })
+        }
+        visuallyDirty = true
+      }
+      Mutation.InsertBefore { parent, child, before } => {
+        let gParent = resolveNode(&ns.*, &stage, parent)
+        let gChild = resolveNode(&ns.*, &stage, child)
+        let gBefore = match before {
+          Option<u32>.Some { value } => Option<u32>.some(resolveNode(&ns.*, &stage, value))
+          Option<u32>.None => Option<u32>.None
+        }
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.InsertBefore { parent: gParent, child: gChild, before: gBefore },
+        )
+        visuallyDirty = true
+      }
+      Mutation.Remove { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Remove { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.Destroy { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Destroy { id: gNode })
+        run stage.tempNodes.append(IdPair { localId: id, globalId: MISSING_GLOBAL_ID })
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.UnmapNode { localId: id },
+        })
+        visuallyDirty = true
+      }
+      Mutation.SetStyle { id, state, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetStyle { id: gNode, state: state, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ClearStyle { id, state } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ClearStyle { id: gNode, state: state })
+        visuallyDirty = true
+      }
+      Mutation.SetText { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetText { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SetValue { id, value, baseRevision } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetValue { id: gNode, value: move value, baseRevision: baseRevision },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ForceValue { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ForceValue { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SubscribeGeometry { ids: localIds } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        ns.subscribedGeometry.clear()
+        let sl = localIds.asSlice()
+        let mut gi: usize = 0
+        while gi < sl.length {
+          let gid = resolveNode(&ns.*, &stage, sl[gi])
+          run ns.subscribedGeometry.append(gid)
+          gi = gi + 1
+        }
+        drop sl
+        drop localIds
+        ns.subscribedGeometryDirty = true
+      }
+      Mutation.SetSelection { id, anchor, focus } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetSelection { id: gNode, anchor: anchor, focus: focus },
+        )
+      }
+      Mutation.SetAttribute { id, attribute } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetAttribute { id: gNode, attribute: move attribute })
+        visuallyDirty = true
+      }
+      Mutation.SetRichText { id, value, marks, atoms } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetRichText { id: gNode, value: move value, marks: move marks, atoms: move atoms },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineMark { id, mark, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineMark { id: gNode, mark: mark, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineAtom { id, kind, declarations } => {
+        let mut decls = move declarations
+        let gNode = resolveNode(&ns.*, &stage, id)
+        remapDeclarationsFontFamily(&ns.*, &stage, &mut decls)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineAtom { id: gNode, kind: kind, declarations: move decls },
+        )
+        visuallyDirty = true
+      }
+      Mutation.Format { id, mark, on } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.Format { id: gNode, mark: mark, on: on })
+        visuallyDirty = true
+      }
+      Mutation.InsertAtom { id, start, end, atom } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.InsertAtom { id: gNode, start: start, end: end, atom: move atom },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetListeners { id, flags } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetListeners { id: gNode, flags: flags })
+      }
+      Mutation.SetPassiveListeners { id, flags } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetPassiveListeners { id: gNode, flags: flags },
+        )
+      }
+      Mutation.OpenRoot { root, node, options } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, node)
+        let mut rootBatch = List<Mutation>.make()
+        run rootBatch.append(Mutation.OpenRoot { root: rootId, node: gNode, options: move options })
+        let needAdopt = !ns.keyframeSheetAdopted
+        if needAdopt {
+          let kfBytes = run compileKeyframesSheetBytes(&ns.*, &stage, mIdx)
+          run rootBatch.append(Mutation.AdoptStyleSheet {
+            root: rootId,
+            sheet: RESERVED_KEYFRAME_SHEET_ID,
+            bytes: move kfBytes,
+          })
+        }
+        let openRes = move run Effect.result(tree.apply(move rootBatch))
+        drop run settleImmediateStyleAndLoads(&mut tree)
+        match move openRes {
+          Result<(), TreeError | OutOfMemoryError>.Success { .. } => {
+            ns.rootOpen = true
+            if needAdopt {
+              ns.keyframeSheetAdopted = true
+            }
+            visuallyDirty = true
+          }
+          Result<(), TreeError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                let errIdx = treeErrorIndex(&te) |> Option<usize>.unwrapOr(0)
+                if errIdx > 0 {
+                  ns.rootOpen = true
+                }
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        }
+      }
+      Mutation.UpdateRoot { root, options } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.UpdateRoot { root: rootId, options: move options })
+        visuallyDirty = true
+      }
+      Mutation.CloseRoot { root } => {
+        if root != FIRST_ROOT {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("extra window root rejected in isolated UI surface") }
+        }
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let mut closeBatch = List<Mutation>.make()
+        run closeBatch.append(Mutation.CloseRoot { root: rootId })
+        let closeRes = move run Effect.result(tree.apply(move closeBatch))
+        ns.rootOpen = false
+        ns.keyframeSheetAdopted = false
+        let mut discard = List<RootEvent>.make()
+        run tree.takeRootEventsOf(rootId, &mut discard)
+        drop discard
+        drop run settleImmediateStyleAndLoads(&mut tree)
+        if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move closeRes {
+          match move error {
+            OutOfMemoryError oom => { fail move oom }
+            TreeError te => {
+              input.clear()
+              fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+            }
+          }
+        }
+        visuallyDirty = true
+      }
+      Mutation.Focus { id } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let switched = run tree.useRoot(rootId)
+        if switched {
+          let mut focBatch = List<Mutation>.make()
+          run focBatch.append(Mutation.Focus { id: gNode })
+          let focRes = move run Effect.result(tree.apply(move focBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move focRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+          visuallyDirty = true
+        } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unknown node ID in Mutation.Focus") }
+        }
+      }
+      Mutation.Blur => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        if run tree.useRoot(rootId) {
+          run tree.focusSlot(NONE)
+          visuallyDirty = true
+        }
+      }
+      Mutation.SetPointerCapture { id } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let switched = run tree.useRoot(rootId)
+        if switched {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.SetPointerCapture { id: gNode })
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        } else if gNode == MISSING_GLOBAL_ID || tree.slotOf(gNode) == NONE {
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unknown node ID in Mutation.SetPointerCapture") }
+        }
+      }
+      Mutation.ReleasePointerCapture => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        if run tree.useRoot(rootId) {
+          let mut capBatch = List<Mutation>.make()
+          run capBatch.append(Mutation.ReleasePointerCapture)
+          let capRes = move run Effect.result(tree.apply(move capBatch))
+          drop run settleImmediateStyleAndLoads(&mut tree)
+          if let Result<(), TreeError | OutOfMemoryError>.Failure { error } = move capRes {
+            match move error {
+              OutOfMemoryError oom => { fail move oom }
+              TreeError te => {
+                input.clear()
+                fail UiMutationFailure { mutationIndex: mIdx, detail: run formatTreeErrorDetail(&te) }
+              }
+            }
+          }
+        }
+      }
+      Mutation.ScrollTo { id, x, y } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ScrollTo { id: gNode, x: x, y: y })
+        visuallyDirty = true
+      }
+      Mutation.ScrollIntoView { id } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ScrollIntoView { id: gNode })
+        visuallyDirty = true
+      }
+      Mutation.SetGrid { id, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetGrid { id: gNode, value: move value })
+        visuallyDirty = true
+      }
+      Mutation.SetSource { id, resource } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetSource { id: gNode, resource: gRes })
+        visuallyDirty = true
+      }
+      Mutation.SetCanvas { id, commands } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SetCanvas { id: gNode, commands: move commands })
+        visuallyDirty = true
+      }
+      Mutation.SetCanvasSurface { id, surface, width, height, opaque } => {
+        if surface != NO_SURFACE && (surface == 0 || surface == MISSING_GLOBAL_ID) {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+          input.clear()
+          fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("invalid canvas surface ID in SetCanvasSurface") }
+        }
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCanvasSurface { id: gNode, surface: surface, width: width, height: height, opaque: opaque },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SetCanvasPixels { id, width, height, opaque, pixels } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SetCanvasPixels { id: gNode, width: width, height: height, opaque: opaque, pixels: move pixels },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SvgInsert { id, element, tag, parent, before } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SvgInsert { id: gNode, element: element, tag: move tag, parent: parent, before: before },
+        )
+        visuallyDirty = true
+      }
+      Mutation.SvgRemove { id, element } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.SvgRemove { id: gNode, element: element })
+        visuallyDirty = true
+      }
+      Mutation.SvgAttribute { id, element, name, value } => {
+        let gNode = resolveNode(&ns.*, &stage, id)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.SvgAttribute { id: gNode, element: element, name: move name, value: move value },
+        )
+        visuallyDirty = true
+      }
+      Mutation.DefineFontFamily { family, names } => {
+        let gFam = match resolveTempFamily(&ns.*, &stage, family) {
+          Option<u32>.Some { value } => value
+          Option<u32>.None => ids.allocFamily()
+        }
+        run stage.tempFamilies.append(IdPair { localId: family, globalId: gFam })
+        run stage.tempFamilyNames.append(FamilyNamePair {
+          localId: family,
+          names: run String.copy(String.view(&names)),
+        })
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineFontFamily { family: gFam, names: move names },
+        )
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.MapFamily { localId: family, globalId: gFam },
+        })
+        visuallyDirty = true
+      }
+      Mutation.DefineKeyframes { name, frames } => {
+        let mut stops = List<StoredKeyframeStop>.make()
+        let fSlice = frames.asSlice()
+        let mut fi: usize = 0
+        while fi < fSlice.length {
+          let cssStr = run serializeKeyframeDeclarations(&tree.*, &ns.*, &stage, fSlice[fi].declarations.asSlice())
+          run stops.append(StoredKeyframeStop {
+            offset: fSlice[fi].offset,
+            css: move cssStr,
+          })
+          fi = fi + 1
+        }
+        drop fSlice
+        drop frames
+        let rule = StoredKeyframes { name: move name, stops: move stops }
+        if ns.rootOpen && ns.keyframeSheetAdopted {
+          run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        }
+        let cloned = run cloneStoredKeyframes(&rule)
+        run upsertStoredKeyframes(&mut stage.tempKeyframes, move cloned)
+        let mutStart = mutations.length()
+        if ns.rootOpen && ns.keyframeSheetAdopted {
+          let sheetBytes = run compileKeyframesSheetBytes(&ns.*, &stage, mIdx)
+          run appendSegmentMutation(
+            &mut mutations,
+            &mut mutIndices,
+            mIdx,
+            Mutation.ReplaceStyleSheet {
+              root: rootId,
+              sheet: RESERVED_KEYFRAME_SHEET_ID,
+              bytes: move sheetBytes,
+            },
+          )
+          visuallyDirty = true
+        }
+        run stage.actions.append(StagedEntry {
+          mutEnd: if ns.rootOpen && ns.keyframeSheetAdopted { mutations.length() } else { mutStart },
+          action: StageAction.SaveKeyframes { rule: move rule },
+        })
+      }
+      Mutation.DefineImage { resource, data } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.DefineImage { resource: gRes, data: move data })
+        visuallyDirty = true
+      }
+      Mutation.DefineDecodedImage { resource, image } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(
+          &mut mutations,
+          &mut mutIndices,
+          mIdx,
+          Mutation.DefineDecodedImage { resource: gRes, image: move image },
+        )
+        visuallyDirty = true
+      }
+      Mutation.ReleaseResource { resource } => {
+        let gRes = resolveResource(&ns.*, &stage, resource)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.ReleaseResource { resource: gRes })
+        run stage.tempResources.append(IdPair { localId: resource, globalId: MISSING_GLOBAL_ID })
+        run stage.actions.append(StagedEntry {
+          mutEnd: mutations.length(),
+          action: StageAction.UnmapResource { localId: resource },
+        })
+        visuallyDirty = true
+      }
+      Mutation.DefineIcon { resource, data } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.DefineIcon { resource: gRes, data: move data })
+        visuallyDirty = true
+      }
+      Mutation.LoadImage { resource, url } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.LoadImage { resource: gRes, url: move url })
+      }
+      Mutation.LoadIcon { resource, url } => {
+        let gRes = run getOrAllocResource(&mut ids, &ns.*, &mut stage, resource, mutations.length() + 1)
+        run appendSegmentMutation(&mut mutations, &mut mutIndices, mIdx, Mutation.LoadIcon { resource: gRes, url: move url })
+      }
+      Mutation.DeclareFontFace { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported DeclareFontFace mutation in UiHost") }
+      }
+      Mutation.LoadFontFace { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported LoadFontFace mutation in UiHost") }
+      }
+      Mutation.LoadFontStylesheet { .. } => {
+        run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+        input.clear()
+        fail UiMutationFailure { mutationIndex: mIdx, detail: run String.copy("unsupported LoadFontStylesheet mutation in UiHost") }
+      }
+    }
+    idx = idx + 1
+  }
+
+  run flushSegmentAndSettle(&mut tree, &mut ns, &mut stage, &mut mutations, &mut mutIndices)
+  return visuallyDirty
 }

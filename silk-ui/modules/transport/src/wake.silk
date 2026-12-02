@@ -3,12 +3,176 @@
 //! `WakeHandle` is a cheap, `Transferable + Concurrent` handle that producers call without
 //! blocking (`WakeHandle.wake`) to end a consumer thread's sleep, whether that consumer sleeps on a
 //! `Waiter` (`Parker`), an OS event loop callback (`Waker`), or both.
-import silk.concurrency.sync { Parker, Unparker }
+import silk.concurrency.atomic { Atomic, MemoryOrder }
+import silk.concurrency.sync { Arc, Mutex, Parker, Unparker }
 import silk.concurrency.thread { Concurrent, Transferable }
 import silk.core.effect { Effect }
+import silk.core.option { Option }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.mem.box { Box }
+import silk.mem.pointer { Pointer }
 import silk.num.u64
 import silk.num.usize
+
+struct PendingCounterCell {
+  storage: Box<u64>,
+  word: *mut u64,
+}
+
+impl Transferable for PendingCounterCell {}
+impl Concurrent for PendingCounterCell {}
+
+/// Lock-free cross-thread counter of pending external events for `hasExternalPending()`.
+pub struct ExternalPendingCounter {
+  cell: Arc<PendingCounterCell>,
+}
+
+impl Transferable for ExternalPendingCounter {}
+impl Concurrent for ExternalPendingCounter {}
+
+impl ExternalPendingCounter {
+  /// Allocates a zero-initialized external pending counter backed by the system allocator.
+  pub effect fn make() -> ExternalPendingCounter ! OutOfMemoryError {
+    let mut heap = Allocator.systemAllocatorProvider()
+    let mut storage = run Box<u64>.make(0) |> Effect.provideMut<Allocator>(&mut heap)
+    let slot = storage.getMut()
+    let word = Pointer.fromMutRef(&mut slot[0])
+    drop slot
+    let cell = run Arc<PendingCounterCell>.make(PendingCounterCell {
+      storage: move storage,
+      word: word,
+    })
+      |> Effect.provideMut<Allocator>(&mut heap)
+    return ExternalPendingCounter { cell: move cell }
+  }
+
+  /// Clones another handle to the same atomic counter.
+  pub fn clone(self: &Self) -> ExternalPendingCounter {
+    return ExternalPendingCounter { cell: self.cell.clone() }
+  }
+
+  /// Adds `delta` to the counter with `Release` ordering.
+  pub fn add(self: &Self, delta: u64) -> () {
+    if delta != 0 {
+      drop unsafe Atomic.fetchAdd<u64>(self.cell.get().word, delta, MemoryOrder.Release)
+    }
+    return ()
+  }
+
+  /// Subtracts `delta` from the counter with `AcquireRelease` ordering.
+  pub fn sub(self: &Self, delta: u64) -> () {
+    if delta != 0 {
+      drop unsafe Atomic.fetchSubtract<u64>(self.cell.get().word, delta, MemoryOrder.AcquireRelease)
+    }
+    return ()
+  }
+
+  /// Returns whether any external wakeup or queued port envelope is pending.
+  pub fn isNonZero(self: &Self) -> bool {
+    return unsafe Atomic.load<u64>(self.cell.get().word, MemoryOrder.Acquire) != 0
+  }
+}
+
+struct SignalWakeState {
+  closed: bool,
+  signaled: bool,
+  parentWake: WakeHandle,
+  pending: Option<ExternalPendingCounter>,
+}
+
+impl Transferable for SignalWakeState {}
+
+/// Ref-counted, lifetime-safe cross-thread wakeup signal forwarding to a parent `WakeHandle`.
+pub struct WakeSignal {
+  state: Arc<Mutex<SignalWakeState>>,
+}
+
+impl Transferable for WakeSignal {}
+impl Concurrent for WakeSignal {}
+
+impl WakeSignal {
+  /// Allocates a new `WakeSignal` forwarding wakeups to `parentWake` and optionally updating `pending`.
+  pub effect fn make(
+    parentWake: WakeHandle,
+    pending: Option<ExternalPendingCounter>,
+  ) -> WakeSignal ! OutOfMemoryError {
+    let mut heap = Allocator.systemAllocatorProvider()
+    let mu = run Mutex<SignalWakeState>.make(SignalWakeState {
+      closed: false,
+      signaled: false,
+      parentWake: move parentWake,
+      pending: move pending,
+    })
+      |> Effect.provideMut<Allocator>(&mut heap)
+    let state = run Arc<Mutex<SignalWakeState>>.make(move mu)
+      |> Effect.provideMut<Allocator>(&mut heap)
+    return WakeSignal { state: move state }
+  }
+
+  /// Clones another reference to this `WakeSignal`.
+  pub fn clone(self: &Self) -> WakeSignal {
+    return WakeSignal { state: self.state.clone() }
+  }
+
+  /// Signals the parent loop without holding locks across the parent wake call.
+  pub fn wake(self: &Self) -> () {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    if st.closed {
+      drop guard
+      return ()
+    }
+    if !st.signaled {
+      st.signaled = true
+      if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+        counter.add(1)
+      }
+    }
+    let pw = st.parentWake.clone()
+    drop guard
+    pw.wake()
+    return ()
+  }
+
+  /// Consumes a pending signal, returning `true` if the signal had been raised.
+  pub fn take(self: &Self) -> bool {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    if st.signaled {
+      st.signaled = false
+      if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+        counter.sub(1)
+      }
+      drop guard
+      return true
+    }
+    drop guard
+    return false
+  }
+
+  /// Closes this signal permanently so future `wake()` calls safely no-op.
+  pub fn close(self: &Self) -> () {
+    let mut guard = self.state.get().lock()
+    let st = guard.getMut()
+    st.closed = true
+    if st.signaled {
+      st.signaled = false
+      if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+        counter.sub(1)
+      }
+    }
+    drop guard
+    return ()
+  }
+
+  /// Returns whether this signal has been permanently closed.
+  pub fn isClosed(self: &Self) -> bool {
+    let guard = self.state.get().lock()
+    let closed = guard.get().closed
+    drop guard
+    return closed
+  }
+}
 
 /// Wakes a waiting thread or event loop without blocking.
 pub union WakeHandle {
@@ -20,6 +184,8 @@ pub union WakeHandle {
   Unpark { unparker: Unparker },
   /// Unparks a [`Waiter`] and also runs a detached `extern "C"` callback.
   UnparkAndCallback { unparker: Unparker, func: extern "C" fn(usize) -> (), token: usize },
+  /// Signals a lifetime-safe ref-counted [`WakeSignal`].
+  Signal { pub signal: WakeSignal },
 }
 
 impl Transferable for WakeHandle {}
@@ -46,6 +212,11 @@ impl WakeHandle {
     return WakeHandle.UnparkAndCallback { unparker: move unparker, func: func, token: token }
   }
 
+  /// A wake handle backed by a ref-counted [`WakeSignal`].
+  pub fn signal(signal: WakeSignal) -> WakeHandle {
+    return WakeHandle.Signal { signal: move signal }
+  }
+
   /// Signals the target thread or loop without blocking.
   pub fn wake(self: &Self) -> () {
     match &self.* {
@@ -60,6 +231,7 @@ impl WakeHandle {
         let call = func
         unsafe call(token)
       }
+      WakeHandle.Signal { signal } => signal.wake()
     }
   }
 
@@ -74,6 +246,7 @@ impl WakeHandle {
         func: func,
         token: token,
       }
+      WakeHandle.Signal { signal } => WakeHandle.Signal { signal: signal.clone() }
     }
   }
 }

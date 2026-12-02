@@ -1,0 +1,1934 @@
+//! Target-neutral 3D/2D `Engine` owning `GfxDevice`, `RenderTarget`, `EngineScene`, and `SurfaceRuntime`.
+//!
+//! Construct via `Engine.headless`, `Engine.headlessWithFonts`, `Engine.forWindow`, or `Engine.forExternal`.
+//! Teardown is idempotent across `dispose` and `Drop`, releasing `UiHost`/`SvgHost` before `FontRegistry`
+//! and surfaces/targets before `GfxDevice`. All generational handles become invalid once `GfxApiError.DeviceLost` or `dispose` occurs.
+import content {
+  PlaneRaycastHit,
+  ShapedTextExtrudeOptions,
+  ShapedTextMeshResult,
+  SvgExtrudeOptions,
+  SvgExtrudeResult,
+  SvgHitResult,
+  SvgSecurityMode,
+  TextExtrudeOptions,
+  TextMeshMetrics,
+  UiExtrudeOptions,
+  UiExtrudeResult,
+  UiHitMirrorEntry,
+}
+import error { GfxApiError }
+import font_collection.lib { FontCollection }
+import font_faces.database { FontDatabase }
+import frame {
+  Frame,
+  ShaderGraphSpec,
+  SparseDraw,
+  WorldPlane,
+  canonicalizeCamera,
+}
+import gfx_advanced.physical { ClusterLight }
+import gfx_gpu.device { GfxDevice, GfxDeviceInit, GfxError }
+import gfx_gpu.staging { readbackRgba8 }
+import gfx_math.bounds { Aabb }
+import gfx_math.vec4 { Vec3 }
+import gfx_motion.font_registry { FontRegistry }
+import gfx_render.resources { GpuTexture, ResourceStore }
+import gfx_scene_pipeline.frame_pipeline {
+  ABSENT_TEXT_SLOT,
+  EngineScene,
+  FrameRenderInput,
+  MAX_TEXT_SLOTS,
+  buildEngineScene,
+  instanceKind,
+  renderFrameFullToTargetView,
+  resizeEngineScene,
+}
+import gfx_scene_pipeline.instanced_physical { INSTANCE_KINDS }
+import gfx_scene_pipeline.scene_core {
+  ShaderCompileError,
+  ShaderCompilePoll,
+  ShaderCompileState,
+  ShaderGraphParams,
+  TextSlotError,
+  TextSlotTable,
+}
+import gfx_scene_pipeline.sparse_pbr { SparseMeshDrawData }
+import gfx_scene_pipeline.surface_plane_3d { SurfacePlaneDraw }
+import handles { CustomMeshHandle, ShaderCompileId, SurfaceHandle }
+import material { GeometryKind, Material }
+import silk.collections.bytes { Bytes }
+import silk.collections.list { List }
+import silk.collections.slice { Slice }
+import silk.concurrency.sync { Arc }
+import silk.core.effect { Effect }
+import silk.core.option { Option }
+import silk.core.ownership { Copy, Drop }
+import silk.core.result { Result }
+import silk.mem.allocator { Allocator, OutOfMemoryError }
+import silk.num.f32
+import silk.num.u32
+import silk.num.usize
+import surface_runtime { SurfaceRuntime }
+import target { ExternalTarget, HeadlessTarget, RenderTarget, WindowTarget }
+import ui_protocol.input { Input }
+import ui_protocol.mutation { Mutation }
+import ui_protocol.record { Event }
+import ui_protocol.root { RootEvent }
+import ui_protocol.snapshot { FrameSnapshot }
+import webgpu.descriptors { TextureViewDescriptor }
+import webgpu.resources { TextureView }
+import webgpu.runtime as runtime
+import webgpu.runtime { GpuError, StatusRequest }
+import webgpu.surface { Surface, SurfaceCapabilities, SurfaceTarget, SurfaceTexture }
+import webgpu_sys.generated_webgpu as sys
+
+const MAX_POINT_LIGHTS: usize = 24
+const MAX_CUSTOM_WGSL_BYTES: usize = 32768
+
+/// Runtime statistics snapshot for an active [`Engine`].
+pub struct EngineStats {
+  pub width: u32,
+  pub height: u32,
+  pub format: u32,
+  pub customMeshCount: usize,
+  pub surfaceCount: usize,
+  pub fontEpoch: u64,
+  pub deviceGeneration: u64,
+  pub reservedInstances: usize,
+}
+
+impl Copy for EngineStats {}
+
+fn mat4Finite(m: &[f32; 16]) -> bool {
+  let mut i: usize = 0
+  while i < 16 {
+    if !f32.isFinite(m[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+fn vec3Finite(v: Vec3) -> bool {
+  return f32.isFinite(v.x) && f32.isFinite(v.y) && f32.isFinite(v.z)
+}
+
+fn writeMaterialToSlot(
+  scene: &mut EngineScene,
+  slot: usize,
+  model: &[f32; 16],
+  mat: Material,
+  anyAlphaCutoff: &mut bool,
+) -> bool {
+  if !mat4Finite(model)
+    || !f32.isFinite(mat.baseColor[0]) || !f32.isFinite(mat.baseColor[1]) || !f32.isFinite(mat.baseColor[2]) || !f32.isFinite(mat.baseColor[3])
+    || !f32.isFinite(mat.emissiveColor[0]) || !f32.isFinite(mat.emissiveColor[1]) || !f32.isFinite(mat.emissiveColor[2])
+    || !f32.isFinite(mat.alphaCutoff) || !f32.isFinite(mat.metallic) || !f32.isFinite(mat.roughness)
+    || !f32.isFinite(mat.clearcoat) || !f32.isFinite(mat.clearcoatRoughness)
+    || !f32.isFinite(mat.sheenColor[0]) || !f32.isFinite(mat.sheenColor[1]) || !f32.isFinite(mat.sheenColor[2])
+    || !f32.isFinite(mat.sheenRoughness)
+    || !f32.isFinite(mat.transmission) || !f32.isFinite(mat.ior) || !f32.isFinite(mat.thickness)
+    || !f32.isFinite(mat.attenuationDistance) || mat.attenuationDistance < 0.0
+    || !f32.isFinite(mat.attenuationColor[0]) || !f32.isFinite(mat.attenuationColor[1]) || !f32.isFinite(mat.attenuationColor[2])
+  {
+    return false
+  }
+  if mat.alphaCutoff > 0.0 {
+    anyAlphaCutoff.* = true
+  }
+  let attenColor: [f32; 3] = if mat.attenuationDistance == 0.0 { [1.0, 1.0, 1.0] } else { mat.attenuationColor }
+  let attenDist: f32 = if mat.attenuationDistance == 0.0 { 1000000000.0 } else { mat.attenuationDistance }
+  let flagW: f32 = if mat.isUnlit { 1.0 } else { 0.0 }
+  scene.phys.writeInstanceSlot(
+    slot,
+    model,
+    mat.baseColor,
+    [mat.emissiveColor[0], mat.emissiveColor[1], mat.emissiveColor[2], mat.alphaCutoff],
+    [mat.metallic, mat.roughness, mat.clearcoat, mat.clearcoatRoughness],
+    [mat.sheenColor[0], mat.sheenColor[1], mat.sheenColor[2], mat.sheenRoughness],
+    [mat.transmission, mat.ior, mat.thickness, attenDist],
+    [attenColor[0], attenColor[1], attenColor[2], flagW],
+  )
+  return true
+}
+
+/// Typed facade over `&mut EngineScene.phys` for retained instance buffers.
+pub struct InstanceTable<'a> {
+  gfx: &'a GfxDevice,
+  scene: &'a mut EngineScene,
+}
+
+impl<'a> InstanceTable<'a> {
+  pub fn reservedCount(self: &Self) -> usize {
+    return self.scene.phys.reservedCount()
+  }
+
+  pub effect fn reserve(self: &mut Self, count: usize) -> () ! GfxApiError ? &mut Allocator {
+    match move run Effect.result(
+      self.scene.phys.ensureCapacity(self.gfx, self.scene.envCubes.asSlice(), count),
+    ) {
+      Result<(), GfxError | OutOfMemoryError>.Success { .. } => {
+        self.scene.phys.setReserved(count)
+      }
+      Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError.DeviceLost { reason } => { fail GfxApiError.DeviceLost { reason: reason } }
+          GfxError.OutOfMemory => { fail GfxApiError.OutOfMemory }
+          GfxError ge => { fail GfxApiError.Gpu { inner: move ge } }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  pub fn setInstance(
+    self: &mut Self,
+    slot: usize,
+    geometry: GeometryKind,
+    textSlot: u32,
+    model: &[f32; 16],
+    material: Material,
+  ) -> bool {
+    if slot >= self.scene.phys.reservedCount() {
+      return false
+    }
+    let geomCode = geometry.toU32()
+    let kind = if geomCode < 6 {
+      if textSlot == ABSENT_TEXT_SLOT { geomCode } else { INSTANCE_KINDS }
+    } else if geomCode == 6 && u32.toUsize(textSlot) < MAX_TEXT_SLOTS {
+      if self.scene.textMeshes[u32.toUsize(textSlot)].handle.isValid() {
+        6 + textSlot
+      } else {
+        INSTANCE_KINDS
+      }
+    } else {
+      INSTANCE_KINDS
+    }
+    if kind >= INSTANCE_KINDS {
+      return false
+    }
+    let mut dummy = false
+    if !writeMaterialToSlot(&mut self.scene, slot, model, material, &mut dummy) {
+      return false
+    }
+    self.scene.phys.setInstanceKind(slot, kind)
+    return true
+  }
+}
+
+struct EngineInner {
+  engineId: u64,
+  gfx: GfxDevice,
+  target: RenderTarget,
+  resources: ResourceStore,
+  scene: EngineScene,
+  textSlots: TextSlotTable,
+  shaderCompile: ShaderCompileState,
+  runtime: SurfaceRuntime,
+}
+
+fn teardownInner(owned: EngineInner) -> () {
+  let EngineInner {
+    engineId: _,
+    gfx,
+    target,
+    resources,
+    scene,
+    textSlots,
+    shaderCompile,
+    runtime,
+  } = move owned
+  let mut sc = move shaderCompile
+  sc.clear()
+  runtime.teardown()
+  drop textSlots
+  drop scene
+  drop resources
+  target.unconfigureWindow()
+  drop target
+  gfx.destroy()
+  drop gfx
+}
+
+fn deviceLostReasonCode(gfx: &GfxDevice) -> u32 {
+  return match gfx.lostReason() {
+    Option<u32>.Some { value } => value
+    Option<u32>.None => sys.WGPUDeviceLostReason_Unknown
+  }
+}
+
+fn mapGfxErr(err: GfxError) -> GfxApiError {
+  return match move err {
+    GfxError.DeviceLost { reason } => GfxApiError.DeviceLost { reason: reason }
+    GfxError.StaleDeviceResource { .. } => GfxApiError.StaleDeviceResource
+    GfxError.InvalidHandle => GfxApiError.InvalidHandle
+    GfxError.OutOfMemory => GfxApiError.OutOfMemory
+    GfxError other => GfxApiError.Gpu { inner: move other }
+  }
+}
+
+/// Unified target-neutral 3D/2D GPU rendering, typography, UI surface, and SVG engine.
+pub struct Engine {
+  inner: Option<EngineInner>,
+  deviceLost: bool,
+  lostReason: u32,
+}
+
+impl Drop for Engine {
+  fn drop(self: &mut Self) -> () {
+    let taken = Intrinsic.replace(self.inner, Option<EngineInner>.none())
+    if let Option<EngineInner>.Some { value: inner } = move taken {
+      teardownInner(move inner)
+    }
+  }
+}
+
+impl Engine {
+  /// Disposes all GPU resources, UI/SVG hosts (before fonts), render target, and WebGPU device.
+  pub fn dispose(self: Self) -> () {
+    let mut owned = move self
+    let taken = Intrinsic.replace(owned.inner, Option<EngineInner>.none())
+    if let Option<EngineInner>.Some { value: inner } = move taken {
+      teardownInner(move inner)
+    }
+  }
+
+  fn latchDeviceLost(self: &mut Self) -> u32 {
+    let mut reason: u32 = self.lostReason
+    let taken = Intrinsic.replace(self.inner, Option<EngineInner>.none())
+    if let Option<EngineInner>.Some { value: inner } = move taken {
+      reason = deviceLostReasonCode(&inner.gfx)
+      teardownInner(move inner)
+    }
+    self.deviceLost = true
+    self.lostReason = reason
+    return reason
+  }
+
+  effect fn buildFromParts(
+    gfx: GfxDevice,
+    target: RenderTarget,
+    sharedFonts: Option<Arc<FontCollection>>,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let mut resources = ResourceStore.make()
+    let engineId = resources.engineId
+    let fmt = target.format()
+    let w = target.width()
+    let h = target.height()
+
+    let scene = match move run Effect.result(buildEngineScene(&gfx, &mut resources, fmt, w, h)) {
+      Result<EngineScene, GfxError | OutOfMemoryError>.Success { value } => move value
+      Result<EngineScene, GfxError | OutOfMemoryError>.Failure { error } => {
+        target.unconfigureWindow()
+        drop target
+        drop resources
+        gfx.destroy()
+        drop gfx
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+
+    let rt = match move sharedFonts {
+      Option<Arc<FontCollection>>.Some { value: fc } => {
+        SurfaceRuntime.makeWithFonts(engineId, gfx.generation, move fc)
+      }
+      Option<Arc<FontCollection>>.None => {
+        match move run Effect.result(SurfaceRuntime.make(engineId, gfx.generation)) {
+          Result<SurfaceRuntime, GfxApiError>.Success { value } => move value
+          Result<SurfaceRuntime, GfxApiError>.Failure { error } => {
+            drop scene
+            target.unconfigureWindow()
+            drop target
+            drop resources
+            gfx.destroy()
+            drop gfx
+            fail move error
+          }
+        }
+      }
+    }
+
+    return Engine {
+      inner: Option<EngineInner>.some(EngineInner {
+        engineId: engineId,
+        gfx: move gfx,
+        target: move target,
+        resources: move resources,
+        scene: move scene,
+        textSlots: TextSlotTable.make(),
+        shaderCompile: ShaderCompileState.make(),
+        runtime: move rt,
+      }),
+      deviceLost: false,
+      lostReason: 0,
+    }
+  }
+
+  /// Creates a synchronous headless engine on native Dawn (not supported on `wasm32`).
+  pub effect fn headless(width: u32, height: u32) -> Engine ! GfxApiError ? &mut Allocator {
+    static if Intrinsic.targetArchitecture() != "wasm32" {
+      if width == 0 || height == 0 {
+        fail GfxApiError.InvalidFrame { detail: "headless dimensions must be nonzero" }
+      }
+      let gfx = match move run Effect.result(GfxDevice.create()) {
+        Result<GfxDevice, GfxError>.Success { value } => move value
+        Result<GfxDevice, GfxError>.Failure { error } => { fail mapGfxErr(move error) }
+      }
+      let target = match move run Effect.result(HeadlessTarget.create(&gfx, width, height)) {
+        Result<HeadlessTarget, GfxApiError>.Success { value } => move value
+        Result<HeadlessTarget, GfxApiError>.Failure { error } => {
+          gfx.destroy()
+          drop gfx
+          fail move error
+        }
+      }
+      return move run Engine.buildFromParts(
+        move gfx,
+        RenderTarget.Headless { target: move target },
+        Option<Arc<FontCollection>>.none(),
+      )
+    } else {
+      drop width
+      drop height
+      fail GfxApiError.InvalidFrame { detail: "Engine.headless is native-only; use startDeviceInit on wasm32" }
+    }
+  }
+
+  /// Creates a synchronous headless engine backed by a shared `Arc<FontCollection>` with zero copies.
+  pub effect fn headlessWithFonts(
+    width: u32,
+    height: u32,
+    fonts: Arc<FontCollection>,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    static if Intrinsic.targetArchitecture() != "wasm32" {
+      if width == 0 || height == 0 {
+        drop fonts
+        fail GfxApiError.InvalidFrame { detail: "headlessWithFonts dimensions must be nonzero" }
+      }
+      let gfx = match move run Effect.result(GfxDevice.create()) {
+        Result<GfxDevice, GfxError>.Success { value } => move value
+        Result<GfxDevice, GfxError>.Failure { error } => {
+          drop fonts
+          fail mapGfxErr(move error)
+        }
+      }
+      let target = match move run Effect.result(HeadlessTarget.create(&gfx, width, height)) {
+        Result<HeadlessTarget, GfxApiError>.Success { value } => move value
+        Result<HeadlessTarget, GfxApiError>.Failure { error } => {
+          drop fonts
+          gfx.destroy()
+          drop gfx
+          fail move error
+        }
+      }
+      return move run Engine.buildFromParts(
+        move gfx,
+        RenderTarget.Headless { target: move target },
+        Option<Arc<FontCollection>>.some(move fonts),
+      )
+    } else {
+      drop width
+      drop height
+      drop fonts
+      fail GfxApiError.InvalidFrame { detail: "Engine.headlessWithFonts is native-only; use startDeviceInit on wasm32" }
+    }
+  }
+
+  /// Wraps an already-created `GfxDevice` targeting caller-supplied `TextureView`s (`renderToView`).
+  pub effect fn forExternal(
+    device: GfxDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    return move run Engine.fromReadyExternal(move device, format, width, height)
+  }
+
+  /// Wraps an already-created `GfxDevice` and shared `Arc<FontCollection>` targeting caller views.
+  pub effect fn forExternalWithFonts(
+    device: GfxDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+    fonts: Arc<FontCollection>,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    return move run Engine.fromReadyExternalWithFonts(move device, format, width, height, move fonts)
+  }
+
+  /// Starts non-blocking WebGPU adapter/device initialization (`wasm32` and native).
+  pub effect fn startDeviceInit() -> GfxDeviceInit ! GfxApiError {
+    return match move run Effect.result(GfxDeviceInit.start()) {
+      Result<GfxDeviceInit, GfxError>.Success { value } => move value
+      Result<GfxDeviceInit, GfxError>.Failure { error } => { fail mapGfxErr(move error) }
+    }
+  }
+
+  pub effect fn fromReadyExternal(
+    device: GfxDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let ext = match move run Effect.result(ExternalTarget.create(format, width, height)) {
+      Result<ExternalTarget, GfxApiError>.Success { value } => value
+      Result<ExternalTarget, GfxApiError>.Failure { error } => {
+        device.destroy()
+        drop device
+        fail move error
+      }
+    }
+    return move run Engine.buildFromParts(
+      move device,
+      RenderTarget.External { target: ext },
+      Option<Arc<FontCollection>>.none(),
+    )
+  }
+
+  pub effect fn fromReadyExternalWithFonts(
+    device: GfxDevice,
+    format: u32,
+    width: u32,
+    height: u32,
+    fonts: Arc<FontCollection>,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let ext = match move run Effect.result(ExternalTarget.create(format, width, height)) {
+      Result<ExternalTarget, GfxApiError>.Success { value } => value
+      Result<ExternalTarget, GfxApiError>.Failure { error } => {
+        drop fonts
+        device.destroy()
+        drop device
+        fail move error
+      }
+    }
+    return move run Engine.buildFromParts(
+      move device,
+      RenderTarget.External { target: ext },
+      Option<Arc<FontCollection>>.some(move fonts),
+    )
+  }
+
+  pub effect fn fromReadyWindow(
+    device: GfxDevice,
+    surface: Surface<'static>,
+    format: u32,
+    width: u32,
+    height: u32,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let win = match move run Effect.result(WindowTarget.create(&device, move surface, format, width, height)) {
+      Result<WindowTarget, GfxApiError>.Success { value } => move value
+      Result<WindowTarget, GfxApiError>.Failure { error } => {
+        device.destroy()
+        drop device
+        fail move error
+      }
+    }
+    return move run Engine.buildFromParts(
+      move device,
+      RenderTarget.Window { target: move win },
+      Option<Arc<FontCollection>>.none(),
+    )
+  }
+
+  pub effect fn fromReadyWindowWithFonts(
+    device: GfxDevice,
+    surface: Surface<'static>,
+    format: u32,
+    width: u32,
+    height: u32,
+    fonts: Arc<FontCollection>,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let win = match move run Effect.result(WindowTarget.create(&device, move surface, format, width, height)) {
+      Result<WindowTarget, GfxApiError>.Success { value } => move value
+      Result<WindowTarget, GfxApiError>.Failure { error } => {
+        drop fonts
+        device.destroy()
+        drop device
+        fail move error
+      }
+    }
+    return move run Engine.buildFromParts(
+      move device,
+      RenderTarget.Window { target: move win },
+      Option<Arc<FontCollection>>.some(move fonts),
+    )
+  }
+
+  /// Convenience constructor creating a browser canvas `Surface<'static>` from `selector` and picking its preferred format.
+  pub effect fn fromReadyCanvasSelector(
+    device: GfxDevice,
+    selector: &'static [u8],
+    width: u32,
+    height: u32,
+  ) -> Engine ! GfxApiError ? &mut Allocator {
+    let st = SurfaceTarget.canvasSelector(selector)
+    let surface = match move run Effect.result(Surface.create(&device.instance, &st, b"gfx-canvas")) {
+      Result<Surface<'static>, GpuError>.Success { value } => move value
+      Result<Surface<'static>, GpuError>.Failure { error } => {
+        device.destroy()
+        drop device
+        fail GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move error } }
+      }
+    }
+    let caps = match move run Effect.result(surface.getCapabilities(&device.adapter)) {
+      Result<SurfaceCapabilities, GpuError>.Success { value } => move value
+      Result<SurfaceCapabilities, GpuError>.Failure { error } => {
+        drop surface
+        device.destroy()
+        drop device
+        fail GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move error } }
+      }
+    }
+    let fmts = caps.formats()
+    let fmt = if fmts.length > 0 { fmts[0] } else { sys.WGPUTextureFormat_BGRA8Unorm }
+    drop caps
+    return move run Engine.fromReadyWindow(move device, move surface, fmt, width, height)
+  }
+
+  pub fn isDeviceLost(self: &Self) -> bool {
+    if self.deviceLost {
+      return true
+    }
+    if let Option<EngineInner>.Some { value: core } = &self.inner {
+      return core.gfx.isLost()
+    }
+    return true
+  }
+
+  /// Pumps WebGPU events and latches unexpected device loss cleanly (`true` iff lost).
+  pub fn pollDeviceLost(self: &mut Self) -> bool {
+    if self.deviceLost {
+      return true
+    }
+    let lostNow = match &self.inner {
+      Option<EngineInner>.Some { value: core } => {
+        core.gfx.instance.processEvents()
+        core.gfx.isLost()
+      }
+      Option<EngineInner>.None => {
+        self.deviceLost = true
+        return true
+      }
+    }
+    if lostNow {
+      drop self.latchDeviceLost()
+      return true
+    }
+    return false
+  }
+
+  pub effect fn device(self: &Self) -> &GfxDevice ! GfxApiError {
+    if self.deviceLost {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => &core.gfx
+      Option<EngineInner>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn stats(self: &Self) -> EngineStats ! GfxApiError {
+    if self.deviceLost {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => EngineStats {
+        width: core.target.width(),
+        height: core.target.height(),
+        format: core.target.format(),
+        customMeshCount: core.runtime.liveCustomMeshCount,
+        surfaceCount: core.runtime.liveSurfaceCount,
+        fontEpoch: core.textSlots.fontEpoch() + core.runtime.fontEpoch(),
+        deviceGeneration: core.gfx.generation,
+        reservedInstances: core.scene.phys.reservedCount(),
+      }
+      Option<EngineInner>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub fn fontEpoch(self: &Self) -> u64 {
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => core.textSlots.fontEpoch() + core.runtime.fontEpoch()
+      Option<EngineInner>.None => 0
+    }
+  }
+
+  pub effect fn fontRegistry(self: &Self) -> &FontRegistry ! GfxApiError {
+    if self.deviceLost {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => &core.runtime.fonts
+      Option<EngineInner>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn svgFontDatabase(self: &Self) -> Option<&FontDatabase> ! GfxApiError {
+    if self.deviceLost {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => core.runtime.svgFontDatabase()
+      Option<EngineInner>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn resize(self: &mut Self, width: u32, height: u32) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if width == 0 || height == 0 {
+      fail GfxApiError.InvalidFrame { detail: "resize dimensions must be nonzero" }
+    }
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      if core.target.width() == width && core.target.height() == height {
+        return ()
+      }
+      match move run Effect.result(core.target.resize(&core.gfx, width, height)) {
+        Result<(), GfxApiError>.Success { .. } => {
+          match move run Effect.result(resizeEngineScene(&mut core.scene, &core.gfx, &mut core.resources, width, height)) {
+            Result<(), GfxError | OutOfMemoryError>.Success { .. } => {}
+            Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+              match move error {
+                GfxError ge => { errOpt = Option<GfxApiError>.some(mapGfxErr(move ge)) }
+                OutOfMemoryError _ => { errOpt = Option<GfxApiError>.some(GfxApiError.OutOfMemory) }
+              }
+            }
+          }
+        }
+        Result<(), GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+  }
+
+  /// Blocks until all submitted queue work finishes (sync-native only; fails on `wasm32`).
+  pub effect fn gpuIdle(self: &mut Self) -> () ! GfxApiError {
+    static if Intrinsic.targetArchitecture() != "wasm32" {
+      if self.pollDeviceLost() {
+        fail GfxApiError.DeviceLost { reason: self.lostReason }
+      }
+      let mut errOpt = Option<GfxApiError>.none()
+      if let Option<EngineInner>.Some { value: core } = &self.inner {
+        match move run Effect.result(runtime.onSubmittedWorkDone(&core.gfx.device, &core.gfx.queue)) {
+          Result<(), GpuError | OutOfMemoryError>.Success { .. } => {}
+          Result<(), GpuError | OutOfMemoryError>.Failure { error } => {
+            match move error {
+              GpuError ge => { errOpt = Option<GfxApiError>.some(GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move ge } }) }
+              OutOfMemoryError _ => { errOpt = Option<GfxApiError>.some(GfxApiError.OutOfMemory) }
+            }
+          }
+        }
+      } else {
+        fail GfxApiError.InvalidHandle
+      }
+      if self.pollDeviceLost() {
+        drop errOpt
+        fail GfxApiError.DeviceLost { reason: self.lostReason }
+      }
+      if let Option<GfxApiError>.Some { value: err } = move errOpt {
+        fail move err
+      }
+    } else {
+      fail GfxApiError.InvalidFrame { detail: "Engine.gpuIdle is native-only; use startGpuIdle on wasm32" }
+    }
+  }
+
+  /// Starts non-blocking queue idle notification (`wasm32` and native).
+  pub effect fn startGpuIdle(self: &mut Self) -> StatusRequest ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &self.inner {
+      return match move run Effect.result(runtime.onSubmittedWorkDoneStart(&core.gfx.device, &core.gfx.queue)) {
+        Result<StatusRequest, OutOfMemoryError>.Success { value } => move value
+        Result<StatusRequest, OutOfMemoryError>.Failure { .. } => { fail GfxApiError.OutOfMemory }
+      }
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Reads back the current `HeadlessTarget` framebuffer as packed RGBA8 bytes (sync-native only).
+  pub effect fn readbackRgba(self: &mut Self) -> Bytes ! GfxApiError ? &mut Allocator {
+    static if Intrinsic.targetArchitecture() != "wasm32" {
+      if self.pollDeviceLost() {
+        fail GfxApiError.DeviceLost { reason: self.lostReason }
+      }
+      let mut out = Bytes.make()
+      let mut errOpt = Option<GfxApiError>.none()
+      if let Option<EngineInner>.Some { value: core } = &self.inner {
+        match &core.target {
+          RenderTarget.Headless { target: ht } => {
+            match move run Effect.result(readbackRgba8(&core.gfx, &ht.texture, ht.width, ht.height)) {
+              Result<List<u8>, GfxError | OutOfMemoryError>.Success { value: list } => {
+                match move run Effect.result(Bytes.append(&mut out, list.asSlice())) {
+                  Result<(), OutOfMemoryError>.Success { .. } => {}
+                  Result<(), OutOfMemoryError>.Failure { .. } => {
+                    errOpt = Option<GfxApiError>.some(GfxApiError.OutOfMemory)
+                  }
+                }
+              }
+              Result<List<u8>, GfxError | OutOfMemoryError>.Failure { error } => {
+                match move error {
+                  GfxError ge => { errOpt = Option<GfxApiError>.some(mapGfxErr(move ge)) }
+                  OutOfMemoryError _ => { errOpt = Option<GfxApiError>.some(GfxApiError.OutOfMemory) }
+                }
+              }
+            }
+          }
+          _ => {
+            fail GfxApiError.InvalidFrame { detail: "readbackRgba requires a Headless target" }
+          }
+        }
+      } else {
+        fail GfxApiError.InvalidHandle
+      }
+      if self.pollDeviceLost() {
+        drop errOpt
+        fail GfxApiError.DeviceLost { reason: self.lostReason }
+      }
+      if let Option<GfxApiError>.Some { value: err } = move errOpt {
+        fail move err
+      }
+      return move out
+    } else {
+      fail GfxApiError.InvalidFrame { detail: "readbackRgba is native-only" }
+    }
+  }
+
+  effect fn prepareFrameAndRender(
+    core: &mut EngineInner,
+    frame: &Frame<'_>,
+    targetView: &TextureView,
+    targetW: u32,
+    targetH: u32,
+    surfaceFmt: u32,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if !f32.isFinite(frame.timeSec)
+      || !f32.isFinite(frame.postfx.exposure) || frame.postfx.exposure <= 0.0
+      || !f32.isFinite(frame.postfx.bloomIntensity) || frame.postfx.bloomIntensity < 0.0
+      || !f32.isFinite(frame.postfx.focusDistance) || frame.postfx.focusDistance <= 0.0
+      || !f32.isFinite(frame.postfx.dofBlur) || frame.postfx.dofBlur < 0.0
+      || !vec3Finite(frame.sun.direction)
+      || !f32.isFinite(frame.sun.intensity) || frame.sun.intensity < 0.0
+      || !f32.isFinite(frame.sun.color[0]) || !f32.isFinite(frame.sun.color[1]) || !f32.isFinite(frame.sun.color[2])
+      || !mat4Finite(&frame.prismOrb.model)
+    {
+      fail GfxApiError.InvalidFrame { detail: "frame scalars or sun/orb transforms are invalid" }
+    }
+    let sunLenSq = frame.sun.direction.dot(frame.sun.direction)
+    if sunLenSq <= 1e-10 {
+      fail GfxApiError.InvalidFrame { detail: "sun direction cannot be zero" }
+    }
+    let cam = run canonicalizeCamera(&frame.camera, targetW, targetH)
+    if frame.pointLights.length > MAX_POINT_LIGHTS {
+      fail GfxApiError.InvalidFrame { detail: "pointLights exceeds max of 24" }
+    }
+
+    let mut orbCount: usize = 0
+    let mut li: usize = 0
+    while li < frame.pointLights.length {
+      let pl = frame.pointLights[li]
+      if !vec3Finite(pl.position)
+        || !f32.isFinite(pl.range) || pl.range <= 0.0
+        || !f32.isFinite(pl.color[0]) || !f32.isFinite(pl.color[1]) || !f32.isFinite(pl.color[2])
+        || !f32.isFinite(pl.intensity) || pl.intensity < 0.0
+        || (pl.orbVisible && (!f32.isFinite(pl.orbRadius) || pl.orbRadius <= 0.0))
+      {
+        fail GfxApiError.InvalidFrame { detail: "point light has invalid range, intensity, or color" }
+      }
+      if pl.orbVisible {
+        orbCount = orbCount + 1
+      }
+      li = li + 1
+    }
+
+    let reserved = core.scene.phys.reservedCount()
+    let instBase = if frame.draws.length > reserved { frame.draws.length } else { reserved }
+    match move run Effect.result(
+      core.scene.phys.ensureCapacity(&core.gfx, core.scene.envCubes.asSlice(), instBase + orbCount),
+    ) {
+      Result<(), GfxError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+
+    let mut anyAlphaCutoff = false
+    let mut mi: usize = 0
+    while mi < frame.draws.length {
+      let d = frame.draws[mi]
+      let kind = instanceKind(&core.scene, d.geometry.toU32(), d.textSlot)
+      if kind >= INSTANCE_KINDS {
+        fail GfxApiError.InvalidFrame { detail: "MeshDraw references an unpopulated text slot or invalid geometry" }
+      }
+      if !writeMaterialToSlot(&mut core.scene, mi, &d.model, d.material, &mut anyAlphaCutoff) {
+        fail GfxApiError.InvalidFrame { detail: "MeshDraw transform or material is non-finite" }
+      }
+      core.scene.phys.setInstanceKind(mi, kind)
+      mi = mi + 1
+    }
+
+    let mut lightsArr: [ClusterLight; 24] = [
+      ClusterLight.point(Vec3.zero(), 1.0, [0.0, 0.0, 0.0], 0.0);
+      24
+    ]
+    let mut activeLightCount: usize = 0
+    if frame.postfx.clusteredLights {
+      li = 0
+      while li < frame.pointLights.length {
+        let pl = frame.pointLights[li]
+        lightsArr[activeLightCount] = ClusterLight.point(pl.position, pl.range, pl.color, pl.intensity)
+        activeLightCount = activeLightCount + 1
+        li = li + 1
+      }
+    }
+
+    let mut orbSlot = instBase
+    li = 0
+    while li < frame.pointLights.length {
+      let pl = frame.pointLights[li]
+      if pl.orbVisible {
+        let boost = f32.max(1.5, f32.min(6.0, pl.intensity))
+        let diam = pl.orbRadius * 2.0
+        let mFire: [f32; 16] = [
+          diam, 0.0, 0.0, 0.0,
+          0.0, diam, 0.0, 0.0,
+          0.0, 0.0, diam, 0.0,
+          pl.position.x, pl.position.y, pl.position.z, 1.0,
+        ]
+        core.scene.phys.writeInstanceSlot(
+          orbSlot,
+          &mFire,
+          [pl.color[0] * boost, pl.color[1] * boost, pl.color[2] * boost, 1.0],
+          [0.0, 0.0, 0.0, 0.0],
+          [0.0, 0.45, 0.0, 0.08],
+          [0.0, 0.0, 0.0, 0.5],
+          [0.0, 1.5, 0.0, 1.0],
+          [1.0, 1.0, 1.0, 1.0],
+        )
+        core.scene.phys.setInstanceKind(orbSlot, 0)
+        orbSlot = orbSlot + 1
+      }
+      li = li + 1
+    }
+
+    let timeF64 = f32.toF64(frame.timeSec)
+    run core.runtime.propagateDagAndDirty(timeF64)
+    run core.runtime.refreshOverlayTextures(&core.gfx, &mut core.resources, timeF64)
+    let mut planeDraws = List<SurfacePlaneDraw>.make()
+    run core.runtime.prepareWorldPlanes(&core.gfx, &mut core.resources, timeF64, &mut planeDraws)
+    let mut sparseDraws = List<SparseMeshDrawData>.make()
+    run core.runtime.prepareSparseDraws(&core.gfx, &mut core.resources, timeF64, &mut sparseDraws)
+
+    let invSunLen = 1.0 / f32.sqrt(sunLenSq)
+    let sunDirNorm = frame.sun.direction.scale(invSunLen)
+    let extraCount = if reserved > frame.draws.length {
+      usize.toU32((reserved - frame.draws.length) + orbCount)
+    } else {
+      usize.toU32(orbCount)
+    }
+    let input = FrameRenderInput {
+      moodId: frame.mood.toU32(),
+      timeSec: frame.timeSec,
+      exposure: frame.postfx.exposure,
+      bloomIntensity: frame.postfx.bloomIntensity,
+      focusDist: frame.postfx.focusDistance,
+      dofBlur: frame.postfx.dofBlur,
+      camEye: cam.eye,
+      camTarget: cam.target,
+      camUp: cam.up,
+      camFovY: cam.fovYRad,
+      camNear: cam.near,
+      camFar: cam.far,
+      camAspect: cam.aspect,
+      viewProj: cam.viewProj,
+      invViewProj: cam.invViewProj,
+      sunDirNorm: sunDirNorm,
+      sunCol: frame.sun.color,
+      sunIntensity: frame.sun.intensity,
+      orbModel: frame.prismOrb.model,
+      shadowsOn: frame.postfx.shadows,
+      gtaoOn: frame.postfx.gtao,
+      dofOn: frame.postfx.dof,
+      bloomOn: frame.postfx.bloom,
+      smaaOn: frame.postfx.smaa,
+      agxOn: frame.postfx.agx,
+      orbEnabled: frame.prismOrb.enabled,
+      instanceCount: usize.toU32(frame.draws.length),
+      extraBase: usize.toU32(frame.draws.length),
+      extraCount: extraCount,
+      anyAlphaCutoff: anyAlphaCutoff,
+      width: targetW,
+      height: targetH,
+    }
+    let activeLightsSlice = Slice.view<ClusterLight>(&lightsArr, 0, activeLightCount)
+
+    if core.runtime.hasMode2Root() {
+      let sceneTex = run core.runtime.prepareMode2SceneTexture(
+        &core.gfx,
+        &mut core.resources,
+        targetW,
+        targetH,
+        surfaceFmt,
+      )
+      let sceneRec = match run Effect.result(core.resources.getTexture(&core.gfx, sceneTex)) {
+        Result<&GpuTexture, GfxError>.Success { value } => value
+        Result<&GpuTexture, GfxError>.Failure { error } => { fail mapGfxErr(move error) }
+      }
+      match move run Effect.result(
+        renderFrameFullToTargetView(
+          &core.gfx,
+          &core.resources,
+          &mut core.scene,
+          &sceneRec.view,
+          core.runtime.overlayTextures.asSlice(),
+          planeDraws.asSlice(),
+          sparseDraws.asSlice(),
+          &input,
+          activeLightsSlice,
+        ),
+      ) {
+        Result<(), GfxError | OutOfMemoryError>.Success { .. } => {}
+        Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+          match move error {
+            GfxError ge => { fail mapGfxErr(move ge) }
+            OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+          }
+        }
+      }
+      run core.runtime.renderMode2ToView(
+        &core.gfx,
+        &core.resources,
+        targetView,
+        surfaceFmt,
+        targetW,
+        targetH,
+        timeF64,
+      )
+      return ()
+    }
+
+    match move run Effect.result(
+      renderFrameFullToTargetView(
+        &core.gfx,
+        &core.resources,
+        &mut core.scene,
+        targetView,
+        core.runtime.overlayTextures.asSlice(),
+        planeDraws.asSlice(),
+        sparseDraws.asSlice(),
+        &input,
+        activeLightsSlice,
+      ),
+    ) {
+      Result<(), GfxError | OutOfMemoryError>.Success { .. } => {}
+      Result<(), GfxError | OutOfMemoryError>.Failure { error } => {
+        match move error {
+          GfxError ge => { fail mapGfxErr(move ge) }
+          OutOfMemoryError _ => { fail GfxApiError.OutOfMemory }
+        }
+      }
+    }
+  }
+
+  /// Renders `frame` to the caller-supplied `targetView` (required for `ExternalTarget`).
+  pub effect fn renderToView(
+    self: &mut Self,
+    targetView: &TextureView,
+    frame: &Frame<'_>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      let targetW = core.target.width()
+      let targetH = core.target.height()
+      let surfaceFmt = core.target.format()
+      match move run Effect.result(Engine.prepareFrameAndRender(&mut core, frame, targetView, targetW, targetH, surfaceFmt)) {
+        Result<(), GfxApiError>.Success { .. } => {
+          if let Result<(), GfxError>.Failure { error } = move run Effect.result(core.gfx.checkErrors()) {
+            errOpt = Option<GfxApiError>.some(mapGfxErr(move error))
+          }
+        }
+        Result<(), GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+  }
+
+  /// Renders `frame` to the owned `HeadlessTarget` or presents onto `WindowTarget`.
+  pub effect fn render(
+    self: &mut Self,
+    frame: &Frame<'_>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match &core.target {
+        RenderTarget.External { .. } => {
+          fail GfxApiError.InvalidFrame { detail: "Engine.render requires Headless or Window target; use renderToView for External" }
+        }
+        _ => {}
+      }
+      // Split target borrow out via take/replace passing true dimensions explicitly.
+      let dummyExt = RenderTarget.External { target: ExternalTarget { format: 0, width: 1, height: 1 } }
+      let prevTarget = Intrinsic.replace(core.target, move dummyExt)
+      match move prevTarget {
+        RenderTarget.Headless { target: ht } => {
+          let w = ht.width
+          let h = ht.height
+          let fmt = ht.format
+          let r = move run Effect.result(Engine.prepareFrameAndRender(&mut core, frame, &ht.view, w, h, fmt))
+          core.target = RenderTarget.Headless { target: move ht }
+          match move r {
+            Result<(), GfxApiError>.Success { .. } => {
+              if let Result<(), GfxError>.Failure { error } = move run Effect.result(core.gfx.checkErrors()) {
+                errOpt = Option<GfxApiError>.some(mapGfxErr(move error))
+              }
+            }
+            Result<(), GfxApiError>.Failure { error } => {
+              errOpt = Option<GfxApiError>.some(move error)
+            }
+          }
+        }
+        RenderTarget.Window { target: wt } => {
+          let w = wt.width
+          let h = wt.height
+          let fmt = wt.format
+          match move run Effect.result(wt.surface.getCurrentTexture()) {
+            Result<SurfaceTexture, GpuError>.Success { value: frameTex } => {
+              match move run Effect.result(frameTex.texture.createView(&TextureViewDescriptor.default())) {
+                Result<TextureView, GpuError>.Success { value: surfView } => {
+                  let r = move run Effect.result(Engine.prepareFrameAndRender(&mut core, frame, &surfView, w, h, fmt))
+                  drop surfView
+                  match move r {
+                    Result<(), GfxApiError>.Success { .. } => {
+                      if let Result<(), GpuError>.Failure { error } = move run Effect.result(wt.surface.present()) {
+                        errOpt = Option<GfxApiError>.some(GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move error } })
+                      } else if let Result<(), GfxError>.Failure { error } = move run Effect.result(core.gfx.checkErrors()) {
+                        errOpt = Option<GfxApiError>.some(mapGfxErr(move error))
+                      }
+                    }
+                    Result<(), GfxApiError>.Failure { error } => {
+                      errOpt = Option<GfxApiError>.some(move error)
+                    }
+                  }
+                  drop frameTex
+                }
+                Result<TextureView, GpuError>.Failure { error } => {
+                  drop frameTex
+                  errOpt = Option<GfxApiError>.some(GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move error } })
+                }
+              }
+            }
+            Result<SurfaceTexture, GpuError>.Failure { error } => {
+              errOpt = Option<GfxApiError>.some(GfxApiError.Gpu { inner: GfxError.WebGpu { inner: move error } })
+            }
+          }
+          core.target = RenderTarget.Window { target: move wt }
+        }
+        RenderTarget.External { target: et } => {
+          core.target = RenderTarget.External { target: et }
+          fail GfxApiError.InvalidHandle
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+  }
+
+  pub effect fn instances(self: &mut Self) -> InstanceTable<'_> ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    return match &mut self.inner {
+      Option<EngineInner>.Some { value: core } => InstanceTable {
+        gfx: &core.gfx,
+        scene: &mut core.scene,
+      }
+      Option<EngineInner>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  fn mapTextErr(err: TextSlotError) -> GfxApiError {
+    return match move err {
+      TextSlotError.InvalidSlot => GfxApiError.InvalidHandle
+      TextSlotError.FontNotLoaded => GfxApiError.FontNotLoaded
+      TextSlotError.FontInvalid => GfxApiError.FontInvalid
+      TextSlotError.ExtrudeFailed => GfxApiError.TextExtrudeFailed
+      TextSlotError.OutOfMemory => GfxApiError.OutOfMemory
+      TextSlotError.Gpu { inner } => mapGfxErr(move inner)
+    }
+  }
+
+  pub effect fn loadFont(self: &mut Self, bytes: &[u8]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.textSlots.loadFont(bytes)) {
+        Result<(), TextSlotError>.Success { .. } => {}
+        Result<(), TextSlotError>.Failure { error } => {
+          fail Engine.mapTextErr(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+  }
+
+  pub effect fn setText(
+    self: &mut Self,
+    slot: u32,
+    text: string,
+    opts: TextExtrudeOptions,
+  ) -> TextMeshMetrics ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut metricsOpt = Option<TextMeshMetrics>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(
+        core.textSlots.setText(&core.gfx, &mut core.resources, &mut core.scene, slot, text, opts.weight, opts.depth, opts.bevelSize),
+      ) {
+        Result<TextMeshMetrics, TextSlotError>.Success { value } => {
+          metricsOpt = Option<TextMeshMetrics>.some(value)
+        }
+        Result<TextMeshMetrics, TextSlotError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(Engine.mapTextErr(move error))
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match metricsOpt {
+      Option<TextMeshMetrics>.Some { value } => value
+      Option<TextMeshMetrics>.None => { fail GfxApiError.TextExtrudeFailed }
+    }
+  }
+
+  pub effect fn clearText(self: &mut Self, slot: u32) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(
+        core.textSlots.clearText(&core.gfx, &mut core.resources, &mut core.scene, slot),
+      ) {
+        Result<(), TextSlotError>.Success { .. } => {}
+        Result<(), TextSlotError>.Failure { error } => {
+          fail Engine.mapTextErr(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+  }
+
+  pub effect fn registerFont(self: &mut Self, bytes: &[u8]) -> u32 ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return run core.runtime.registerFont(bytes)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn createUiSurface(self: &mut Self, width: u32, height: u32) -> SurfaceHandle ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return run core.runtime.createUiSurface(width, height)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiApplyWire(self: &mut Self, surface: SurfaceHandle, wire: &[u8]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiApplyWire(surface, wire)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Applies plain-data Loom `Mutation` items to an isolated UI surface handle.
+  pub effect fn uiApplyMutations(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    mutations: List<Mutation>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiApplyMutations(surface, move mutations)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiDispatchInput(self: &mut Self, surface: SurfaceHandle, input: Input) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiDispatchInput(surface, move input)
+      return ()
+    }
+    drop input
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiTakeEvents(self: &mut Self, surface: SurfaceHandle, out: &mut List<Event>) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiTakeEvents(surface, &mut out)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiFocusSurface(self: &mut Self, surface: SurfaceHandle) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiFocusSurface(surface)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Controls whether logical `RootEventKind.Resized` events are queued for UI surface `surface`.
+  pub effect fn setUiSurfaceEmitResizeEvents(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    enabled: bool,
+  ) -> () ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setUiSurfaceEmitResizeEvents(surface, enabled)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Syncs fonts and lays out UI surface `surface` at `timeSec`.
+  pub effect fn uiLayoutSurface(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    timeSec: f64,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiLayoutSurface(surface, timeSec)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Drains pending `RootEvent` records for UI surface `surface` with `ev.root == FIRST_ROOT`.
+  pub effect fn uiTakeRootEvents(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    out: &mut List<RootEvent>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiTakeRootEvents(surface, &mut out)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Captures an immutable per-surface `FrameSnapshot` for UI surface `surface`.
+  pub effect fn uiCollectSnapshot(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    timeSec: f64,
+    appliedSeq: u64,
+  ) -> FrameSnapshot ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return move run core.runtime.uiCollectSnapshot(surface, timeSec, appliedSeq)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  /// Returns the number of unconsumed `RootEvent` records queued on the shared UI tree.
+  pub fn uiRootEventCount(self: &Self) -> usize {
+    return match &self.inner {
+      Option<EngineInner>.Some { value: core } => core.runtime.uiRootEventCount()
+      Option<EngineInner>.None => 0
+    }
+  }
+
+  pub effect fn createSvgSurface(self: &mut Self, markup: &[u8], width: u32, height: u32) -> SurfaceHandle ! GfxApiError ? &mut Allocator {
+    return run self.createSvgSurfaceWithMode(markup, SvgSecurityMode.SecureStatic, width, height)
+  }
+
+  pub effect fn createSvgSurfaceWithMode(
+    self: &mut Self,
+    markup: &[u8],
+    mode: SvgSecurityMode,
+    width: u32,
+    height: u32,
+  ) -> SurfaceHandle ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return run core.runtime.createSvgSurfaceWithMode(markup, mode, width, height)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn registerSvgAsset(self: &mut Self, url: &[u8], mime: &[u8], data: &[u8]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.registerSvgAsset(url, mime, data)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn removeSvgAsset(self: &mut Self, url: &[u8]) -> bool ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return core.runtime.removeSvgAsset(url)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn svgHitTest(self: &mut Self, surface: SurfaceHandle, x: f32, y: f32, timeSec: f64) -> SvgHitResult ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return run core.runtime.svgHitTest(surface, x, y, timeSec)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn surfaceNeedsFrame(self: &mut Self, surface: SurfaceHandle, timeSec: f64) -> bool ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &self.inner {
+      return run core.runtime.surfaceNeedsFrame(surface, timeSec)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn destroySurface(self: &mut Self, surface: SurfaceHandle) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.destroySurface(&core.gfx, &mut core.resources, surface)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn resizeSurface(self: &mut Self, surface: SurfaceHandle, width: u32, height: u32) -> () ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.resizeSurface(surface, width, height)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn setSurfaceScale(self: &mut Self, surface: SurfaceHandle, scale: f32) -> () ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setSurfaceScale(surface, scale)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn setOverlaySurfaces(self: &mut Self, surfaces: &[SurfaceHandle]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setOverlaySurfaces(surfaces)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn connectSurfaces(self: &mut Self, producer: SurfaceHandle, consumer: SurfaceHandle) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.connectSurfaces(producer, consumer)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn disconnectSurfaces(self: &mut Self, producer: SurfaceHandle, consumer: SurfaceHandle) -> () ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.disconnectSurfaces(producer, consumer)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn setWorldPlanes(self: &mut Self, planes: &[WorldPlane]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setWorldPlanes(planes)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn setMode2Root(self: &mut Self, root: Option<SurfaceHandle>, canvasSurfaceId: u32) -> () ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setMode2Root(root, canvasSurfaceId)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn createCustomMesh(
+    self: &mut Self,
+    vertices: &[f32],
+    indices: &[u32],
+  ) -> CustomMeshHandle ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut handleOpt = Option<CustomMeshHandle>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.runtime.createCustomMesh(&core.gfx, &mut core.resources, b"gfx-custom", vertices, indices)) {
+        Result<CustomMeshHandle, GfxApiError>.Success { value } => {
+          handleOpt = Option<CustomMeshHandle>.some(value)
+        }
+        Result<CustomMeshHandle, GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match handleOpt {
+      Option<CustomMeshHandle>.Some { value } => value
+      Option<CustomMeshHandle>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn destroyCustomMesh(self: &mut Self, mesh: CustomMeshHandle) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.destroyCustomMesh(&core.gfx, &mut core.resources, mesh)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn customMeshBounds(self: &mut Self, mesh: CustomMeshHandle) -> Option<Aabb> ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &self.inner {
+      return run core.runtime.customMeshLocalBounds(&core.gfx, &core.resources, mesh)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn setSparseDraws(self: &mut Self, draws: &[SparseDraw]) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.setSparseDraws(draws)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn extrudeShapedText(
+    self: &mut Self,
+    opts: &ShapedTextExtrudeOptions<'_, '_, '_>,
+  ) -> ShapedTextMeshResult ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut resOpt = Option<ShapedTextMeshResult>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.runtime.extrudeShapedText(&core.gfx, &mut core.resources, opts)) {
+        Result<ShapedTextMeshResult, GfxApiError>.Success { value } => {
+          resOpt = Option<ShapedTextMeshResult>.some(value)
+        }
+        Result<ShapedTextMeshResult, GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match resOpt {
+      Option<ShapedTextMeshResult>.Some { value } => value
+      Option<ShapedTextMeshResult>.None => { fail GfxApiError.TextExtrudeFailed }
+    }
+  }
+
+  pub effect fn extrudeUiSurface(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    opts: UiExtrudeOptions,
+  ) -> UiExtrudeResult ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut resOpt = Option<UiExtrudeResult>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.runtime.extrudeUiSurface(&core.gfx, &mut core.resources, surface, opts)) {
+        Result<UiExtrudeResult, GfxApiError>.Success { value } => {
+          resOpt = Option<UiExtrudeResult>.some(value)
+        }
+        Result<UiExtrudeResult, GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match resOpt {
+      Option<UiExtrudeResult>.Some { value } => value
+      Option<UiExtrudeResult>.None => { fail GfxApiError.TextExtrudeFailed }
+    }
+  }
+
+  pub effect fn extrudeSvg(
+    self: &mut Self,
+    markup: &[u8],
+    opts: SvgExtrudeOptions,
+  ) -> SvgExtrudeResult ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut resOpt = Option<SvgExtrudeResult>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.runtime.extrudeSvg(&core.gfx, &mut core.resources, markup, opts)) {
+        Result<SvgExtrudeResult, GfxApiError>.Success { value } => {
+          resOpt = Option<SvgExtrudeResult>.some(move value)
+        }
+        Result<SvgExtrudeResult, GfxApiError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(move error)
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match move resOpt {
+      Option<SvgExtrudeResult>.Some { value } => move value
+      Option<SvgExtrudeResult>.None => { fail GfxApiError.SvgInvalid }
+    }
+  }
+
+  pub effect fn raycastWorldPlanes(
+    self: &mut Self,
+    origin: Vec3,
+    dir: Vec3,
+  ) -> Option<PlaneRaycastHit> ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &self.inner {
+      return run core.runtime.raycastWorldPlanes(origin, dir)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiHitSnapshot(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    timeSec: f64,
+    out: &mut List<UiHitMirrorEntry>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      run core.runtime.uiHitSnapshot(surface, timeSec, &mut out)
+      return ()
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  pub effect fn uiHitTest(
+    self: &mut Self,
+    surface: SurfaceHandle,
+    x: f32,
+    y: f32,
+    timeSec: f64,
+  ) -> Option<u32> ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      return run core.runtime.uiHitTest(surface, x, y, timeSec)
+    }
+    fail GfxApiError.InvalidHandle
+  }
+
+  fn toShaderParams(spec: &ShaderGraphSpec<'_>) -> ShaderGraphParams {
+    return ShaderGraphParams {
+      fresnelPow: spec.fresnelPow,
+      pulseSpeed: spec.pulseSpeed,
+      moodId: spec.mood.toU32(),
+      waveScale: spec.waveScale,
+      rimBoost: spec.rimBoost,
+      coreFloor: spec.coreFloor,
+      metallic: spec.metallic,
+      roughness: spec.roughness,
+      hasCustomColors: spec.hasCustomColors,
+      baseColor: spec.baseColor,
+      rimColor: spec.rimColor,
+      coreColor: spec.coreColor,
+    }
+  }
+
+  fn mapShaderErr(err: ShaderCompileError) -> GfxApiError {
+    return match move err {
+      ShaderCompileError.InvalidSpec => GfxApiError.ShaderParseInvalid
+      ShaderCompileError.OutOfMemory => GfxApiError.OutOfMemory
+      ShaderCompileError.Pipeline { inner } => mapGfxErr(move inner)
+    }
+  }
+
+  pub effect fn updateShaderGraphSync(
+    self: &mut Self,
+    spec: &ShaderGraphSpec<'_>,
+  ) -> () ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let params = Engine.toShaderParams(spec)
+    let wgsl = match move run Effect.result(
+      ShaderCompileState.validateAndBuildWgsl(&params, spec.customWgsl, MAX_CUSTOM_WGSL_BYTES),
+    ) {
+      Result<Bytes, ShaderCompileError>.Success { value } => move value
+      Result<Bytes, ShaderCompileError>.Failure { error } => {
+        fail Engine.mapShaderErr(move error)
+      }
+    }
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.shaderCompile.compileSync(&core.gfx, &mut core.scene, move wgsl)) {
+        Result<(), ShaderCompileError>.Success { .. } => {}
+        Result<(), ShaderCompileError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(Engine.mapShaderErr(move error))
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+  }
+
+  pub effect fn startShaderGraph(
+    self: &mut Self,
+    spec: &ShaderGraphSpec<'_>,
+  ) -> ShaderCompileId ! GfxApiError ? &mut Allocator {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let params = Engine.toShaderParams(spec)
+    let wgsl = match move run Effect.result(
+      ShaderCompileState.validateAndBuildWgsl(&params, spec.customWgsl, MAX_CUSTOM_WGSL_BYTES),
+    ) {
+      Result<Bytes, ShaderCompileError>.Success { value } => move value
+      Result<Bytes, ShaderCompileError>.Failure { error } => {
+        fail Engine.mapShaderErr(move error)
+      }
+    }
+    let mut idOpt = Option<ShaderCompileId>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      match move run Effect.result(core.shaderCompile.start(&core.gfx, &core.scene, move wgsl)) {
+        Result<i32, ShaderCompileError>.Success { value: cid } => {
+          idOpt = Option<ShaderCompileId>.some(ShaderCompileId.fromParts(core.engineId, cid, core.gfx.generation))
+        }
+        Result<i32, ShaderCompileError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(Engine.mapShaderErr(move error))
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match idOpt {
+      Option<ShaderCompileId>.Some { value } => value
+      Option<ShaderCompileId>.None => { fail GfxApiError.InvalidHandle }
+    }
+  }
+
+  pub effect fn pollShaderGraph(
+    self: &mut Self,
+    compileId: ShaderCompileId,
+  ) -> ShaderCompilePoll ! GfxApiError {
+    if self.pollDeviceLost() {
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    let mut pollOpt = Option<ShaderCompilePoll>.none()
+    let mut errOpt = Option<GfxApiError>.none()
+    if let Option<EngineInner>.Some { value: core } = &mut self.inner {
+      if compileId.engineId() != core.engineId || compileId.deviceGeneration() != core.gfx.generation {
+        return ShaderCompilePoll.InactiveOrStale
+      }
+      match move run Effect.result(core.shaderCompile.poll(&core.gfx, &mut core.scene, compileId.compileId())) {
+        Result<ShaderCompilePoll, ShaderCompileError>.Success { value } => {
+          pollOpt = Option<ShaderCompilePoll>.some(move value)
+        }
+        Result<ShaderCompilePoll, ShaderCompileError>.Failure { error } => {
+          errOpt = Option<GfxApiError>.some(Engine.mapShaderErr(move error))
+        }
+      }
+    } else {
+      fail GfxApiError.InvalidHandle
+    }
+    if self.pollDeviceLost() {
+      drop errOpt
+      fail GfxApiError.DeviceLost { reason: self.lostReason }
+    }
+    if let Option<GfxApiError>.Some { value: err } = move errOpt {
+      fail move err
+    }
+    return match move pollOpt {
+      Option<ShaderCompilePoll>.Some { value } => move value
+      Option<ShaderCompilePoll>.None => ShaderCompilePoll.InactiveOrStale
+    }
+  }
+}

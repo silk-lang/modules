@@ -28,6 +28,7 @@ import silk.concurrency.sync { Arc, Mutex }
 import silk.concurrency.thread { Concurrent, Transferable }
 import silk.core.effect { Effect }
 import silk.core.option { Option }
+import silk.core.ownership { Drop }
 import silk.core.reflect { Reflect, TypeId }
 import silk.core.result { Result }
 import silk.core.static_text { StaticText }
@@ -40,7 +41,7 @@ import silk.system.monotonic_clock { MonotonicClock, ReadyWatch }
 import silk.text.string { String }
 import silk.time.mark { Mark }
 import ui_transport.pool { WorkPoolHandle }
-import ui_transport.wake { Waiter, WakeHandle }
+import ui_transport.wake { ExternalPendingCounter, Waiter, WakeHandle, WakeSignal }
 
 /// Standard failure union allowed inside spawned Loom component fibers.
 pub type FiberErr = OutOfMemoryError | TaskIdExhaustedError | Cancelled
@@ -495,6 +496,7 @@ struct PortQueueState<M> {
   closed: bool,
   messages: List<PortEnvelope<M>>,
   wake: WakeHandle,
+  pending: Option<ExternalPendingCounter>,
 }
 
 impl<M: Transferable> Transferable for PortQueueState<M> {}
@@ -514,6 +516,19 @@ impl<M> PortQueue<M> {
       closed: false,
       messages: List<PortEnvelope<M>>.make(),
       wake: move wake,
+      pending: Option<ExternalPendingCounter>.None,
+    }))
+    let shared = runAlloc(Arc<Mutex<PortQueueState<M>>>.make(move mu))
+    return PortQueue<M> { state: move shared }
+  }
+
+  /// Allocates a counted `PortQueue` updating `pending` under the queue mutex.
+  pub fn makeCounted(wake: WakeHandle, pending: ExternalPendingCounter) -> PortQueue<M> {
+    let mu = runAlloc(Mutex<PortQueueState<M>>.make(PortQueueState<M> {
+      closed: false,
+      messages: List<PortEnvelope<M>>.make(),
+      wake: move wake,
+      pending: Option<ExternalPendingCounter>.Some { value: move pending },
     }))
     let shared = runAlloc(Arc<Mutex<PortQueueState<M>>>.make(move mu))
     return PortQueue<M> { state: move shared }
@@ -538,6 +553,9 @@ impl<M> PortQueue<M> {
       runId: runId,
       message: move message,
     }))
+    if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+      counter.add(1)
+    }
     drop guard
     wake.wake()
     return ()
@@ -548,7 +566,13 @@ impl<M> PortQueue<M> {
     let mut guard = self.state.get().lock()
     let st = guard.getMut()
     st.closed = true
+    let droppedCount = usize.toU64(List<PortEnvelope<M>>.length(&st.messages))
     List<PortEnvelope<M>>.clear(&mut st.messages)
+    if droppedCount > 0 {
+      if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+        counter.sub(droppedCount)
+      }
+    }
     drop guard
     return ()
   }
@@ -558,6 +582,12 @@ impl<M> PortQueue<M> {
     let mut guard = self.state.get().lock()
     let st = guard.getMut()
     let out = Intrinsic.replace(st.messages, List<PortEnvelope<M>>.make())
+    let drainedCount = usize.toU64(List<PortEnvelope<M>>.length(&out))
+    if drainedCount > 0 {
+      if let Option<ExternalPendingCounter>.Some { value: counter } = &st.pending {
+        counter.sub(drainedCount)
+      }
+    }
     drop guard
     return move out
   }
@@ -713,6 +743,93 @@ effect fn makeErasedPortDrain<M: 'static>(
   let typedRef: &'static TypedPortDrain<M> = borrowRawStatic<TypedPortDrain<M>>(&boxed)
   let opsRef: &'static any PortDrainOps = typedRef
   return ErasedPortDrain { slot: move boxed, opsRef: opsRef }
+}
+
+/// Lifetime-safe handle owning a cross-thread [`WakeSignal`] that closes on drop.
+pub struct WakeTrigger {
+  signal: WakeSignal,
+}
+
+impl WakeTrigger {
+  /// Wraps `signal` into a scoped `WakeTrigger`.
+  pub fn fromSignal(signal: WakeSignal) -> WakeTrigger {
+    return WakeTrigger { signal: move signal }
+  }
+
+  /// Returns a `Transferable + Concurrent` [`WakeHandle`] firing this trigger.
+  pub fn handle(self: &Self) -> WakeHandle {
+    return WakeHandle.signal(self.signal.clone())
+  }
+
+  /// Permanently closes the trigger so future remote wakeups safely no-op.
+  pub fn close(self: &Self) -> () {
+    self.signal.close()
+    return ()
+  }
+}
+
+impl Drop for WakeTrigger {
+  fn drop(self: &mut Self) -> () {
+    self.signal.close()
+  }
+}
+
+interface WakeDrainOps {
+  fn drainWake(self: &Self, live: bool) -> usize
+  fn isWakeClosed(self: &Self) -> bool
+  fn closeWake(self: &Self) -> ()
+}
+
+struct TypedWakeDrain<M, F> {
+  signal: WakeSignal,
+  inbox: Inbox<M>,
+  key: u64,
+  makeMsg: F,
+}
+
+impl<M, F: fn<'static>(u64) -> M> WakeDrainOps for TypedWakeDrain<M, F> {
+  fn drainWake(self: &Self, live: bool) -> usize {
+    if self.signal.take() {
+      if live {
+        self.inbox.pushPlain((self.makeMsg)(self.key))
+        return 1
+      }
+    }
+    return 0
+  }
+
+  fn isWakeClosed(self: &Self) -> bool {
+    return self.signal.isClosed()
+  }
+
+  fn closeWake(self: &Self) -> () {
+    self.signal.close()
+    return ()
+  }
+}
+
+/// Type-erased wake trigger drain polled on the App thread inside `FiberScheduler`.
+pub struct ErasedWakeDrain {
+  slot: RawSlot,
+  opsRef: &'static any WakeDrainOps,
+}
+
+/// Constructs an [`ErasedWakeDrain`] binding `signal` to `inbox` via `makeMsg(key)`.
+pub fn makeErasedWakeDrain<M: 'static, F: 'static + fn<'static>(u64) -> M>(
+  signal: WakeSignal,
+  inbox: Inbox<M>,
+  key: u64,
+  makeMsg: F,
+) -> ErasedWakeDrain {
+  let boxed = runAlloc(makeRawSlot<TypedWakeDrain<M, F>>(TypedWakeDrain<M, F> {
+    signal: move signal,
+    inbox: move inbox,
+    key: key,
+    makeMsg: move makeMsg,
+  }))
+  let typedRef: &'static TypedWakeDrain<M, F> = borrowRawStatic<TypedWakeDrain<M, F>>(&boxed)
+  let opsRef: &'static any WakeDrainOps = typedRef
+  return ErasedWakeDrain { slot: move boxed, opsRef: opsRef }
 }
 
 /// Lifecycle phase of a named `latest` / `queue` slot for a component instance.
@@ -873,12 +990,15 @@ struct InstanceEntry {
   ownerId: u64,
   live: bool,
   drains: List<ErasedPortDrain>,
+  wakeDrains: List<ErasedWakeDrain>,
 }
 
 /// App-thread scheduler managing `LocalDriver` fibers, keyed slots, `Services`, and external queues.
 pub struct FiberScheduler {
   driver: LocalDriver,
   loopWaiter: Waiter,
+  externalWake: Option<WakeHandle>,
+  externalPending: ExternalPendingCounter,
   pool: PoolCoordinator,
   io: IoCoordinator,
   shell: ShellCoordinator,
@@ -951,6 +1071,8 @@ impl FiberScheduler {
     return FiberScheduler {
       driver: move driver,
       loopWaiter: move waiter,
+      externalWake: Option<WakeHandle>.None,
+      externalPending: run ExternalPendingCounter.make(),
       pool: PoolCoordinator.inline(),
       io: move ioCoord,
       shell: run ShellCoordinator.headless(move wake),
@@ -978,6 +1100,8 @@ impl FiberScheduler {
     return FiberScheduler {
       driver: move driver,
       loopWaiter: move waiter,
+      externalWake: Option<WakeHandle>.None,
+      externalPending: run ExternalPendingCounter.make(),
       pool: PoolCoordinator.inline(),
       io: move ioCoord,
       shell: run ShellCoordinator.headless(move wake),
@@ -1023,6 +1147,8 @@ impl FiberScheduler {
     return FiberScheduler {
       driver: move driver,
       loopWaiter: move waiter,
+      externalWake: Option<WakeHandle>.None,
+      externalPending: run ExternalPendingCounter.make(),
       pool: PoolCoordinator.inline(),
       io: move ioCoord,
       shell: move shell,
@@ -1054,9 +1180,50 @@ impl FiberScheduler {
     return FiberScheduler {
       driver: move driver,
       loopWaiter: move waiter,
+      externalWake: Option<WakeHandle>.None,
+      externalPending: run ExternalPendingCounter.make(),
       pool: move poolCoord,
       io: move ioCoord,
       shell: move shell,
+      registry: move registry,
+      instances: List<InstanceEntry>.make(),
+      slots: List<SlotEntry>.make(),
+      unkeyed: List<ActiveRun>.make(),
+      runOps: run Shared<List<Shared<OpRecord>>>.make(List<Shared<OpRecord>>.make()),
+      warnings: List<String>.make(),
+      slotDirty: false,
+      dirtySlotOwners: List<u64>.make(),
+      nextRunId: run Shared<u64>.make(1),
+    }
+  }
+
+  /// Creates a hosted child scheduler driven through `wake` with optional pooled execution.
+  pub effect fn makeHosted<C: MonotonicClock>(
+    wake: WakeHandle,
+    appPool: Option<WorkPoolHandle>,
+    ioPool: Option<WorkPoolHandle>,
+    clock: &mut C,
+  ) -> FiberScheduler ! OutOfMemoryError ? &mut Allocator {
+    let waiter = run Waiter.make()
+    let driver = run LocalScheduler.start() |> Effect.provideMut<MonotonicClock>(&mut clock.*)
+    let poolCoord = match move appPool {
+      Option<WorkPoolHandle>.Some { value: p } => run PoolCoordinator.pooled(move p, wake.clone())
+      Option<WorkPoolHandle>.None => PoolCoordinator.inline()
+    }
+    let ioCoord = match move ioPool {
+      Option<WorkPoolHandle>.Some { value: p } => run IoCoordinator.pooled(move p, wake.clone())
+      Option<WorkPoolHandle>.None => IoCoordinator.inline()
+    }
+    let shellCoord = run ShellCoordinator.headless(wake.clone())
+    let registry = run Shared<Services>.make(Services.make(ioCoord.handle()))
+    return FiberScheduler {
+      driver: move driver,
+      loopWaiter: move waiter,
+      externalWake: Option<WakeHandle>.Some { value: move wake },
+      externalPending: run ExternalPendingCounter.make(),
+      pool: move poolCoord,
+      io: move ioCoord,
+      shell: move shellCoord,
       registry: move registry,
       instances: List<InstanceEntry>.make(),
       slots: List<SlotEntry>.make(),
@@ -1075,7 +1242,7 @@ impl FiberScheduler {
     appPool: WorkPoolHandle,
     ioPool: WorkPoolHandle,
   ) -> () ! OutOfMemoryError ? &mut Allocator {
-    let wake = self.loopWaiter.handle()
+    let wake = self.wakeHandle()
     self.pool = run PoolCoordinator.pooled(move appPool, wake.clone())
     self.io = run IoCoordinator.pooled(move ioPool, move wake)
     let newIo = self.io.handle()
@@ -1089,9 +1256,22 @@ impl FiberScheduler {
     return ()
   }
 
-  /// Returns a wake handle targeting this scheduler's `Waiter`.
+  /// Returns a wake handle targeting the external host wake signal if present, else `Waiter`.
   pub fn wakeHandle(self: &Self) -> WakeHandle {
+    if let Option<WakeHandle>.Some { value } = &self.externalWake {
+      return value.clone()
+    }
     return self.loopWaiter.handle()
+  }
+
+  /// Returns a cloned handle to the scheduler's external pending atomic counter.
+  pub fn externalPendingCounter(self: &Self) -> ExternalPendingCounter {
+    return self.externalPending.clone()
+  }
+
+  /// Returns `true` when any wake trigger or counted port queue holds undrained external events.
+  pub fn hasExternalPending(self: &Self) -> bool {
+    return self.externalPending.isNonZero()
   }
 
   /// Borrows the scheduler's `Waiter`.
@@ -1226,6 +1406,29 @@ impl FiberScheduler {
       ownerId: ownerId,
       live: true,
       drains: move drains,
+      wakeDrains: List<ErasedWakeDrain>.make(),
+    })
+    return ()
+  }
+
+  /// Registers a cross-thread wake trigger drain owned by `ownerId`.
+  pub effect fn registerWakeDrain(
+    self: &mut Self,
+    ownerId: u64,
+    drain: ErasedWakeDrain,
+  ) -> () ! OutOfMemoryError ? &mut Allocator {
+    if let Option<usize>.Some { value: idx } = findInstanceIndex(self.instances.asSlice(), ownerId) {
+      let entry = &mut self.instances.asMutSlice()[idx]
+      run entry.wakeDrains.append(move drain)
+      return ()
+    }
+    let mut wakeDrains = List<ErasedWakeDrain>.make()
+    run wakeDrains.append(move drain)
+    run self.instances.append(InstanceEntry {
+      ownerId: ownerId,
+      live: true,
+      drains: List<ErasedPortDrain>.make(),
+      wakeDrains: move wakeDrains,
     })
     return ()
   }
@@ -1500,6 +1703,14 @@ impl FiberScheduler {
           drains[d].opsRef.closePort()
           d = d + 1
         }
+        drop drains
+        let wakeDrains = instSlice[instIdx].wakeDrains.asSlice()
+        let mut w: usize = 0
+        while w < wakeDrains.length {
+          wakeDrains[w].opsRef.closeWake()
+          w = w + 1
+        }
+        drop wakeDrains
         drop self.instances.remove(instIdx)
         break
       }
@@ -1580,17 +1791,33 @@ impl FiberScheduler {
     let mut qCount: usize = 0
     let runSnapshot = snapshotRunOps(&self.runOps)
     let runSlice = runSnapshot.asSlice()
-    let instSlice = self.instances.asSlice()
+    let instSlice = self.instances.asMutSlice()
     let mut ii: usize = 0
     while ii < instSlice.length {
-      let drains = instSlice[ii].drains.asSlice()
+      let entry = &mut instSlice[ii]
+      let live = entry.live
+      let drains = entry.drains.asSlice()
       let mut di: usize = 0
       while di < drains.length {
-        qCount = qCount + drains[di].opsRef.drainInstancePorts(instSlice[ii].live, runSlice)
+        qCount = qCount + drains[di].opsRef.drainInstancePorts(live, runSlice)
         di = di + 1
+      }
+      drop drains
+      let mut wi: usize = 0
+      while wi < entry.wakeDrains.length() {
+        let wSlice = entry.wakeDrains.asSlice()
+        qCount = qCount + wSlice[wi].opsRef.drainWake(live)
+        let isClosed = wSlice[wi].opsRef.isWakeClosed()
+        drop wSlice
+        if isClosed {
+          drop entry.wakeDrains.remove(wi)
+        } else {
+          wi = wi + 1
+        }
       }
       ii = ii + 1
     }
+    drop instSlice
     drop runSnapshot
 
     let mut sIdx: usize = 0

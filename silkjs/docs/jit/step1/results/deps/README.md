@@ -40,7 +40,7 @@ against 2.5 at M5b. Two causes:
   backends and needs no new pass or op.
 - **The engine test for the k case was not kept.** In `jit_engine_tests` the optimizer did not
   reliably compile the function under test, so the test could pass without checking anything. The
-  baseline script `t80` covers the same cases, at thresholds 1, 5 and 60 and in both stress modes.
+  baseline script `t104` (first numbered t80) covers the same cases, at thresholds 1, 5 and 60 and in both stress modes.
 
 ## Measurements
 
@@ -73,7 +73,7 @@ No engine file changed, so the interpreter rule does not apply.
 - `ssa_tests`: `describeConstants` and `expectConstants` take `known`, which runs `watches` after
   `fold`. A read across a call with a constant global and a known read now gives one test
   (`tests 1`); it gave `tests 2` before the fix.
-- `tests/baseline/t80.js` (new): a known read, then a store into the class's own prototype by the
+- `tests/baseline/t104.js` (new; first numbered t80, renumbered into the Step 1 range): a known read, then a store into the class's own prototype by the
   keyed form, the site form, an add, an inlined prototype method's store, in a loop, and a call that
   replaces the method or writes a constant global. Each read after must see the new value.
 - `scripts/gen_watches.py` (new; `gen_calls.py` now takes a generator class): programs with known
@@ -87,4 +87,4 @@ No engine file changed, so the interpreter rule does not apply.
   - flavours protos, method, globals, writes x 1500 (seed 73001): 1500 agree.
   - `gen_watches` 1500 programs: 0 failed (18917 register compiles).
   - `gen_calls` 300 programs: 0 failed.
-  - memcheck of `t80` in the dev shell, plain and both stress modes: 0 errors.
+  - memcheck of `t104` (first numbered t80) in the dev shell, plain and both stress modes: 0 errors.

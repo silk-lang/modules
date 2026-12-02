@@ -440,8 +440,8 @@ Checks on this commit:
 ## (b) Register moves, second commit: checks that only test
 
 On the branch after the compile cost commit and lane B's handover 2 (the arms' method values as
-constants), `ffc6a7f` (its shell built at `581a8d5`, the same code), Richards reads 841.4M optimized (219.6 an iteration in function 9, of
-which 16.03 register moves). The last item of (b)'s list was `nonnull.ref` and `check.array`:
+constants), `ffc6a7f` (its shell built at `581a8d5`, the same code), Richards reads 923.0M of optimized code over the run (`code:opt`) and 219.6 instructions an
+iteration in function 9, of which 16.03 register moves. The last item of (b)'s list was `nonnull.ref` and `check.array`:
 each copied its operand's pointer into its result's register when the operand lived on, and
 `nonnull.ref` stored the copy to its own home slot where the operand already had one.
 
@@ -453,12 +453,16 @@ nothing, and ask for no hint.
 
 | | `ffc6a7f` | this commit |
 | --- | ---: | ---: |
-| Richards optimized code (`code:opt`) | 841.4M | 836.9M |
+| Richards optimized code over the run (`code:opt`, breakdown.py) | 923.0M | 917.7M |
+| function 9 over the run (opclass, per iteration x 3,830,889) | 841.4M | 836.9M |
 | function 9, per schedule-loop iteration | 219.6 | 218.5 |
 | of which register moves | 16.03 | 14.95 |
 | `nonnull.ref`, an iteration | 3.78 | 2.64 |
 | `check.array`, an iteration | 2.43 | 1.94 |
 | JIT compiler (the compile cost measure) | 221.1M | 220.5M |
+
+The first version of this table, and the commit message of `dcfcf2a`, gave function 9's total
+(841.4M to 836.9M) the label of `code:opt`; the rows above now give both.
 
 One merged interval can hold a register longer than the two did, but the operand was live over
 the result's whole range already in every case measured: Crypto's `am3` allocation spilled 10 values where it spilled 12 before lane B's
@@ -523,7 +527,8 @@ Measured on the pushed (b), merged with lane B's counted loops (`ddb75bb`):
 
 | | `ddb75bb` | this commit |
 | --- | ---: | ---: |
-| Richards optimized code (`code:opt`) | 838.0M | 820.5M |
+| Richards optimized code over the run (`code:opt`, breakdown.py) | 918.9M | 899.8M |
+| function 9 over the run (opclass, per iteration x 3,830,889) | 838.0M | 820.5M |
 | function 9, per schedule-loop iteration | 218.7 | 214.2 |
 | `to.optref`, an iteration (executions) | 10.33 (3.53) | 4.45 (1.53) |
 | `branch`, an iteration | 17.37 | 18.76 |
@@ -562,6 +567,11 @@ Checks on this commit:
 | regexp | 15,625,587,528 | 15,146,731,364 | -3.06% |
 | splay | 1,810,591,080 | 1,845,139,922 | +1.91% |
 | navier-stokes | 14,052,886,093 | 14,055,868,306 | +0.02% |
+
+Merged with lane C's held mode (`6f8e14a`, which changes engine files), engine and shell rebuilt,
+the light check again: `silk check` clean in the four packages, 154 tests passed, 93 scripts
+agree at the three thresholds and both stress modes, the eight `x20` runs print `done`, and the
+differential on the eight configurations, 500, seeds 9,001 to 9,500, agrees.
 
 ## Handovers
 

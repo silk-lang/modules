@@ -137,3 +137,82 @@ RayTrace, EarleyBoyer or Splay is refused by the verifier now: `--jit-dump` show
 end's refusals (RayTrace 1, EarleyBoyer 3, Splay 1). RayTrace (+2.34%) and EarleyBoyer (+4.57%,
 +0.37% at `ecc51b0`) moved with 5b and F2, not with 4x, and refused compiles do not explain
 them. M0's own RegExp count moved by 2% between this reading and the one above.
+
+## Verification
+
+2 December 2026, an independent reading of 4x at `d241361` (the branch with item 3d merged),
+release shell built from that commit (`~/bin/sjs-v4x`), engine `~/bin/engine-d241361`. No bug
+was found; no source file changed. What was checked:
+
+- **Ranges (`ssa_range`), read line by line.** Every interval is a bound over all executions of
+  its value, with no path refinement, so the order of the walk matters only for what is read
+  before its definition, and that is the whole range (the lists start full and a value is
+  written only at its single definition, which the verifier enforces). Removed and forwarded
+  instructions are skipped, so their values stay full. `shl` by a constant `c = count & 31`
+  (negative counts and 32 and up included) is bounded only when both ends times `2^c` fit, which
+  is then the exact two's complement result; `-1 << 31` is the only negative edge that fits.
+  `sar` rounds toward minus infinity at both ends. `and` with one non-negative operand is
+  `[0, that operand's high]`, `or` and `xor` of two non-negative operands `[0, 2^k - 1]`. The
+  -0 rule (`a < 0` possible with `0` in `b`, or the other way round) is exactly when a zero
+  product can have a negative factor. `k` of `add`, `sub` and `mul` was 0 everywhere before
+  (the translator's `arith` is their only maker, and no pass or template read it); `sameInst`
+  compares `k`, so a proven and an unproven operation are never merged into each other. Passes
+  after the proof (compaction, simplification, branch threading) replace an operand only by a
+  value equal to it where it is read, so the bound still holds. The templates with no exit were
+  read for each operand placement (the result's register holding the right operand, `x - x`,
+  both operands in slots, rax lent for `mul`).
+- **Element read reuse.** The epoch advances on `put.elem`, `put.elem.f64` and everything
+  `changesArrays` names, which is every instruction outside `quiet` (calls, call results,
+  generic instructions) plus field reads that step, `put.field`, `put.var` and `put.scope`. The
+  `quiet` instructions that can meet the program's code (`get.field`, `get.key`, `equals`,
+  `instanceof`, `get.var`) exit instead, and no getter or setter on Array.prototype runs from
+  register code between the reads. Probed with holes (from a literal, from `delete`, from a
+  store past the end) at an index Array.prototype has a getter and setter for, the getter
+  writing the array; an inlined callee that writes the element or truncates the array (`a.length = 0`), a getter in
+  a field read, a global accessor read between the reads (merged across, and correct because
+  `get.var` leaves), sloppy `arguments` (refused before the optimizer: `special_object`).
+- **The store's old Int (`overInt`).** The read and its `unbox.i32` are in the store's block
+  before it, so the store runs only after the unbox proved the element an Int, with the same
+  array value and index value and no element write or `changesArrays` instruction between; a
+  double, a string, an object or an out-of-range index makes the read or the unbox leave first.
+  Typed arrays and arguments objects cannot reach the store: `put.elem` takes a `check.array`
+  result, the same value the read used.
+- **A generator of its own**, `jit/scripts/gen_ranges.py`: integer expressions over masks,
+  shifts by 0, 1, 15, 16, 30, 31, 32, 33, -1, -31 and 63, constants at the edges, warmed on Int
+  operands and then given the edges, doubles and strings; loops whose counters start near the
+  edges; crypto's am3 with widths of 13 to 16 bits, a high shift one off the mask, the result
+  array an alias of the source and elements made negative, 0x7fffffff, doubles, strings or
+  objects part way; element reads twice in a block around stores into the same array or an
+  alias, calls that write it, length writes, push, pop, a getter and setter on
+  Array.prototype met through a hole, a getter in a field read, valueOf run by `==`, typed
+  arrays. The generator catches a mutant build (the -0 rule off and element stores not
+  advancing the epoch): 214 of 300 programs fail, and so does `t103.js`.
+
+| Check | Result |
+| --- | --- |
+| `silk test --timeout 900` in `jit` | 135 passed |
+| `gen_ranges.py`, configurations `opt20,eager,stress3,reconcile,mid` and node, seeds 1000 to 3999 and 10000 to 12999 | 6000 agree with the interpreter and with node |
+| targeted probes (range edges of 18 functions over 19 edge values each way, element reuse around getters, inlined writers, holes and aliases) | agree with node in plain and the four optimizer configurations |
+| `baseline_scripts.py`, release shell, with the new `t103.js` | 82 scripts agree |
+| differential, the eight configurations, 1500, seeds 71001 to 72500 | 1500 agree |
+| flavours `intloop,numloop,elements,intops,conversions`, `plain,opt,opt-eager,opt-stress,opt-reconcile`, 500, seeds 72001 to 72500 | 500 agree |
+
+Added: `jit/tests/baseline/t103.js` (the range edges, with -0 products, and the element reuse
+and store cases above, with am3 over an aliased result array), and the generator. Decision:
+the test goes in as a baseline script rather than a `jit_engine_tests` case, because
+`baseline_scripts.py` runs it at three thresholds and both stress modes, and it needs no Silk
+build to change.
+
+Not checked: the interpreter budget (no engine file changed).
+
+After merging the branch at `8d1d708` (increment R3, the narrow regexp compiler) into the
+verification (`97e2289`), rebuilt (release shell and engine): `silk test` in `jit` 142 passed;
+`baseline_scripts.py` 82 scripts agree; `gen_ranges.py` 1000 programs, seeds 20000 to 20999,
+agree with the interpreter and node in the five configurations; differential, the eight
+configurations, 500, seeds 73001 to 73500: 500 agree.
+
+After merging item 3c (`cf7c4bf`; no engine file changed) into the verification (`142ef07`),
+where item 3c's own `t102.js` kept its name and this verification's test became `t103.js`:
+`silk test` in `jit` 145 passed; `baseline_scripts.py` 83 scripts agree; `gen_ranges.py` 1000
+programs, seeds 30000 to 30999, agree with the interpreter and node; differential, the eight
+configurations, 500, seeds 74001 to 74500: 500 agree.

@@ -215,7 +215,7 @@ def cases() -> dict[str, list[tuple[str, str]]]:
         add("vectors", f"a.movdquLoad({xmm(x)}, {m})", f"movdqu xmm{x}, xmmword ptr {text}")
         add("vectors", f"a.movdquStore({m}, {xmm(x)})", f"movdqu xmmword ptr {text}, xmm{x}")
     for op in VECTOR:
-        for d, s in rotate([[0, 1, 7, 8, 15], [1, 9, 0, 15, 8]], 5):
+        for d, s in rotate([[0, 1, 7, 8, 15], [1, 9, 0, 7, 8]], 5):
             add("vectors", f"a.vector(VectorOp.{op}, {xmm(d)}, {xmm(s)})", f"{op.lower()} xmm{d}, xmm{s}")
     for r, x in rotate([ALL, [0, 1, 7, 8, 9, 15]], 16):
         add("vectors", f"a.pmovmskb({reg(r)}, {xmm(x)})", f"pmovmskb {NAME32[r]}, xmm{x}")

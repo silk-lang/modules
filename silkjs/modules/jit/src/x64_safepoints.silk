@@ -5,10 +5,13 @@
 //!   link) onto CompiledTable.safepoints with the address of the call's call-site record
 //!   (x64_callsites), whose map names what the frame holds without a count, calls, and
 //!   unlinks right after the call, on every way back. It is the only form that may reach
-//!   engine code that drains, collects, frees or runs JavaScript.
+//!   engine code that drains, collects, frees or runs JavaScript: a service, a helper, or a
+//!   baseline stub (a call, `new`, a step), the last made on an inlined body's record when
+//!   the call is the body's (design 7).
 //! - `callLeaf` calls a member of `Leaf`, a helper that never drains, collects, frees an
 //!   Object-family cell or runs JavaScript, so it links nothing; it saves and restores the
-//!   caller-saved registers that hold live values.
+//!   caller-saved registers that hold live values. jitDisplaced and the exit helper
+//!   jitFrameExit (at a step, `callFrameExit`) are the two (design 3.2, H2).
 //!
 //! Stack maps: one u32 entry count, then one u32 per entry, `kind << 30 | (offset &
 //! 0x3fffffff)` with a signed 30-bit offset from the safepoint block (defaults item 5), among
@@ -16,6 +19,7 @@
 //! scan in held mode (js_gc.HeldScan), walks the linked blocks and holds or releases every
 //! cell their maps name.
 import silk.collections.list { List }
+import silk.core.ownership { Copy }
 import silk.mem.allocator { Allocator, OutOfMemoryError }
 import silk.mem.pointer { Pointer }
 import silk.num.i32
@@ -23,7 +27,7 @@ import silk.num.i64
 import silk.num.u32
 import silk.num.u64
 import silk.num.usize
-import asm_x64 { Assembler, Label, Mem, Reg, Width }
+import asm_x64 { Alu, Assembler, Cond, Label, Mem, Reg, Width }
 import silkjs.js_heap { HeapHeader, HeapCell }
 import silkjs.js_value { ValueBits }
 import silkjs.js_core_types { RuntimeState }
@@ -31,6 +35,7 @@ import silkjs.js_gc as gc
 import silkjs.js_baseline as frames
 import x64_frame { Frame, signed }
 import x64_frame
+import x64_frame_exit as leaving
 import x64_callsites { Sites, SITE_OUT }
 import x64_moves { Move, Word }
 import x64_moves
@@ -86,14 +91,39 @@ pub effect fn emitMaps(a: &mut Assembler, maps: &Maps) -> () ! OutOfMemoryError 
 /// What a `callOut` calls. Service: the engine's service on this frame (x64_frame.engineCall)
 /// with `request` in ecx, `base` in r8 and `count` in r9. Helper: CompiledEnv helper `index`
 /// (jit_helpers, D4) with the CompiledEnv in rdi; the caller has put the other arguments in
-/// rsi, rdx, rcx and r8.
-pub union Target { Service { pub request: u64, pub base: u32, pub count: u32 }, Helper { pub index: u32 } }
+/// rsi, rdx, rcx and r8. Stub: the baseline stub at link symbol `symbol` (baseline.STUB_*)
+/// with eax, ecx and edx set to `rax`, `rcx` and `rdx`, and r14 to rsp + `r14` (NONE: as the
+/// caller left it); a call stub answers in ecx (0 returned, x64_frame_exit's HOW_DECLINED or
+/// HOW_CALL_THREW) with the result in rax:rdx, STUB_STEP in rax and the zero flag.
+pub union Target { Service { pub request: u64, pub base: u32, pub count: u32 }, Helper { pub index: u32 },
+  Stub { pub symbol: u32, pub rax: u32, pub rcx: u32, pub rdx: u32, pub r14: u32 } }
+
+/// Where a callOut's call runs and what it does first. `body`: from rsp, the frame pointer
+/// word of the innermost record of the inlined bodies the call is made in (x64_opt_calls
+/// .bodyRecords), which rbp is during the call (NONE: the frame's own rbp); afterwards rbp is
+/// the frame's again and, when the engine completed those records meanwhile
+/// (FRAME_BUILT_INLINED), the engine's current StackFrame goes back to what was around the
+/// outermost one. `reconcile`: the bytecode offset the frame is at for a poll that reconciles
+/// first, linked as the call is (`--jit-reconcile-every-safepoint`; NONE: none); when the poll
+/// threw or turned instruction observation on, the target is not called and ecx says so
+/// (HOW_POLL_THREW, HOW_OBSERVED), as a call stub's answer would. Only for a Stub target.
+/// `outermost`: from rsp, the outermost of those records (with `body`).
+pub struct Around { pub body: u32, pub outermost: u32, pub reconcile: u32 }
+impl Copy for Around {}
+impl Around {
+  /// A call on the frame's own record with nothing first.
+  pub fn plain() -> Around { return Around { body: NONE, outermost: 0, reconcile: NONE } }
+}
+/// Around.body and Around.reconcile when there is none.
+pub const NONE: u32 = 4294967295
 
 /// A safepoint: links the frame with a call-site record that names `map` (and the call's
-/// exit record `exit` when `hasExit`), calls `target`, and unlinks. The caller has stored what
-/// the map names in the home slots and pinned what the frame holds of the string family;
-/// every register a C call does not keep is lost.
-pub effect fn callOut(a: &mut Assembler, fr: &Frame, sites: &mut Sites, target: Target, map: Label, pc: u32, exit: Label, hasExit: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+/// exit record `exit` when `hasExit`), calls `target` as `around` says, and unlinks. The
+/// caller has stored what the map names in the home slots and the outgoing cells and pinned
+/// what the frame holds of the string family; every register a C call does not keep is lost
+/// (a stub keeps rbp, r12 and r13; STUB_STEP also rbx, r14 and r15). The link and unlink
+/// leave the flags alone. Answers the call's site, whose `ret` is bound after the call.
+pub effect fn callOut(a: &mut Assembler, fr: &Frame, sites: &mut Sites, target: Target, map: Label, pc: u32, exit: Label, hasExit: bool, around: Around) -> () ! OutOfMemoryError ? &mut Allocator {
   let p = fr.plan
   let block = p.blockAt()
   let link = p.record + signed(p.f.link)
@@ -104,6 +134,22 @@ pub effect fn callOut(a: &mut Assembler, fr: &Frame, sites: &mut Sites, target: 
   run a.store(Width.W64, Mem.at(Reg.Rbp, link), Reg.R11)
   run a.lea(Width.W64, Reg.R11, Mem.at(Reg.Rbp, block))
   run a.store(Width.W64, Mem.at(Reg.R13, signed(p.f.safepoints)), Reg.R11)
+  let joined = run a.label()
+  let polled = around.reconcile != NONE
+  let threw = run a.label()
+  let observed = run a.label()
+  if polled {
+    run a.storeImm(Width.W64, p.sf(p.f.currentPc), signed(around.reconcile))
+    run a.movImm32(Reg.Rcx, u64.wrappingToU32(frames.SERVICE_POLL))
+    run a.movImm32(Reg.R8, 0)
+    run a.movImm32(Reg.R9, 1)
+    run x64_frame.engineCall(&mut a, &p)
+    run a.test(Width.W32, Reg.Rax, Reg.Rax)
+    run a.jcc(Cond.NotEqual, threw)
+    run a.cmp8MemImm(Mem.at(Reg.R13, signed(p.f.observe)), 0)
+    run a.jcc(Cond.NotEqual, observed)
+  }
+  if around.body != NONE { run a.lea(Width.W64, Reg.Rbp, Mem.at(Reg.Rsp, signed(around.body))) }
   match move target {
     Target.Service { request, base, count } => {
       run a.movImm32(Reg.Rcx, u64.wrappingToU32(request))
@@ -115,11 +161,62 @@ pub effect fn callOut(a: &mut Assembler, fr: &Frame, sites: &mut Sites, target: 
       run a.load(Width.W64, Reg.Rdi, Mem.at(Reg.R12, baseline_env.COMPILED_OFFSET))
       run a.callMem(Mem.at(Reg.Rdi, helpers.helperOffset(index)))
     }
+    Target.Stub { symbol, rax, rcx, rdx, r14 } => {
+      if r14 != NONE { run a.lea(Width.W64, Reg.R14, Mem.at(Reg.Rsp, signed(r14))) }
+      run a.movImm32(Reg.Rax, rax)
+      run a.movImm32(Reg.Rcx, rcx)
+      run a.movImm32(Reg.Rdx, rdx)
+      run a.callSymbol(symbol)
+    }
   }
   a.bind(site.ret)
+  if around.body != NONE {
+    // rbp is the frame's again; records the engine completed are taken off its chain (all
+    // of them: it completes outwards), which goes back to what was around the outermost.
+    let recordBytes = i32.wrappingToU32(0 - p.record)
+    run a.lea(Width.W64, Reg.Rbp, Mem.at(Reg.Rsp, fr.bytes))
+    let bare = run a.label()
+    run a.aluStoreImm(Alu.Cmp, Width.W64, Mem.at(Reg.Rsp, signed(around.body - recordBytes + p.f.state)), u64.wrappingToI32(frames.FRAME_BUILT_INLINED))
+    run a.jcc(Cond.NotEqual, bare)
+    run a.load(Width.W64, Reg.R11, Mem.at(Reg.Rsp, signed(around.outermost + p.f.frame + p.f.previous)))
+    run a.store(Width.W64, Mem.at(Reg.R13, signed(p.f.currentStackFrame)), Reg.R11)
+    a.bind(bare)
+  }
+  if polled {
+    run a.jmp(joined)
+    a.bind(threw)
+    run a.movImm32(Reg.Rcx, leaving.HOW_POLL_THREW)
+    run a.jmp(joined)
+    a.bind(observed)
+    run a.movImm32(Reg.Rcx, leaving.HOW_OBSERVED)
+  }
+  a.bind(joined)
   // Unlinked before anything looks at what the call answered.
   run a.load(Width.W64, Reg.R11, Mem.at(Reg.Rbp, link))
   run a.store(Width.W64, Mem.at(Reg.R13, signed(p.f.safepoints)), Reg.R11)
+}
+
+/// jitFrameExit (x64_frame_exit) around a step, the other call that links nothing (design 3.2,
+/// H2: it writes cells and counts, and never drains, collects or runs JavaScript): HOW_STEP
+/// writes the state of exit record `record` into the frame's cells, each value with a count
+/// of the cells' own, from the home slots and frame words it names (offsets from rsp: the
+/// slots and the dump are rsp); HOW_STEPPED takes the cells' counts back after the step, the
+/// instruction's first value going to rsp + `out` (NONE: nowhere), `shape` its
+/// x64_frame_exit.stepShape. Every caller-saved register is lost.
+pub effect fn callFrameExit(a: &mut Assembler, fr: &Frame, record: Label, how: u32, out: u32, shape: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  let p = fr.plan
+  run a.mov(Width.W64, Reg.Rdi, Reg.R12)
+  run a.lea(Width.W64, Reg.Rsi, p.rec(0))
+  run a.leaLabel(Reg.Rcx, record)
+  run a.movImm32(Reg.R9, how)
+  if how == leaving.HOW_STEPPED {
+    if out == NONE { run a.movImm32(Reg.Rdx, 0) } else { run a.lea(Width.W64, Reg.Rdx, Mem.at(Reg.Rsp, signed(out))) }
+    run a.movImm32(Reg.R8, shape)
+  } else {
+    run a.mov(Width.W64, Reg.Rdx, Reg.Rsp)
+    run a.mov(Width.W64, Reg.R8, Reg.Rsp)
+  }
+  run a.callMem(Mem.at(Reg.R12, baseline_env.helperOffset(baseline_env.FRAME_EXIT)))
 }
 
 /// The helpers a `callLeaf` may call (D4's leaf rows that exist yet).

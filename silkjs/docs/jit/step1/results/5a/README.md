@@ -395,3 +395,12 @@ navier-stokes 0 / 3). G3 against M0's recorded counts: Richards -9.28%, DeltaBlu
 Crypto -44.63%, RayTrace -0.84%, EarleyBoyer +0.37%, RegExp +0.74%, Splay +0.02%,
 NavierStokes +0.00%. The budget is not run again: this verification changes no engine file,
 and the merged engine is the branch's, whose budget F3 and its verification measured.
+
+**After merging F2 and the known-read verification** (`8391445`, rebuilt): `silk check` in the
+four packages pass (`engine` was killed for memory once beside a build and passed alone),
+`silk test` in `jit` 130 passed, `baseline_scripts.py` 61 scripts and `regexp_scripts.py` 7
+agree, seed 96056 passes, differential over the eight configurations, 500 programs, seeds 99001
+to 99500, all agree (register backend 1,074 compiles in `opt`), the eight x20 runs print `done`
+(the register counts above, Crypto 12 / 145 on this run). G3 against M0's recorded counts:
+Richards -9.28%, DeltaBlue -26.35%, Crypto -43.82%, RayTrace -0.83%, EarleyBoyer +0.37%,
+RegExp +0.77%, Splay -0.00%, NavierStokes +0.01%.

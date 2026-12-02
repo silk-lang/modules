@@ -606,6 +606,10 @@ Measured on the pushed `d1d1a9b` (the (d) commit merged with lane C's held mode)
 | JIT compiler (the compile cost measure) | 223.0M | 223.4M |
 | `am3` golden, spills (homes) | 13 (168) | 8 (160) |
 
+Each measure against its own line: the `code:opt` total, 873.3M, is still above the 800M line;
+function 9 per iteration, 207.3, is still above its 187.0 line. Function 9's total over the run
+(794.3M) has no line of its own and is not compared with 800M.
+
 Tests: `x64_ra_tests.exitOnlyTailsStayHome` (a value read before a loop and then only by the
 loop's exits takes no register there: no spills, the exits name its home; it fails with tails
 off) and script [`t111`](../../../../modules/jit/tests/baseline/t111.js) (an object, a string, a

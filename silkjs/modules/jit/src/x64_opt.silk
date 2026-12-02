@@ -17,20 +17,27 @@
 //! poll's or a call's (increment 5b). Increment 4 adds the `am3` op set: the f64 arithmetic
 //! (`const.f64`, `unbox.f64`, `box.f64`, `f64`, `add`/`sub`/`mul`/`div.f64`, `cmp.f64`; in
 //! x64_opt_numbers) and the fast Array's element access (`check.array`, `get.elem`,
-//! `put.elem`; x64_opt_elements).
+//! `put.elem`; x64_opt_elements). Increment 5b adds the calls (x64_opt_calls): `call.arg`,
+//! `call` (a plain or method call or `new`, a hard safepoint; a generic instruction, an
+//! equality or field store that left compiled code before, stepped), `call.result`, calls
+//! and polls inside inlined bodies, and the steps of field reads and stores.
 //!
 //! Frame (contract 1.1, D3): below the baseline frame, from rsp up, the outgoing cells of a
-//! helper call (three ValueBits, when the function calls a helper), the realm's word and the
-//! status word of a soft safepoint's slow path, the CompiledFrames a helper is passed (the
-//! function's own, then one per inline target, when it calls a helper), the save area of a
-//! leaf call made where values live in registers (a store's displaced value), the home
-//! slots (x64_ra), then the area for exits that leave inlined bodies; 16-byte aligned as a
-//! whole. The safepoint block is the record's own (BaselineFrame.site and link).
+//! call or a helper call (the receiver, the callee and the arguments of the widest call;
+//! three ValueBits for a helper), the realm's word and the status word of a safepoint, the
+//! result area of a call or a step (its answer kept while the pins go), the CompiledFrames a
+//! helper is passed (the function's own, then one per inline target, when it calls a helper),
+//! the save area of a leaf call made where values live in registers (a store's displaced
+//! value, an adopted result), the home slots (x64_ra), the area for exits that leave inlined
+//! bodies, then the records of the inlined bodies a call or poll runs on (x64_opt_calls
+//! .bodyRecords); 16-byte aligned as a whole. The safepoint block is the record's own
+//! (BaselineFrame.site and link).
 //!
 //! Every helper call is a soft safepoint on an out-of-line path (design 3.5, D21): the
 //! registers keep their values across it. A guard of an instruction that has one leaves
 //! through a stub that stores the live registers to their home slots first, so its exit
-//! record can name the homes on every way out.
+//! record can name the homes on every way out. A call is a hard safepoint: what lives on past
+//! it is in its home slot and comes back to its register after it (reload).
 //!
 //! Every template reads its operands where x64_ra put them at its position and writes its
 //! result after its last exit; a value stored at its definition (x64_ra) is stored to its home
@@ -47,10 +54,12 @@ import silk.num.u64
 import silk.num.usize
 import silkjs.cli_io as io
 import silkjs.js_baseline as frames
+import silkjs.js_opcode_data as opcodes
 import asm_x64 { Alu, Assembler, Code, Cond, Label, Mem, Reg, Shift, Width, UnboundLabelError }
-import ssa { Function, Inst, Op, Type, NONE, IMM_CATCH, FIELD_STEPS, TARGET_EXACT, edgeCount }
+import ssa { Function, Inst, Op, Type, NONE, IMM_CATCH, TARGET_EXACT, edgeCount }
 import ssa
 import ssa_verify { readsA, readsB }
+import ssa_calls
 import ssa_shapes { Shapes }
 import ssa_translate { FunctionInput }
 import silkjs.js_compiled_objects { FieldLayout }
@@ -68,13 +77,14 @@ import x64_moves { Move, Word, WORD_GPR, WORD_XMM, WORD_STACK, WORD_FRAME, WORD_
 import x64_moves
 import x64_ra { Assignment, Need, SAFEPOINT_NONE, SAFEPOINT_SOFT, HINT_A, HINT_PAYLOAD, SHAPE_CONSTANT, SHAPE_CELL, SHAPE_BOX, SHAPE_UNITS, calleeSaved }
 import x64_ra
-import x64_safepoints { Maps, Target, MAP_REF, MAP_VALUE, MAP_OPTREF, Leaf }
+import x64_safepoints { Maps, Target, Around, MAP_REF, MAP_VALUE, MAP_OPTREF, Leaf }
 import x64_callsites { Sites }
 import x64_safepoints
 import x64_callsites
 import x64_opt_numbers as numbers
 import x64_opt_objects as objects
 import x64_opt_elements as elements
+import x64_opt_calls as callTemplates
 import jit_exit_state as state
 
 /// Options of one lowering.
@@ -92,11 +102,13 @@ pub struct Settings {
 impl Copy for Settings {}
 
 /// The addresses the code jumps to that are not its own, as the compile sees them: the
-/// shared prologue and leave stubs, and the function's baseline code's `moved` and `finish`
-/// tails, entry and construct entry; and `validity`, the offset in the BaselineEnv of the
-/// byte the code tests when it has a code dependency (BaselineEnv.invalidated). Each becomes
-/// a link table symbol.
-pub struct Addresses { pub prologue: usize, pub leave: usize, pub moved: usize, pub finish: usize, pub entry: usize, pub construct: usize, pub validity: usize }
+/// shared prologue and leave stubs, the call stubs (STUB_CALL_KEEP, STUB_CALL_METHOD_KEEP,
+/// STUB_CONSTRUCT) and the step stub (STUB_STEP), and the function's baseline code's `moved`
+/// and `finish` tails, entry, construct entry and step-ended tail; and `validity`, the offset
+/// in the BaselineEnv of the byte the code tests when it has a code dependency
+/// (BaselineEnv.invalidated). Each becomes a link table symbol.
+pub struct Addresses { pub prologue: usize, pub leave: usize, pub call: usize, pub callMethod: usize, pub construct: usize, pub step: usize,
+  pub moved: usize, pub finish: usize, pub entry: usize, pub constructEntry: usize, pub stepEnded: usize, pub validity: usize }
 impl Copy for Addresses {}
 
 /// What the code may name of an inline target, as the compile sees it: its FunctionBytecode
@@ -139,6 +151,10 @@ const OUT_STRESS: u8 = 4
 const OUT_SPILL: u8 = 5
 /// An object template's out-of-line code (x64_opt_objects.out): `inst` is its instruction.
 pub const OUT_OBJECT: u8 = 6
+/// A call template's out-of-line code (x64_opt_calls.out): `inst` is its instruction.
+pub const OUT_CALL: u8 = 7
+/// An element store's slow path (x64_opt_elements.out): `inst` is its instruction.
+const OUT_ELEMENT: u8 = 8
 
 /// Bytes of the outgoing cells of a helper call: two operands and the helper's answer.
 pub const CELLS_BYTES: i32 = 48
@@ -147,35 +163,48 @@ pub const CELLS_BYTES: i32 = 48
 const SAVE_BYTES: i32 = 256
 
 /// Where the frame's areas below the home slots are, in bytes from rsp (the file comment):
-/// the outgoing cells (always at 0), the realm's word, the status word, the CompiledFrames of
-/// a helper call (own, then by inline target), the leaf call save area, the home slots.
-/// `helpers` and `leaf`: whether the function makes helper calls, and leaf calls where values
-/// live in caller-saved registers (a store's displaced value, an adopted answer).
-pub struct Areas { pub helpers: bool, pub leaf: bool, pub realm: i32, pub status: i32, pub ownFrame: i32, pub inlineFrames: i32, pub save: i32, pub homes: u32 }
+/// the outgoing cells (always at 0), the realm's word, the status word, the result area of a
+/// call or a step, the CompiledFrames of a helper call (own, then by inline target), the leaf
+/// call save area, the home slots. `helpers` and `leaf`: whether the function makes helper
+/// calls (or steps), and leaf calls where values live in caller-saved registers (a store's
+/// displaced value, an adopted answer).
+pub struct Areas { pub helpers: bool, pub leaf: bool, pub realm: i32, pub status: i32, pub result: i32, pub ownFrame: i32, pub inlineFrames: i32, pub save: i32, pub homes: u32 }
 impl Copy for Areas {}
 impl Areas {
   /// The areas `function` needs, its instructions asking what `needs` says.
   fn of(function: &Function, needs: &List<Need>) -> Areas {
     let mut helpers = false
     let mut leaf = false
+    let mut calling = false
+    let mut cells: i32 = 0
     let mut i: usize = 0
     while i < function.insts.length() {
-      let op = function.insts.get(i).op
+      let inst = function.insts.get(i)
+      let op = inst.op
       if needs.get(i).safepoint == SAFEPOINT_SOFT && op != Op.Poll { helpers = true }
-      if op == Op.PutField || op == Op.PutElem || op == Op.AtomValue { leaf = true }
+      if op == Op.PutField || op == Op.PutElem || op == Op.AtomValue || op == Op.CallResult { leaf = true }
+      if op == Op.Call {
+        calling = true
+        leaf = true
+        let bytes = u32.wrappingToI32(callTemplates.cellBytes(inst))
+        if bytes > cells { cells = bytes }
+      }
       i = i + 1
     }
     let mut at: i32 = 0
-    if helpers { at = CELLS_BYTES }
+    if helpers && cells < CELLS_BYTES { cells = CELLS_BYTES }
+    at = cells
     let realm = at
     let status = at + 8
     at = at + 16
+    let result = at
+    if calling || helpers { at = at + 16 }
     let ownFrame = at
     let inlineFrames = at + u32.wrappingToI32(INLINE_FRAME_WORDS * 8)
     if helpers { at = inlineFrames + usize.toI32(function.inlineTargets.length()) * u32.wrappingToI32(INLINE_FRAME_WORDS * 8) }
     let mut save: i32 = 0
     if leaf { save = (at + 15) / 16 * 16 at = save + SAVE_BYTES }
-    return Areas { helpers: helpers, leaf: leaf, realm: realm, status: status, ownFrame: ownFrame, inlineFrames: inlineFrames, save: save, homes: i32.wrappingToU32((at + 15) / 16 * 16) }
+    return Areas { helpers: helpers, leaf: leaf, realm: realm, status: status, result: result, ownFrame: ownFrame, inlineFrames: inlineFrames, save: save, homes: i32.wrappingToU32((at + 15) / 16 * 16) }
   }
 }
 
@@ -237,15 +266,24 @@ pub struct Opt {
   leaveAt: i32,
   leaveBytes: u32,
   /// The inline targets' runtime identities.
-  identities: Identities
+  identities: Identities,
+  /// The stubs and tails the calls and steps name (Addresses).
+  addresses: Addresses,
+  /// By instruction: its step entry (x64_frame.stepFor) when the interpreter may step it on
+  /// the frame, else 0. The bytecode offsets of the function's own method calls
+  /// (OP_call_method; an inlined body's carry ssa_calls.METHOD).
+  steps: List<u32>,
+  methods: List<u32>,
+  /// From rsp, the records of the inlined bodies a call or poll runs on (x64_opt_calls).
+  pub bodyAt: u32
 }
 
 /// Lowers `function` (compacted, verified, uncounted), whose field sites `shapes` describes
-/// (ssa_shapes.analyze of this form), for the baseline frame of `plan`; the code's symbols
-/// are `addresses` and, for what it names of its inline targets, `identities`, named through
-/// its link table.
-pub effect fn lowerOptimized(function: &Function, shapes: Shapes, settings: Settings, plan: FramePlan, addresses: Addresses, identities: Identities, out: &mut List<u8>, dump: bool) -> Lowering ! OutOfMemoryError | UnboundLabelError ? &mut Allocator {
-  match supported(&function, &shapes, &settings.layout) {
+/// (ssa_shapes.analyze of this form) and whose bytecode is `code`, for the baseline frame of
+/// `plan`; the code's symbols are `addresses` and, for what it names of its inline targets,
+/// `identities`, named through its link table.
+pub effect fn lowerOptimized(function: &Function, code: &[u8], shapes: Shapes, settings: Settings, plan: FramePlan, addresses: Addresses, identities: Identities, out: &mut List<u8>, dump: bool) -> Lowering ! OutOfMemoryError | UnboundLabelError ? &mut Allocator {
+  match supported(&function, code, &shapes, &settings.layout) {
     Option<&'static [u8]>.Some { value } => { return Lowering.Unsupported { reason: Unsupported { why: value } } }
     Option<&'static [u8]>.None => ()
   }
@@ -273,7 +311,7 @@ pub effect fn lowerOptimized(function: &Function, shapes: Shapes, settings: Sett
     moved: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_MOVED, b: 0, c: 0 }, addresses.moved),
     finish: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_FINISH, b: 0, c: 0 }, addresses.finish),
     baseline: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_ENTRY, b: 0, c: 0 }, addresses.entry),
-    construct: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_CONSTRUCT, b: 0, c: 0 }, addresses.construct) }
+    construct: run bind(&mut table, &mut binding, LinkSymbol { kind: LINK_TAIL, flags: 0, a: TAIL_CONSTRUCT, b: 0, c: 0 }, addresses.constructEntry) }
   // A code dependency (step 1 design 3.7): the code's validity byte, and each binding it
   // took for a constant, for the runtime that places the code to watch (the prototypes its
   // known reads go through are named where they are read, holderDependency).
@@ -301,7 +339,23 @@ pub effect fn lowerOptimized(function: &Function, shapes: Shapes, settings: Sett
     }
     x = x + 1
   }
-  let bytes = plan.below + leaveAt + u32.wrappingToI32((leaveBytes + 15) / 16 * 16)
+  // The records of the inlined bodies a call or poll runs on, after that.
+  let bodyAt = i32.wrappingToU32(leaveAt) + (leaveBytes + 15) / 16 * 16
+  let recordBytes = i32.wrappingToU32(0 - plan.record)
+  let mut depth: u32 = 0
+  let mut steps = List<u32>.make()
+  let mut methods = List<u32>.make()
+  let mut n: usize = 0
+  while n < function.insts.length() {
+    let inst = function.insts.get(n)
+    if (inst.op == Op.Call || inst.op == Op.Poll) && inst.exit != NONE && function.exit(inst.exit).frames > depth { depth = function.exit(inst.exit).frames }
+    let mut entry: u32 = 0
+    if ssa_calls.steppable(inst) { entry = x64_frame.stepFor(&function, inst, code) }
+    run steps.append(entry)
+    if inst.op == Op.Call && inst.frame == 0 && u32.toUsize(inst.pc) < code.length && code[u32.toUsize(inst.pc)] == opcodes.OP_call_method { run methods.append(inst.pc) }
+    n = n + 1
+  }
+  let bytes = plan.below + u32.wrappingToI32((bodyAt + callTemplates.bodyBytes(recordBytes, depth) + 15) / 16 * 16)
   let mut assembler = Assembler.make()
   let fr = run Frame.make(&mut assembler, plan, symbols, bytes, areas.realm, validity)
   let exitLabels = run ExitLabels.make(&mut assembler, function.exits.length())
@@ -311,7 +365,7 @@ pub effect fn lowerOptimized(function: &Function, shapes: Shapes, settings: Sett
     table: move table, binding: move binding, maps: Maps.make(), sites: Sites.make(), current: 0, cursor: 0, outs: List<Out>.make(),
     stressLabels: List<Label>.make(), stressMade: List<bool>.make(), spillLabels: List<Label>.make(), spillMade: List<bool>.make(), owner: List<u32>.make(),
     fused: List<bool>.make(), skipped: List<bool>.make(), skipAt: NONE, skipLabel: skipLabel, knownReads: 0, uses: List<u32>.make(), argv: plan.sf(plan.f.argumentsData),
-    areas: areas, leaveAt: leaveAt, leaveBytes: leaveBytes, identities: move identities }
+    areas: areas, leaveAt: leaveAt, leaveBytes: leaveBytes, identities: move identities, addresses: addresses, steps: move steps, methods: move methods, bodyAt: bodyAt }
   run o.prepare(&function)
   let mut polls = false
   let mut i: usize = 0
@@ -368,10 +422,9 @@ pub effect fn lowerOptimized(function: &Function, shapes: Shapes, settings: Sett
 /// Whether the backend has a template for every instruction of `function` as the translator
 /// made it (the counted form, before the uncounted pipeline; its `retain` and `release` go
 /// there, and what it adds is templated), with `input` its input and `sites` the offsets
-/// earlier code left at. Field sites: any form but one that steps (FIELD_STEPS, increment
-/// 5b). Element accesses: those ssa_repr checks as a fast Array's (x64_opt_elements.covered).
-/// Calls and polls inside inlined bodies wait for 5b too, and so does a helper call
-/// or a variable read inside the body of an inline target that is not exact (its frame
+/// earlier code left at. Element accesses: those ssa_repr checks as a fast Array's
+/// (x64_opt_elements.covered). Calls: those x64_opt_calls.covered makes. A helper call or a
+/// variable read inside the body of an inline target that is not exact waits (its frame
 /// needs the closure, which is then no constant). x64_lower picks the backend by it.
 pub fn covers(function: &Function, input: &FunctionInput, sites: &List<u32>) -> bool {
   let mut i: usize = 0
@@ -379,10 +432,9 @@ pub fn covers(function: &Function, input: &FunctionInput, sites: &List<u32>) -> 
     let inst = function.insts.get(i)
     let op = inst.op
     if !templated(op) && op != Op.Retain && op != Op.Release { return false }
-    if op == Op.GetField && (inst.k & FIELD_STEPS) != 0 { return false }
     if !elements.covered(&function, &sites, inst) { return false }
-    if op == Op.Poll && function.exit(inst.exit).frames != 0 { return false }
-    if inst.frame != 0 && !exactFrame(&function, inst.frame) && objects.needsFrame(&function, &input, &sites, inst) { return false }
+    if !callTemplates.covered(&function, input.code.asSlice(), inst) { return false }
+    if inst.frame != 0 && !exactFrame(&function, inst.frame) && (objects.needsFrame(&function, &input, &sites, inst) || callTemplates.framed(inst)) { return false }
     i = i + 1
   }
   return true
@@ -398,23 +450,22 @@ fn templated(op: Op) -> bool {
   return op == Op.Arg || op == Op.This || op == Op.Imm || op == Op.ConstI32 || op == Op.Unbox || op == Op.BoxI32
     || op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp || op == Op.BitAnd || op == Op.BitOr || op == Op.BitXor
     || op == Op.Shl || op == Op.Sar || op == Op.BitNot || op == Op.NotBool || op == Op.Branch || op == Op.Jump || op == Op.Return
-    || op == Op.Poll || op == Op.CheckDeps || numbers.templatedF64(op) || objects.templated(op) || elements.templated(op)
+    || op == Op.Poll || op == Op.CheckDeps || numbers.templatedF64(op) || objects.templated(op) || elements.templated(op) || callTemplates.templated(op)
 }
 
 /// The first reason `function` (in the uncounted form, its field sites described by
-/// `shapes`) is outside what the templates lower.
-fn supported(function: &Function, shapes: &Shapes, layout: &ValueLayout) -> Option<&'static [u8]> {
+/// `shapes`, its bytecode `code`) is outside what the templates lower.
+fn supported(function: &Function, code: &[u8], shapes: &Shapes, layout: &ValueLayout) -> Option<&'static [u8]> {
   if !function.uncounted { return Option<&'static [u8]>.some(b"a function in the counted form") }
   let mut i: usize = 0
   while i < function.insts.length() {
     let inst = function.insts.get(i)
     let op = inst.op
     if !templated(op) { return Option<&'static [u8]>.some(b"an instruction the register backend has no template for") }
-    if op == Op.GetField && (inst.k & FIELD_STEPS) != 0 { return Option<&'static [u8]>.some(b"a field read that steps") }
+    if !callTemplates.covered(&function, code, inst) { return Option<&'static [u8]>.some(b"a call the register backend does not make") }
     if !elements.supported(&function, inst) { return Option<&'static [u8]>.some(b"an element access no check.array proved a fast Array's") }
     if op == Op.Imm && inst.k >= IMM_CATCH && u32.toU32(i32.wrappingToU32(inst.k - IMM_CATCH)) > state.TAGGED_CONSTANT_MAX { return Option<&'static [u8]>.some(b"a catch offset an exit record cannot hold") }
-    if op == Op.Poll && function.exit(inst.exit).frames != 0 { return Option<&'static [u8]>.some(b"a poll inside an inlined body") }
-    if inst.frame != 0 && !exactFrame(&function, inst.frame) && objects.framed(&shapes, usize.toU32(i), inst) { return Option<&'static [u8]>.some(b"a helper call in the body of an inline target that is not exact") }
+    if inst.frame != 0 && !exactFrame(&function, inst.frame) && (objects.framed(&shapes, usize.toU32(i), inst) || callTemplates.framed(inst)) { return Option<&'static [u8]>.some(b"a helper call in the body of an inline target that is not exact") }
     i = i + 1
   }
   if layout.tagWidth != 1 { return Option<&'static [u8]>.some(b"a tag wider than a byte") }
@@ -449,6 +500,7 @@ pub fn needOf(function: &Function, shapes: &Shapes, index: u32, inst: Inst) -> N
   }
   if objects.templated(op) { return objects.needOf(&function, &shapes, index, inst) }
   if elements.templated(op) { return elements.needOf(inst) }
+  if callTemplates.templated(op) { return callTemplates.needOf(inst) }
   return Need.none()
 }
 
@@ -650,6 +702,7 @@ impl Opt {
     }
     if objects.templated(op) { run objects.instruction(&mut self, &function, inst) return () }
     if elements.templated(op) { run elements.instruction(&mut self, &function, inst) return () }
+    if callTemplates.templated(op) { run callTemplates.instruction(&mut self, &function, inst) return () }
     run numbers.instruction(&mut self, &function, inst)
   }
 
@@ -817,14 +870,18 @@ impl Opt {
     if noTarget != self.places.order.next(self.current) { run self.a.jmp(self.blockLabels.get(u32.toUsize(noTarget))) }
   }
   /// `return v`: the value in rax:rdx with a count of its own when it is a heap reference
-  /// (the frame holds none), then the frame's end.
+  /// (the frame holds none; a call's result returned as it came already has one), then the
+  /// frame's end.
   effect fn ret(self: &mut Self, function: &Function, inst: Inst) -> () ! OutOfMemoryError ? &mut Allocator {
     let value = self.place(&function, inst.a)
     let mut moves = List<Move>.make()
     run moves.append(Move { from: value.w0, to: Word.gpr(Reg.Rax) })
     run moves.append(Move { from: value.w1, to: Word.gpr(Reg.Rdx) })
     run self.parallel(&moves)
-    if value.tag == TAG_UNKNOWN || value.tag < 0 {
+    // A call's result returned as it came keeps the call's count (x64_opt_calls.handedOn).
+    let def = function.value(inst.a).def
+    let handed = def != NONE && callTemplates.handedOn(&self, &function, def)
+    if !handed && (value.tag == TAG_UNKNOWN || value.tag < 0) {
       let skip = run self.a.label()
       if value.tag == TAG_UNKNOWN { run self.heapTest(Reg.Rax, skip) }
       run self.a.aluStoreImm(Alu.Add, Width.W32, Mem.at(Reg.Rdx, 0), 1)
@@ -893,6 +950,8 @@ impl Opt {
     if piece.kind == OUT_UNDO { run numbers.undo(&mut self, &function, function.inst(piece.inst)) return () }
     self.current = piece.block
     if piece.kind == OUT_OBJECT { run objects.out(&mut self, &function, piece) return () }
+    if piece.kind == OUT_CALL { run callTemplates.out(&mut self, &function, piece.what, piece.back) return () }
+    if piece.kind == OUT_ELEMENT { run elements.out(&mut self, &function, piece) return () }
     run self.pollSlow(&function, function.inst(piece.inst), piece.back)
   }
   /// A poll's slow path, a soft safepoint (design 3.5, D21; softCall) to the engine's poll
@@ -911,16 +970,25 @@ impl Opt {
   }
   /// The engine's poll service at instruction `index`, whose live values `across` are in
   /// their home slots (spill), as a soft safepoint (softCall), with the frame at the exit's
-  /// pc; with `--jit-reconcile-every-safepoint` it reconciles. Falls through when the poll
-  /// went on; leaves at the instruction's exit when it threw (the exception pending) or
-  /// turned instruction observation on. The exit's record names the home slots.
-  effect fn pollCall(self: &mut Self, function: &Function, index: u32, across: &List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
+  /// pc; with `--jit-reconcile-every-safepoint` it reconciles. A poll of an inlined body runs
+  /// on the body's record, at the loop's target, as a call the body makes does
+  /// (x64_opt_calls.bodyRecords). Falls through when the poll went on; leaves at the
+  /// instruction's exit when it threw (the exception pending) or turned instruction
+  /// observation on. The exit's record names the home slots.
+  pub effect fn pollCall(self: &mut Self, function: &Function, index: u32, across: &List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
     let p = self.fr.plan
     let inst = function.inst(index)
-    run self.a.storeImm(Width.W64, p.sf(p.f.currentPc), signed(function.exit(inst.exit).pc))
+    let exit = function.exit(inst.exit)
+    run self.a.storeImm(Width.W64, p.sf(p.f.currentPc), signed(exit.pc))
     let mut reconcile: u32 = 0
     if self.settings.reconcile { reconcile = 1 }
-    run self.softCall(&function, index, &across, Target.Service { request: frames.SERVICE_POLL, base: 0, count: reconcile }, 0)
+    let mut around = Around.plain()
+    if inst.op == Op.Poll && exit.frames != 0 {
+      let pos = self.places.order.pos(index)
+      around.body = run callTemplates.bodyRecords(&mut self, &function, exit, function.exitFrame(exit, exit.frames - 1).pc, pos)
+      around.outermost = self.bodyAt
+    }
+    run self.softCall(&function, index, &across, Target.Service { request: frames.SERVICE_POLL, base: 0, count: reconcile }, 0, around)
     // Nonzero: it threw. Then the interpreter takes the frame when the poll turned
     // instruction observation on.
     self.exits.want(inst.exit, LEAVE_WITH)
@@ -975,12 +1043,25 @@ impl Opt {
   /// The call of a soft safepoint at instruction `index`, whose live values `across` are in
   /// their home slots (spill) and whose first `cells` outgoing cells hold what the callee
   /// borrows: a pin (+1) on each live tagged value that may be heap, the frame linked with a
-  /// map that names the homes and those cells, the call, unlinked, its answer (eax) to the
-  /// status word, the unpins (a count that reaches zero goes to jitDisplaced), then the
-  /// caller-saved registers restored. The caller has set the call's arguments in registers
-  /// the pins leave alone (all but r11).
-  pub effect fn softCall(self: &mut Self, function: &Function, index: u32, across: &List<u32>, target: Target, cells: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+  /// map that names the homes and those cells, the call (made as `around` says), unlinked,
+  /// its answer (eax) to the status word, the unpins (a count that reaches zero goes to
+  /// jitDisplaced), then the caller-saved registers restored. The caller has set the call's
+  /// arguments in registers the pins leave alone (all but r11).
+  pub effect fn softCall(self: &mut Self, function: &Function, index: u32, across: &List<u32>, target: Target, cells: u32, around: Around) -> () ! OutOfMemoryError ? &mut Allocator {
     let inst = function.inst(index)
+    run self.pins(&function, &across, true)
+    let map = run self.mapOf(&function, &across, 0, cells * 16)
+    let mut record = self.blockLabels.get(0)
+    let mut pc: u32 = 0
+    if inst.exit != NONE { record = self.exits.records.get(u32.toUsize(inst.exit)) pc = function.exit(inst.exit).pc }
+    run self.callOut(move target, map, pc, record, inst.exit != NONE, around)
+    run self.a.store(Width.W32, Mem.at(Reg.Rsp, self.areas.status), Reg.Rax)
+    run self.pins(&function, &across, false)
+    run self.restore(&function, index, &across)
+  }
+  /// The stack map of a safepoint whose live values `across` are in their home slots and
+  /// whose outgoing cells from `from` up to `to` (bytes from rsp) hold what the callee borrows.
+  pub effect fn mapOf(self: &mut Self, function: &Function, across: &List<u32>, from: u32, to: u32) -> Label ! OutOfMemoryError ? &mut Allocator {
     let block = self.fr.plan.blockAt()
     let mut entries = List<u32>.make()
     let mut k: usize = 0
@@ -995,18 +1076,19 @@ impl Opt {
       else if ty == Type.OptRef { run entries.append(x64_safepoints.entry(MAP_OPTREF, offset)) }
       k = k + 1
     }
-    let mut c: u32 = 0
-    while c < cells { run entries.append(x64_safepoints.entry(MAP_VALUE, u32.wrappingToI32(c * 16) - self.fr.bytes - block)) c = c + 1 }
-    run self.pins(&function, &across, true)
-    let map = run self.maps.intern(&mut self.a, &entries)
-    let mut record = self.blockLabels.get(0)
-    let mut pc: u32 = 0
-    if inst.exit != NONE { record = self.exits.records.get(u32.toUsize(inst.exit)) pc = function.exit(inst.exit).pc }
-    run x64_safepoints.callOut(&mut self.a, &self.fr, &mut self.sites, move target, map, pc, record, inst.exit != NONE)
-    run self.a.store(Width.W32, Mem.at(Reg.Rsp, self.areas.status), Reg.Rax)
-    run self.pins(&function, &across, false)
+    let mut c = from
+    while c < to { run entries.append(x64_safepoints.entry(MAP_VALUE, u32.wrappingToI32(c) - self.fr.bytes - block)) c = c + 16 }
+    return run self.maps.intern(&mut self.a, &entries)
+  }
+  /// x64_safepoints.callOut with this code's frame and call-site records.
+  pub effect fn callOut(self: &mut Self, target: Target, map: Label, pc: u32, record: Label, hasExit: bool, around: Around) -> () ! OutOfMemoryError ? &mut Allocator {
+    run x64_safepoints.callOut(&mut self.a, &self.fr, &mut self.sites, move target, map, pc, record, hasExit, around)
+  }
+  /// After a soft safepoint at instruction `index`: the caller-saved registers of the live
+  /// values `across` come back from their home slots.
+  pub effect fn restore(self: &mut Self, function: &Function, index: u32, across: &List<u32>) -> () ! OutOfMemoryError ? &mut Allocator {
     let at = self.places.order.pos(index)
-    k = 0
+    let mut k: usize = 0
     while k < across.length() {
       let v = across.get(k)
       let home = self.places.homeOf(v)
@@ -1021,6 +1103,60 @@ impl Opt {
       k = k + 1
     }
   }
+  /// After a hard safepoint at instruction `index`: every value that lives on past it and
+  /// has a register in its segment after it (x64_ra) is loaded there from its home slot.
+  pub effect fn reload(self: &mut Self, function: &Function, index: u32) -> () ! OutOfMemoryError ? &mut Allocator {
+    let at = self.places.order.pos(index) + 1
+    let across = run self.places.liveAcross(at)
+    let mut k: usize = 0
+    while k < across.length() {
+      let v = across.get(k)
+      let home = self.places.homeOf(v)
+      let mut part: u8 = 0
+      while part < self.places.unitsOf(v) {
+        let word = self.places.wordAt(v, part, at)
+        let from = Mem.at(Reg.Rsp, u32.wrappingToI32(home + u8.toU32(part) * 8))
+        if word.kind == WORD_GPR { run self.a.load(Width.W64, x64_moves.gprOf(word.reg), from) }
+        else if word.kind == WORD_XMM { run self.a.loadDouble(x64_moves.xmmOf(word.reg), from) }
+        part = part + 1
+      }
+      k = k + 1
+    }
+  }
+  /// Whether `pins` pins anything of `across`: a live tagged value.
+  pub fn anyPinned(self: &Self, function: &Function, across: &List<u32>) -> bool {
+    let mut k: usize = 0
+    while k < across.length() { if function.value(across.get(k)).ty == Type.Value { return true } k = k + 1 }
+    return false
+  }
+  /// Out-of-line code of the call template being lowered (x64_opt_calls.out), entered at
+  /// `label`; it goes on at `back`.
+  pub effect fn laterCall(self: &mut Self, label: Label, back: Label, what: u8) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.outs.append(Out { kind: OUT_CALL, what: what, reg: 0, label: label, back: back, inst: self.cursor, edge: NONE, block: self.current, disp: 0 })
+  }
+  /// The slow path of the element store being lowered (x64_opt_elements.out), entered at
+  /// `label`; it goes on at `back`.
+  pub effect fn laterElement(self: &mut Self, label: Label, back: Label) -> () ! OutOfMemoryError ? &mut Allocator {
+    run self.outs.append(Out { kind: OUT_ELEMENT, what: 0, reg: 0, label: label, back: back, inst: self.cursor, edge: NONE, block: self.current, disp: 0 })
+  }
+  /// Whether the function's own call at bytecode offset `pc` is a method call.
+  pub fn methodAt(self: &Self, pc: u32) -> bool {
+    let mut m: usize = 0
+    while m < self.methods.length() { if self.methods.get(m) == pc { return true } m = m + 1 }
+    return false
+  }
+  /// The step entry of instruction `index` (x64_frame.stepFor), 0 when it has none.
+  pub fn stepAt(self: &Self, index: u32) -> u32 { return self.steps.get(u32.toUsize(index)) }
+  /// The address of baseline stub `stub`, one of those Addresses names.
+  pub fn stubAddress(self: &Self, stub: u32) -> usize {
+    if stub == stubs.STUB_CALL_KEEP { return self.addresses.call }
+    if stub == stubs.STUB_CALL_METHOD_KEEP { return self.addresses.callMethod }
+    if stub == stubs.STUB_CONSTRUCT { return self.addresses.construct }
+    if stub == stubs.STUB_STEP { return self.addresses.step }
+    return Intrinsic.trap("x64_opt: a stub the code does not call")
+  }
+  /// The address of the baseline code's step-ended tail.
+  pub fn stepEndedAddress(self: &Self) -> usize { return self.addresses.stepEnded }
   /// The registers a leaf call at instruction `index` must save (x64_safepoints.callLeaf):
   /// the caller-saved general registers (bit n: register number n) and the double registers
   /// that hold values live across it.
@@ -1145,7 +1281,7 @@ impl Opt {
   /// The pins (`pin`) or unpins of the live tagged values `across` in their home slots: one
   /// count on each that is a heap reference, given back after the call; a count that reaches
   /// zero there goes to jitDisplaced (a leaf call: nothing else is live in a register here).
-  effect fn pins(self: &mut Self, function: &Function, across: &List<u32>, pin: bool) -> () ! OutOfMemoryError ? &mut Allocator {
+  pub effect fn pins(self: &mut Self, function: &Function, across: &List<u32>, pin: bool) -> () ! OutOfMemoryError ? &mut Allocator {
     let mut k: usize = 0
     while k < across.length() {
       let v = across.get(k)

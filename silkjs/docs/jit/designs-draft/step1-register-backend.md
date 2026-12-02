@@ -676,6 +676,55 @@ unchanged by the loop's stores; hoisting the elements pointer needs the same pro
 elements' storage. Neither exists yet; what they would save is reported with the increment
 (`step1/results/4x`).
 
+### 5.8 Counted loops (`jit/src/ssa_counted.silk`, after 4x)
+
+Added 2 December 2026. The bounds and the elements pointer of 5.7, and the overflow tests of
+the induction steps, proved once in front of the loop. Runs on the uncounted form at the end of
+the register backend's pipeline, after `ssa_thread` and before `ssa_slots`
+(`--jit-no-counted` turns it off).
+
+**The loops it takes.** One back edge, and one entry edge from a front block that ends in a
+jump to the header. A guard in front of the loop takes a copy of the exit of the front block's
+last instruction with an exit, when that instruction only tests or computes (a guard, an
+unbox, `add`, `sub` or `mul`): a failing guard then leaves at that instruction's pc, and the
+interpreter runs it again, which changes nothing. Nothing after it in the block has an exit,
+and in the uncounted form what can run code or store has one. The hoist pass's front blocks
+(5.3) are such blocks.
+
+**Induction variables and the counter.** An induction variable is an `i32` header parameter
+that the back edge passes `p + 1` or `p - 1`, from an `add.i32` or `sub.i32` of the loop in a
+block that dominates the back edge's source: it runs once on every turn that goes on. The
+counter is one whose stepped value q' a `cmp` compares with a value defined outside the loop,
+in a block of the loop that dominates the back edge's source and branches into the loop on one
+edge and out on the other. On turn k a variable of step s holds E + s * k. The loop goes on
+after turn k only while q' >= L (step -1) or q' <= U (step +1), so the last turn is
+K = E - L or U - E (`>=` and `<=` against the bound itself, `>` and `<` one less). Breaks only
+end the loop sooner.
+
+**What goes in front.** `guard K >= 0`. Then for each variable, E + s * K and E + s * (K + 1)
+with exits: they prove that every step fits in 32 bits, so the step is marked `I32_PROVEN` and
+loses its exit. For each element access of the loop (a plain `get.elem` or a `put.elem`) whose
+index is a variable and whose array a `check.array` outside the loop made, `check.index` of E
+and of E + s * K: every index the loop uses is below the count the Array has in front of it.
+
+**The storage.** When nothing in the loop can change an Array's storage (no instruction
+`ssa_simplify.changesArrays` names, and every `put.elem` of the loop is proved, so none
+appends), the count and the storage hold on every turn. Each such access then takes the
+`elements` of its Array, made in front of the loop, as its `slots` operand, and tests no index.
+A store through it never takes the helper, so it has no soft safepoint. A read through it does
+not need its Array, and neither does a store of a `box.i32`, `box.bool` or `box.f64`: the
+allocator does not keep the Array alive for them (`x64_ra.readsArray`).
+
+**New operations.** `guard a` (exits unless the bool a), `check.index a, b` (exits unless the
+i32 b is below fast Array a's element count, compared unsigned) and `elements a` (the address
+of a fast Array's element storage, of type `slots`). The verifier takes them in the uncounted
+form only. It takes an `elements` operand only on a plain `get.elem` or a `put.elem` of the
+same `check.array` result. As with `I32_PROVEN`, it cannot check the proof itself.
+
+**Not taken.** The variables are not tied into one: `i`, `j` and `n` all appear in exits, so
+removing two of them would need exits that compute a value. A loop whose test is on the
+parameter rather than its stepped value (a `while` whose test comes first) is left alone.
+
 ## 6. The register backend
 
 New files:

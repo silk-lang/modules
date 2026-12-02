@@ -76,7 +76,7 @@ one-unit release builds, kept on this machine as `~/bin/sjs-laneC-r3d` and `~/bi
 | corpus refusals (`--jit-regexp=1 --jit-stats`) | 1,600 compiled; refused: `unsupported-wide` 1,626 (R5a), R4's opcodes (`set_i32` 516, `set_char_pos` 114, `back_reference` 102, `lookahead` 96, `word_boundary` 84, `negative_lookahead` 30), `literal` 153, `size` 8 (`\p{RGI_Emoji}` under v: bytecode past 64 KiB, a permanent refusal), `table-full` 1 (the corpus holds more programs than the table's 3,072) |
 | differential | 1,500 programs (seeds 1 to 1,500) in `plain`, `observed`, `opt`, `regexp`, `regexp-check`, `regexp-off`, `node`: 0 mismatches, 42 reference-only (node alone differs); 198 programs of the `regexps` flavour (seeds 70001 to 70054, 70101 to 70158, 70201 to 70229, 70301 to 70357) in `plain`, `regexp`, `regexp-check`, `node`: 0 mismatches, 5 reference-only |
 | interpreter budget against `de946cf` | worst Splay +0.37%, as at R1; RegExp +2,175 instructions over R1's engine (below) |
-| G3 against M0 | before merging: every benchmark within 5%, RegExp +0.16%; merged with `f6592b9`: Splay +13.12%, from the branch, not R3; merged with `50baf8c`: every benchmark within 5%, Splay +1.70% (below) |
+| G3 against M0 | before merging: every benchmark within 5%, RegExp +0.16%; merged with `f6592b9`: Splay +13.12%, from the branch, not R3; merged with `d241361`: every benchmark within 5%, Splay +1.79% (below) |
 
 The `regexps` flavour at the default 300 hot iterations takes about 2.7 minutes a program
 (node alone takes 45 seconds on most), so four 100-program chunks running together would have
@@ -161,21 +161,22 @@ which lane B is fixing. R3 lands, since holding it back would
 change nothing in that reading.
 
 Before pushing, the branch had moved to `50baf8c` (register backend items 3a to 3d, the 5b
-verification); merged a third time (one conflict, the shell's `ssa_opt` import, both sides
-kept), R3 passes the type checks of `jit` and `jit/shell`, `silk test` in `jit` (141),
+verification; one conflict, the shell's `ssa_opt` import, both sides kept) and then to
+`d241361` (increment 4x, no conflict). Merged with both, R3 passes the type checks of `jit`
+and `jit/shell`, `silk test` in `jit` (142),
 `baseline_scripts.py` (81 scripts), `regexp_scripts.py` and the corpus in the four
 configurations, and G3 is back within 5% on every benchmark:
 
-| benchmark | M0 (`025179d`) | R3 merged with `50baf8c` | against M0 |
+| benchmark | M0 (`025179d`) | R3 merged with `d241361` | against M0 |
 | --- | ---: | ---: | ---: |
-| richards | 1,763,212,466 | 1,404,057,889 | -20.37% |
-| deltablue | 6,684,639,549 | 4,972,523,534 | -25.61% |
-| crypto | 25,081,521,822 | 14,176,932,422 | -43.48% |
-| raytrace | 21,060,710,464 | 21,544,871,628 | +2.30% |
-| earley-boyer | 19,330,370,898 | 20,221,081,149 | +4.61% |
-| regexp | 15,583,885,735 | 15,291,482,655 | -1.88% |
-| splay | 1,773,529,495 | 1,803,726,849 | +1.70% |
-| navier-stokes | 14,016,975,112 | 14,017,748,833 | +0.01% |
+| richards | 1,763,212,466 | 1,405,284,542 | -20.30% |
+| deltablue | 6,684,639,549 | 4,975,638,536 | -25.57% |
+| crypto | 25,081,521,822 | 13,011,642,679 | -48.12% |
+| raytrace | 21,060,710,464 | 21,549,511,110 | +2.32% |
+| earley-boyer | 19,330,370,898 | 20,221,122,742 | +4.61% |
+| regexp | 15,583,885,735 | 15,291,048,034 | -1.88% |
+| splay | 1,773,529,495 | 1,805,263,545 | +1.79% |
+| navier-stokes | 14,016,975,112 | 14,017,811,956 | +0.01% |
 
 **RegExp with and without R3**: the shell with R1 and R2 but no regexp compiler (`45740b1`)
 runs x20-regexp in 15,697.0M from the same directory; R3's in 15,609.2M (-0.56%). The first

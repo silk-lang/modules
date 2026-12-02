@@ -49,7 +49,7 @@ one-unit release build, kept on this machine as `~/bin/sjs-laneC-r5a`. R5a chang
 | `regexp_scripts.py` | 7 scripts in the four configurations: all agree |
 | `regexp_corpus.py` | 107,060 lines in the four configurations (with `--jit-regexp-check`): all agree, no trap |
 | corpus refusals (`--jit-regexp=1 --jit-stats`, one process) | 3,061 compiled; refused: `wide-unicode` 1,044 (R5b), `literal` 206, `size` 8, `table-full` 11; 809 execs bailed |
-| differential | DIFF |
+| differential | 1,500 programs (seeds 1 to 1,500) in `plain`, `observed`, `opt`, `regexp`, `regexp-check`, `regexp-off`, `node`: 0 mismatches, 43 reference-only; 200 programs of the `regexps` flavour (seeds 70001 to 70200, `--hot 30 --no-minimize`) in `plain`, `regexp`, `regexp-check`, `node`: 0 mismatches, 10 reference-only |
 | interpreter budget | not run: R5a changes no engine path |
 | G3 against M0 | every benchmark within 5%; RegExp -0.74% (below) |
 
@@ -87,6 +87,24 @@ benchmark reaches its threshold on UTF-16 strings (three captures, a lazy `any` 
 class and a run of `char`, 1,918 bytes of code); with it compiled the profile loses 74.1M of
 the interpreter's `literalSearch` and the native code gains about 125M. RegExp stays 0.74%
 below M0; the decision is to land as is and leave that program's search to a measured need.
+
+**On the pushed R4** (`a0b5277`, R4 merged with the branch at `2ea2cee`; no conflict), the shell
+passes the type checks of `jit`, `jit/shell` and `jit/embed-smoke`, `silk test` in `jit` (149),
+`baseline_scripts.py` (84 scripts), `regexp_scripts.py` and the corpus in the four
+configurations, and G3 from the same directory:
+
+| benchmark | M0 (`025179d`) | R5a on `a0b5277` | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,763,212,466 | 1,315,274,064 | -25.40% |
+| deltablue | 6,684,639,549 | 4,983,597,534 | -25.45% |
+| crypto | 25,081,521,822 | 12,803,055,497 | -48.95% |
+| raytrace | 21,060,710,464 | 21,525,472,954 | +2.21% |
+| earley-boyer | 19,330,370,898 | 20,222,553,962 | +4.62% |
+| regexp | 15,583,885,735 | 15,149,486,624 | -2.79% |
+| splay | 1,773,529,495 | 1,808,893,907 | +1.99% |
+| navier-stokes | 14,016,975,112 | 14,017,831,883 | +0.01% |
+
+RegExp is 50.7M above R4 merged (15,098.7M), the same step as before merging.
 
 ## Decisions
 

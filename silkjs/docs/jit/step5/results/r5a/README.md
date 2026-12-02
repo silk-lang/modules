@@ -1,0 +1,102 @@
+# Increment R5a: wide subjects without u or v
+
+2 December 2026, lane C (remote machine), for Julia. Step 5, increment R5a of
+[`../../../designs-draft/step5-regexp.md`](../../../designs-draft/step5-regexp.md) (sections 4.7,
+4.8 and the R5a row of section 10), on top of R4 ([`../r4/README.md`](../r4/README.md)). Shell:
+one-unit release build, kept on this machine as `~/bin/sjs-laneC-r5a`. R5a changes only
+`modules/jit`; the engine is R3's.
+
+## What landed
+
+- **`jit/src/regexp_x64_tables.silk`**: `Step`, what a one-character step matches for a width:
+  its Latin-1 table, and for UTF-16 subjects the units above 255 it matches as sorted, merged
+  ranges (`regexp_exec.stepMatches` and the class ranges of the program), or `bail` for the
+  case-insensitive steps, whose folding beyond Latin-1 stays the interpreter's (design 4.7).
+  `Step.ofWord` is the word characters of a word boundary, `Step.ofSet` a first-unit set (any
+  unit above 255 may start a match).
+- **`jit/src/regexp_x64.silk`**, for `compile(program, true)` on programs without u or v:
+  - 16-bit loads of the subject (`movzx eax, word [r8 + 2 r10]`) in every template that reads
+    a unit; `char` runs compared eight bytes (four units) at a time against immediates;
+  - one test for every one-character step (`testUnit`): the byte table or one or two compares
+    below 256, then above 255 inline compares for up to four ranges or a scan of the step's
+    ranges kept after the code; a bailing step meeting a unit above 255 exits with `RUN_BAIL`
+    (its stack words released first by the `popBail` stub where a template has pushed);
+  - STAR and PLUS scan with the same test (`scanRun`); the search's skips use `pcmpeqw` on
+    eight units a block, the units-above-255 lanes found with `psubusw` against 255, for the
+    first-unit set and the prefix `any`'s skip (`findUnits`, `blockMask`), and a step's test
+    for longer sets (`findStep`);
+  - a step that matches no unit (`char32` without u, whose code point no single unit holds):
+    `jmp fail`, as the interpreter answers;
+  - word boundaries and folded back references through `Step` (a fold above 255 bails).
+  Programs with u or v on wide subjects are refused `wide-unicode` until R5b.
+- **`jit/src/jit_regexp.silk`**: `RegExpHost.bails()`, the `RUN_BAIL` answers so far, which
+  the statistics and the new test read.
+- **Tests**: `regexp_x64_tests.wideProgramsAgree` (every pattern family of R3 and R4 and twelve
+  patterns with members above 255, every flag set but u, on 64 units mixing Latin-1 with units
+  above 255: letters with folds above 255 and without, the separators, spaces above 255, the
+  Kelvin sign and long s; a bail is no difference, and at least one must happen),
+  `jit_engine_tests.regexpWidths` (one program compiled for each width, each at its own
+  threshold) and `regexpBailRefuses` (16 bails refuse the width, and every bailed exec answers
+  as the interpreter does).
+
+## Checks
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 139 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 57 scripts, all agree |
+| `regexp_scripts.py` | 7 scripts in the four configurations: all agree |
+| `regexp_corpus.py` | 107,060 lines in the four configurations (with `--jit-regexp-check`): all agree, no trap |
+| corpus refusals (`--jit-regexp=1 --jit-stats`, one process) | 3,061 compiled; refused: `wide-unicode` 1,044 (R5b), `literal` 206, `size` 8, `table-full` 11; 809 execs bailed |
+| differential | DIFF |
+| interpreter budget | not run: R5a changes no engine path |
+| G3 against M0 | every benchmark within 5%; RegExp -0.74% (below) |
+
+`literal` grows from R4's 153 to 206: whole-literal programs given UTF-16 subjects without u
+are now refused for that width by the same rule (the engine's `literalHint16` search) instead of
+`unsupported-wide`.
+
+## Numbers
+
+**Kernels** (callgrind, whole process, as in R4's note; millions). The kernels' subjects are
+Latin-1 strings, so R5a changes little: the code of each program grows by the wide variant's
+compile where a UTF-16 string reaches it.
+
+| kernel | total R4 | total R5a |
+| --- | ---: | ---: |
+| `regexp-exec-short` | 3,359.9 | 3,368.5 |
+| `regexp-replace-global` | 1,804.8 | 1,810.7 |
+| `regexp-scan-long` | 779.1 | 783.8 |
+
+**G3** (as in R3's and R4's notes, M0 measured here):
+
+| benchmark | M0 (`025179d`) | R5a | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,763,212,466 | 1,636,211,168 | -7.20% |
+| deltablue | 6,684,639,549 | 5,451,454,167 | -18.45% |
+| crypto | 25,081,521,822 | 14,127,516,657 | -43.67% |
+| raytrace | 21,060,710,464 | 20,883,286,945 | -0.84% |
+| earley-boyer | 19,330,370,898 | 19,406,134,987 | +0.39% |
+| regexp | 15,583,885,735 | 15,468,456,027 | -0.74% |
+| splay | 1,773,529,495 | 1,773,823,584 | +0.02% |
+| navier-stokes | 14,016,975,112 | 14,017,572,060 | +0.004% |
+
+All eight print `done`. RegExp is 50.7M (0.33%) above R4's 15,417.8M. One program of the
+benchmark reaches its threshold on UTF-16 strings (three captures, a lazy `any` prefix, a
+class and a run of `char`, 1,918 bytes of code); with it compiled the profile loses 74.1M of
+the interpreter's `literalSearch` and the native code gains about 125M. RegExp stays 0.74%
+below M0; the decision is to land as is and leave that program's search to a measured need.
+
+## Decisions
+
+- **Ranges above 255 are tested in place, not through bitmaps.** Up to four ranges are inline
+  compares; more are a linear scan of the ranges kept after the code. The design's binary
+  search pays only for classes with many ranges above 255, which the kernels and benchmarks do
+  not run; it waits for a measured need.
+- **The case-insensitive steps bail on a unit above 255** (design 4.7): the fold of such a
+  unit needs the case tables the interpreter holds; a bail reruns the exec in the interpreter,
+  and after 16 the engine refuses that width (R1's accounting).
+- **A first-unit set on a wide subject keeps every unit above 255 as a candidate**: the
+  program's set is of Latin-1 units, so the skip stops at any unit above 255 and the program
+  decides there.

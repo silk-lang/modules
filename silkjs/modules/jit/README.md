@@ -64,14 +64,19 @@ All owners of one region must stay on one thread; the bookkeeping is not synchro
 moves, loads and stores of 1, 2, 4 and 8 bytes, `lea`, `push`/`pop`, the eight two-operand
 arithmetic operations with register, constant and memory operands, `test`, `imul`, `not`, `neg`,
 `mul`, `div`, `idiv`, shifts and rotates, `setcc`, `cmovcc`, SSE2 scalar doubles with their
-conversions, and jumps, calls and returns. Operand widths are 32 and 64 bits. It has no AVX, no
-8-bit or 16-bit arithmetic, no string instructions and no atomics.
+conversions, the SSE2 integer operations of the regexp compiler's scans (`movdqu`, `pmovmskb` and
+the `VectorOp` family: `movdqa`, `pcmpeqb`, `pcmpeqw`, `pcmpeqd`, `psubusw`, `por`, `pxor`),
+`bsf` and `bt`, and jumps, calls and returns. Operand widths are 32 and 64 bits. It has no AVX,
+no 8-bit or 16-bit arithmetic, no string instructions and no atomics. `data32`, `data32Delta`
+and `data` put data among the code, addressed with `leaLabel`; that data carries no alignment.
 
-Jumps and calls to a `Label` always use a 32-bit displacement; `finish` fills them in and fails
-on an unbound label. References to anything outside the code (`movSymbol`, `callSymbol`) become
-`Relocation` records naming a symbol number, and `Code.link(base, addresses)` writes the addresses
-in. Until then the bytes do not depend on where they will run or on any process-local pointer, so
-the same `Code` can be linked at another address or stored and linked later.
+Jumps and calls to a `Label` are emitted with a 32-bit displacement. `finish` fills them in,
+gives every `jmp` and `jcc` whose target is within reach its 2-byte form (moving the bytes after
+it, data included), and fails on an unbound label. References to anything outside the code
+(`movSymbol`, `callSymbol`) become `Relocation` records naming a symbol number, and
+`Code.link(base, addresses)` writes the addresses in. Until then the bytes do not depend on where
+they will run or on any process-local pointer, so the same `Code` can be linked at another
+address or stored and linked later.
 
 `argument` and `isCalleeSaved` describe the System V AMD64 C calling convention. Nothing else of
 an ABI is here: no frame layout, no prologue or epilogue helper, no register allocator.

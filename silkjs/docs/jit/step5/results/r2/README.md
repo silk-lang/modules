@@ -51,3 +51,51 @@ tier makes are byte for byte those of `e05b2da` (nothing calls the new methods y
   from the release archive (the installer's GitHub API call is not available here), LLVM
   22.1.8, reference binaries built here: `~/bin/engine-de946cf` (budget reference),
   `~/bin/engine-025179d` and `~/bin/sjs-m0-025179d` (M0, for G3).
+
+## Verification
+
+1 December 2026, a separate worktree (`wt/verify-r2`) at `45740b1` (the branch with R2 merged).
+
+**Read against the design and the encoder.** Design 4.8 asks for `movdquLoad`, `movdqaLoad`,
+`pcmpeqb`, `pcmpeqw`, `pcmpeqd`, `por`, `movdquStore`, `pmovmskb`, `bsf`, `bt`, `btMem`,
+`align(n)` and a bytes method. All are there except `movdqaLoad` and `align`, whose omission the
+decisions above explain correctly: `finish` moves every byte after a shrunk jump, data included
+(the compaction loop copies everything between short references, and `leaLabel` targets go
+through `movedAt` like any label), so no alignment survives. Each encoding was checked by hand
+against the SDM: the mandatory 0x66 or 0xF3 prefix comes before REX in `head`, then 0x0F and the
+opcode; `pmovmskb` puts the general register in the reg field and the XMM register in r/m; `bt`
+puts the offset in the reg field and the tested register or memory in r/m (0F A3 /r); `bsf` is
+0F BC with the destination in reg; memory forms go through the shared `memForm`, so rsp and r12
+bases get their SIB byte, rbp and r13 their displacement, and indexes 8 to 15 set REX.X. The doc
+comments hold: `bt` on a register reduces the offset modulo the width, `btMem` does not and takes
+it signed, `pmovmskb` clears the rest of the destination, `bsf` leaves the destination undefined
+on zero. Nothing overlaps Step 1's forms (no other method emits these opcodes). Every addition
+has a user in R3 to R5a: `pcmpeqd` makes the all-ones of the prologue, `movdqa` copies the block
+for the multi-unit skip, `psubusw` and `pxor` serve R5a's wide skip, `bt` and `btMem` the
+bitmaps of 4.7. `movdqa`, `por` and `pxor` do what `movapd`, `orpd` and `xorpd` do bitwise; they
+are kept as one enum value each, not a second code path, so the skip loop stays in the integer
+domain and pays no bypass delay between `pcmpeqb` and `pmovmskb`.
+
+**Targeted generator** (in the scratchpad, not kept): every register pair for the seven
+`VectorOp` values, `pmovmskb`, and `bsf` and `bt` at both widths; 300 random memory operands
+each (any of the 16 bases, any index but rsp, every scale, displacements 0, 8-bit, the 8 and 32
+bit edges and random 32-bit) for `movdquLoad`, `movdquStore` and `btMem` at both widths; 4,272
+cases a seed, plus 40 random programs of `jmp`, `je`, `leaLabel`, nops and `data` blocks of 1 to
+200 bytes, with labels bound among data blocks after the code, so jumps shrink in front of data
+that `leaLabel` addresses. The expectations are llvm-mc 22.1.8's bytes (`.byte` for the data),
+run as a throwaway Silk test. Seeds 7 to 10: all agree. Seed 8's run also carried one
+deliberately corrupted expectation, which failed, so the harness compares.
+
+**Found and fixed here** (`f336e7c`):
+
+- The `vectors` fixtures paired registers as (0,1), (1,9), (7,0), (8,15), (15,8): none set REX.R
+  without REX.B. The source list now gives (8,7); the group keeps its 167 cases.
+- `jit/README.md`'s encoder section did not list R2's forms, and said label jumps always use a
+  32-bit displacement, untrue since `finish` shrinks them. It now names the SSE2 integer forms,
+  `bsf`, `bt` and the data methods, says data among the code carries no alignment, and says
+  `finish` moves the bytes after a shrunk jump.
+
+**Checks on `f336e7c`:** `encodings.py --check` passes; `asm_x64_tests` 13 passed;
+`asm_x64_fixtures` 18 passed; `silk check` in `jit` passes; `silk test --timeout 900` in `jit`
+128 passed, 0 failed. Nothing new came in from the branch, and the change touches no engine or
+shell file and no compiled code path, so the shell, baseline and differential runs of R2 stand.

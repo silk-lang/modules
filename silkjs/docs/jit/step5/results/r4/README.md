@@ -50,7 +50,7 @@ on this machine as `~/bin/sjs-laneC-r4b`. R4 changes only `modules/jit`; the eng
 | G3 against M0 | every benchmark within 5%; RegExp -1.07% (below) |
 
 The narrow refusals left are the design's and R3's decisions, not opcodes: `size` is design
-section 4.1's permanent refusal (`\p{RGI_Emoji}` and the like under v, bytecode past 64 KiB),
+section 4.1's permanent refusal (`\p{RGI_Emoji}` and the like under v; bytecode past R3's limit of 64 KiB, which R3's note gives the reason for raising from the design's 16 KiB),
 `literal` is R3's (a whole-literal program keeps the engine's batch literal search), and
 `table-full` is the host's table of 4,096 entries filling up in a process that compiles every
 program of the corpus; none is a narrow program the compiler cannot translate.

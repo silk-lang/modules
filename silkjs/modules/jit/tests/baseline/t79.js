@@ -3,7 +3,8 @@
 // of line: objects by identity, an object against null or undefined, booleans, null and
 // undefined, a double against an int32 and text (the helper), loose and strict, as values and
 // as the conditions of branches. Then method reads a shape dispatch answers by the receiver's
-// shape (the closure into the value and into the ref that narrows it), over four shapes.
+// shape (the closure into the value and into the ref that narrows it), over four shapes, and
+// joins of || and && (branch threading).
 function Box(v) { this.v = v; this.w = v & 3; }
 function ints(o, k) {
   var n = 0;
@@ -64,4 +65,21 @@ function E() { this.k = 5; }
 E.prototype.run = function (x) { return x + 100; };
 list[2] = new E();
 out.push(dispatch(list, 200));
+// Joins of || and && whose answer is tested again (ssa_thread takes the branch on the edges
+// that know it), also when the answer is a value used after the join, and when an exit is
+// taken right after a threaded edge.
+function joins(o, k) {
+  var n = 0;
+  if (o.v == 1 || o.w === k) n += 1;
+  if (o.v != k && o.w < 3) n += 2;
+  var t = o.v > 4 || o.w == 0;
+  if (t) n += 4;
+  var u = (o.v & 1) == 0 && t;
+  n += u ? 8 : 0;
+  return n + (t ? 16 : 32) + (u === true ? 64 : 0);
+}
+var js = 0;
+for (var r = 0; r < 400; r++) js = (js * 7 + joins(new Box(r % 9), r % 4)) & 0xfffffff;
+out.push(js);
+out.push(joins({ v: "1", w: 2 }, 2), joins({ v: 1.5, w: null }, 0), joins({ v: 6, w: undefined }, 1));
 print(out.join("\n"));

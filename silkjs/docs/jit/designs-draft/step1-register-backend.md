@@ -383,6 +383,29 @@ call would use the stale constant. Three rules:
 3. *A failing test exits* through the copied exit (`HOW_DEOPT`): the baseline code runs the
    instruction again and reads the binding as it is.
 
+**Watched prototypes (F2, added with increment F2).** A known method read (`TARGET_KNOWN`)
+takes the target's closure by the receiver's shape while every prototype it reads through is
+watched (`js_compiled_inline.knownMethod`). The slot backend tests each watch at each read
+(`movabs; test [holder + roles], watched; je`). The register backend tests none: each such
+prototype is a dependency of the code, named where the read is lowered (`LINK_HOLDER`: a, the
+inline target; b, the object's number among its watched objects; the value is the object,
+which no relocation reads). After placing the code, `jit_runtime` checks that each one is
+still watched (nothing ran since the compile watched them; a compile that finds one not
+watched is refused) and records (object, byte, function) in the same dependency table. A
+watch ends where the engine clears the bit, `ObjectData.unwatch` (every change to a slot of the
+object, to its shape's records or to its prototype goes through it), which now calls
+`watchEnded` with the object's cell (`HeapCell.ofPayload`; `fieldLayout` checks that offset at
+setup) and the runtime its shape names. A watched prototype is kept alive until its runtime
+goes, and `destroyRuntime` drops the hook before anything dies, so the hook never sees a freed
+object or a gone embedder. The interpreter pays a branch it already had: the call sits on the
+path where the watched bit was set. Running code stops relying on the watches by the rules
+above: `ssa_consts.watches` runs after `covers` chose the register backend and marks every
+cached read whose result a callee test of its frame compares with a known target of its own
+pc (`Function.watches`); `placements` treats each as it treats a folded read (a `check.deps`
+after anything that can run JavaScript, before the read, with a copy of the read's exit). The
+code then has a validity byte and its entry tests it. A known method needs a validity byte: a
+compile made when none is left marks no target known (`candidates`), for either backend.
+
 `check.deps` is never hoisted or merged with another (it reads no operand, and neither
 `ssa_opt_hoist` nor the common-values merge takes an instruction without a result); folded
 constants are `const.i32` boxed, which the existing folds turn into the operands of what read them

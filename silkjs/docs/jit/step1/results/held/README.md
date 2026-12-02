@@ -100,3 +100,11 @@ now spends in `constructPlanned` and the queue (-417M and -997M).
 - **`jitFrameExit`'s releases do not force polls.** After an exit the interpreter runs; the next
   poll of optimized code reconciles a full or overflowed stack (`reconcileDeferred`), and
   `jitRelease` and `gc.displaced` trigger far more often.
+
+## After merging the branch
+
+Merged with the branch at `dc98bda` (counted loops, lane A's compile cost, the R5b
+verification; no conflict, no engine file changed): `silk test` in `jit` 153 passed,
+`baseline_scripts.py` 91 scripts, `regexp_scripts.py` and the corpus agree, and G3 against M0:
+richards -28.13%, deltablue -25.96%, crypto -51.23%, raytrace -0.23%, earley-boyer +0.68%,
+regexp -3.63%, splay +0.11%, navier-stokes +0.01%.

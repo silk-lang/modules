@@ -212,6 +212,137 @@ verification):
 Splay is back within the line: the F2 verification's fix (`501424b`) compiles the functions
 that were refused before.
 
+## (c) Slots pointers kept in registers
+
+A keyed `get.field` or `put.field` loaded its object's slot list (`mov reg, [obj + 0x18]`) every
+time, even when the access before it had just loaded the same list. In function 9 on the branch
+head after (d) (`50baf8c`) that was 22.5 loads at offset 0x18 an iteration, of which about 3 are
+reads of a slot's payload at that offset and 19.4 loads of a slot list; 16.3 field accesses an
+iteration follow an access to the same object in the same block with no call between, the upper
+bound of what keeping the list could save.
+
+**What changed.** A new operation `slots a` (`Op.Slots`, of a new type `slots`) gives the list of
+the ref `a` an SSA value, and every keyed field access of the uncounted form reads its slot
+through one, named in a new instruction field `Inst.slots`. New pass `ssa_slots.silk`, last in
+`pipelineUncounted`, places them: walking the blocks in order, a keyed access reuses the `slots`
+value of an earlier access whose object has the same root (`ssa.objectRoot`, through `to.ref`,
+`to.optref`, `nonnull.ref`, `check.array` and the boxes), and gets its own, placed right before
+it, otherwise. Every instruction between the two must be one that cannot move any slot list:
+arithmetic, constants, boxes and narrowings, tag, shape, callee and dependency guards,
+`inline.frame`, an owned variable cell's read, and field accesses that have no helper (keyed, a
+site's recorded shapes that never left, a known method's read). Anything else ends all the lists
+held, for every object at once, so two values that may be one object need no care: calls, polls,
+`equals` (its helper is on the general path), element accesses, a store that may add a property,
+a read that may take its helper. A block starts with the lists that every block it is entered
+from leaves held, the same value from each; a loop header starts with none. At most four lists
+are held at a time. The templates take the operand for granted: `get.field` and `put.field` in
+their keyed form read the slot through the list's register (or its spill slot) and trap if the
+operand is missing, or present on another form. With `--jit-no-slots` (PASS_SLOTS) each keyed
+access gets its own `slots` right before it.
+
+Decisions:
+
+- **A field of its own, not `b` or `k`.** `get.field` leaves `b` free, but `put.field` uses `a`
+  and `b`, and its `k` is the counted form's flag, while every pass reads operands by the
+  operation (`readsA`, `readsB`, `readsK`). A named field keeps each reader explicit and the
+  counted form untouched (the verifier rejects it there). It makes an instruction 48 bytes
+  instead of 44, which costs the compiler on its own: a build of `50baf8c` with only the field
+  added reads Crypto's compiler at 2,060.1M against 2,049.5M (+0.5%).
+- **A type of its own, not `ref`.** A ref is held by the stack map scan; a slot list is no cell.
+  Hull intervals can make a `slots` value look live across a safepoint in a block laid out
+  between its definition and its use; it is then left out of the map, as an `i32` is, which is
+  right since no path that uses it crosses one.
+- **The facts the pass needs come from `ssa_shapes`.** The first loop of `analyze` (keys, recorded
+  shapes, FACT_HEDGED, FACT_KNOWN, atoms, adds) is now `ssa_shapes.forms`, and whether a field
+  access may call its helper is `Shapes.calls`, which the backend's needs and the pass both use,
+  so the two cannot disagree. `keyedRead` became `keyedAccess` (reads and stores).
+- **Nothing runs after the pass.** `ssa_simplify` would merge two `slots` of one object without
+  seeing what moved the list between them.
+- **`loadValue` writes last the word whose register is the base.** The slot list now dies at the
+  read, so the read's tag word can land in the list's own register.
+- **The repr line does not count `slots` values**: they stand for no value of the program.
+- **No block parameters at joins.** Where the blocks before a join each hold the object's list in
+  a different value, the join loads it again (below).
+
+**Measured** (release shells, the method above):
+
+| | head after (d), `50baf8c` | first version | this commit |
+| --- | ---: | ---: | ---: |
+| Richards optimized code over the run (`code:opt`) | 1,036.1M | 1,009.1M | 1,006.9M |
+| whole run (with `--jit-dump`) | 1,506.8M | | 1,498.4M |
+| JIT compiler (with `--jit-dump`) | 341.6M | | 358.6M |
+| function 9, per schedule-loop iteration | 246.9 | 240.3 | 239.8 |
+| of which slot list loads | 19.4 | 12.8 | 11.6 |
+| of which heap moves (the loads above among them) | 77.0 | 70.3 | 69.2 |
+| of which frame moves | 24.5 | 24.8 | 25.5 |
+
+The first version (dev shell, same optimized code) shared a list within a block and into a block
+with one way in, and took every field access that is not keyed for one that ends the lists; the
+commit adds the joins and the field accesses without a helper. Holding two or eight lists at a
+time instead of four reads 239.9 and 239.8. Opclass file:
+[`opclass-richards-r8-c1.txt`](opclass-richards-r8-c1.txt).
+
+So it bought 7.8 slot list loads an iteration of the 16.3 the bound suggested, 7.1 instructions
+net (the lists that now live longer cost about one frame move), 29.3M of optimized code over the
+run. Of the 11.6 loads left:
+
+- 4.2 at joins whose blocks before do not hold the same list. At bytecode 194 (1.0) both blocks
+  before loaded v4's list, each its own, which a block parameter of type `slots` could carry;
+  the others follow the dispatch, whose general arm calls, or an `equals` (its helper ends the
+  lists).
+- 3.4 at an object's first keyed access after a known method read of it (`v73` at bytecode 2 of
+  frame 2, `v92` of frame 3): the known read tests the shape and loads no list, so there is none
+  to reuse, though the bound counts them.
+- 3.0 at the start of a block entered with nothing: the loop header (v4's list, 1.0, entered by
+  the back edge) and objects read there for the first time.
+- 0.9 after reads that may take their helper, 0.3 after element reads. An element read of a
+  checked fast Array has no helper and could keep the lists (0.3).
+
+The compiler pays for the new instructions (Richards' function 9 gets 106 `slots`) and for the
+pass's `forms` and compaction: Crypto, DeltaBlue and Splay come out 0.2% slower in G3 than (d)
+was, Richards 0.7% and RayTrace 0.1% faster.
+
+### Check (full level; no engine file changed)
+
+| Check | Result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | pass, no warnings |
+| `silk test --timeout 900` in `jit` | 137 passed, 0 failed (3 new: `ssa_slots_tests`; the uncounted texts of `ssa_tests` and the am3 allocation of `x64_ra_tests` now show the `slots` values, the allocation with the same homes and spills) |
+| `baseline_scripts.py`, release shell | 82 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| memcheck, dev shell, `t102` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 3 runs, output equal to the release shell's and node's |
+| the eight `x20-<bench>.js` | all print `done` |
+| differential, the eight configurations, 1,500, seeds 86001 to 87500 | 1,500 agree; register backend in `opt` 9,469 compiles, `opt-eager` 14,660, `opt-stress` 19,940, `opt-reconcile` 14,656 |
+| flavours `fields,method,protos,aliases,hoists`, 500, seeds 87001 to 87500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 6,010 compiles |
+| G3 | every benchmark within 5% of M0 (below) |
+| interpreter budget, `scripts/check.py` | not run: no engine file changed |
+
+Script [`t102`](../../../../modules/jit/tests/baseline/t102.js): keyed reads and stores of one
+object with, between them, properties added to the same object through another name (which grows
+and reallocates its slot list) in line and in a called function, a setter and a getter that add
+properties, an element store, a join whose arms both read the object, and a loop that adds every
+fourth turn. Tests: `ssa_slots_tests` (one list serves reads and a store across a branch and its
+join; a call between, or an add to another object that may be the same one, makes the next access
+load its own; every keyed access and no other has the operand).
+
+**G3, by instruction count**, M0's shell `~/bin/sjs-m0-025179d` run beside this commit's on the
+same path in the same session; (d)'s column is from its own session:
+
+| benchmark | M0 | (d) `50baf8c` | this commit | against M0 | against (d) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| richards | 1,799,104,677 | 1,441,241,336 | 1,431,159,928 | -20.45% | -0.70% |
+| deltablue | 6,731,993,439 | 5,019,427,536 | 5,028,457,923 | -25.31% | +0.18% |
+| crypto | 25,289,744,767 | 13,979,599,119 | 14,013,197,136 | -44.59% | +0.24% |
+| raytrace | 21,115,632,327 | 21,596,562,757 | 21,572,285,932 | +2.16% | -0.11% |
+| earley-boyer | 19,389,694,366 | 20,277,986,869 | 20,278,492,821 | +4.58% | +0.00% |
+| regexp | 15,625,587,528 | 15,745,854,820 | 15,748,172,393 | +0.78% | +0.01% |
+| splay | 1,810,591,080 | 1,842,796,865 | 1,845,715,780 | +1.94% | +0.16% |
+| navier-stokes | 14,052,886,093 | 14,055,646,812 | 14,055,648,911 | +0.02% | +0.00% |
+
+Read side by side in this session with `--jit-dump` (`code:opt`, JIT compiler): DeltaBlue
+3,146.6M and 683.9M on `50baf8c`, 3,143.7M and 694.8M with this commit; Crypto 6,983.2M and
+2,049.5M, 6,988.6M and 2,076.6M (in Crypto's `am3` the list of `this.array` takes the register
+`this` was in, which is then read from its home once more per call).
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

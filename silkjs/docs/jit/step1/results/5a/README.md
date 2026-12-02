@@ -417,3 +417,7 @@ both, Splay optimizes 13 functions instead of 44, and 8 compiles are refused by 
 verifier ("operand or result types do not fit the instruction", before the backend), so its hot
 code runs in baseline code (`noteSiteShape`, `refillFieldKey`, `baselineGetField` +170M). Handed
 to the owners of 5b and F2; G3 fails on the branch until it is fixed.
+
+**After merging the R1 verification** (`0943299`, regexp engine files; rebuilt): the light check
+again, all pass (131 tests, 78 and 7 scripts, seed 96056, differential 500, seeds 100201 to
+100700, all agree; x20 runs print `done`); RegExp and Splay read the same counts as at `f4240a1`.

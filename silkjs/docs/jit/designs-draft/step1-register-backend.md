@@ -405,7 +405,15 @@ target (`Function.watches`); `placements` treats each as it treats a folded read
 `check.deps` after anything that can end a watch, before the read, with a copy of the read's
 exit). What can end a watch is a call, a step, or a store: a `put.field` of an inlined body
 steps nothing, but its helper writes into or adds to whatever object it is given, a watched
-prototype among them. `ssa_verify` takes a `check.deps` in code with binding dependencies or
+prototype among them. `watches` runs after `fold`, and a `check.deps` already there counts as
+a test: the two passes never place two tests where one reads the same byte. The register
+backend then judges every `check.deps` again with its stores' forms known
+(`ssa_consts.tests`): a `put.field` by a key or by the shapes its site recorded leaves on a
+miss and calls nothing, and cannot reach a watched prototype, since watching gives the
+prototype a shape of its own with a new version that no key or recorded shape names
+(`watchHolder`); only a store that takes the helper (`WRITE_GENERAL`) ends a watch there.
+A `check.deps` with no call, step or such store since the last test on every path to it
+lowers to nothing. `ssa_verify` takes a `check.deps` in code with binding dependencies or
 `Function.watches`. The code then has a validity byte and its entry tests it. A known method needs a validity byte: a
 compile made when none is left marks no target known (`candidates`), for either backend.
 

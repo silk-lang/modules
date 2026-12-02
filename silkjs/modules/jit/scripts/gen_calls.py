@@ -622,8 +622,8 @@ def run(cmd, timeout):
 STAT = re.compile(rb"optimized-register (\d+)")
 
 
-def check(args, seed):
-    src = Gen(seed).program()
+def check(args, seed, make):
+    src = make(seed).program()
     path = os.path.join(args.out, "c%d.js" % seed)
     with open(path, "w") as f:
         f.write(src)
@@ -648,7 +648,9 @@ def check(args, seed):
     return seed, bad, reg
 
 
-def main():
+def main(make=None, out="gen-calls-out"):
+    """Runs the generator `make` (Gen when None) from the command line; gen_watches.py runs its own."""
+    make = make or Gen
     ap = argparse.ArgumentParser()
     ap.add_argument("shell")
     ap.add_argument("--seed", type=int, default=1)
@@ -656,18 +658,18 @@ def main():
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--configs", default=",".join(CONFIGS))
     ap.add_argument("--timeout", type=float, default=60)
-    ap.add_argument("--out", default="gen-calls-out")
+    ap.add_argument("--out", default=out)
     ap.add_argument("--show", action="store_true")
     args = ap.parse_args()
     if args.show:
-        sys.stdout.write(Gen(args.seed).program())
+        sys.stdout.write(make(args.seed).program())
         return
     args.configs = args.configs.split(",")
     os.makedirs(args.out, exist_ok=True)
     failed = 0
     registers = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for seed, bad, reg in pool.map(lambda s: check(args, s), range(args.seed, args.seed + args.count)):
+        for seed, bad, reg in pool.map(lambda s: check(args, s, make), range(args.seed, args.seed + args.count)):
             registers += reg
             if bad:
                 failed += 1

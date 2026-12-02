@@ -372,8 +372,8 @@ Three changes, each leaving every byte of code the same:
 
 1. `x64_ra`: per block, the roots live where it starts, built once from the intervals (a root
    covers the starts of a run of blocks in the layout order, found by binary search);
-   `edgeMoves` and `jumpTo` walk that list (`coveringCount`, `coveringAt`) and `coversStart` is
-   gone. The liveness pass walks the set bits of the live set where it walked every value, and
+   `edgeMoves` and `jumpTo` walk that list (`coveringCount`, `coveringAt`), and `coversStart`
+   (which lane B's `knownArms` asks, merged after this commit) halves it. The liveness pass walks the set bits of the live set where it walked every value, and
    takes each header's loop end from one pass over the edges where it searched every block per
    block.
 2. `x64_ra.liveAcross` walks the roots by the start of their interval and stops at the position

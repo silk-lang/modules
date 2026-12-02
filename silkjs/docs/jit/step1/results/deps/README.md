@@ -151,3 +151,9 @@ What was run:
   - `gen_watches` 1500 programs (seeds 9301 to 10800): 0 failed (18493 register compiles).
   - `gen_calls` 300 programs: 0 failed.
   - `silk test` in jit: 145 passed, 0 failed.
+
+After merging the branch (step 5 R4, regexp source only), on the rebuilt shell (`sjs-vdeps2`):
+
+- baseline scripts: 85 scripts agree.
+- `gen_watches` 200 programs (seeds 11001 to 11200): 0 failed.
+- `silk test` in jit: 146 passed, 0 failed.

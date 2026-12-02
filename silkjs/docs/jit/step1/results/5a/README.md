@@ -257,7 +257,7 @@ engine itself reads 3,160,891,788 in increment CD's table and 3,160,710,726 here
 
 ## Verification
 
-1 December 2026, a separate worktree (`wt/verify-5a`) at `e05b2da` (the branch with M5a, the CD
+1 and 2 December 2026, a separate worktree (`wt/verify-5a`) at `e05b2da` (the branch with M5a, the CD
 verification and M4), fresh one-unit release builds of the shell and the engine and a dev build
 of the shell. A first verifier started here and was stopped when the lanes were reorganized; its
 fix and its logs were checked again and its runs that were cut off were run again.
@@ -363,3 +363,35 @@ seeds 95001 to 95500, all agree (register backend 1,174 compiles in `opt`). G3 o
 against M0's recorded counts: Richards -7.22%, DeltaBlue -20.48%, Crypto -44.04%, RayTrace
 -0.84%, EarleyBoyer +0.37%, RegExp +0.73% (R1's own reading is +0.73%), Splay +0.01%,
 NavierStokes +0.00%.
+
+**A second bug, outside 5a, found after merging Step 5 R2** (`c4ac276`): the differential's seed
+96056 crashed under `--jit-opt-stress=3` (SIGSEGV). Its program is one loop, `t === b` over a
+number that the stress exits turn into a double. The register allocator hinted a `value` block
+parameter's general register units with the register of the `box.f64` feeding it, by number,
+though that register was XMM5: the parameter got rbp, and the return read the frame through it.
+It reproduces on every shell from M4 (`a73ceff`) on and on none before (M5a's `04d6643`
+included), since increment 4 brought doubles into register code. Fixed here as 39b1c1a4 (a hint
+only from a unit of the same class), and in the meantime by the increment 4 verification
+(`f4cb1f3`) with the same change; the merge kept the branch's version of `x64_ra.silk` and this
+verification's tests: `x64_ra_tests`' property check now fails on a word in a register the
+allocator does not hand out for its class, `boxedDoublesHintNoGeneralRegister` (fourteen live
+doubles boxed into `value` parameters, which handed out rsp, rbp, r11, r12 and r13 before the
+fix), and script `t78.js` (the seed's program and a variant; it crashes the shells from M4 on
+under `--jit-opt-stress=3`). Checks on the shell with 39b1c1a4: `silk test` in `jit` 129 passed;
+`baseline_scripts.py` 58 scripts and `regexp_scripts.py` 7 agree; seed 96056 passes; differential
+over the eight configurations, 1,500 programs, seeds 96001 to 97500, timeout 60, all agree;
+`gen5a` 500 and `genproto2` 300 programs, none wrong; memcheck on a dev shell of the script,
+`t73.js` and `t75.js`, plain and both stress modes, 0 errors in 9 runs; G3 moved by less than
+0.01% on seven of eight against the R1 merge's shell, and Crypto (13,939.3M against
+14,127.8M) within its run-to-run variation.
+
+**After merging the increment 4 verification, the known-read fix and F3** (`70ad46f`, rebuilt):
+`silk check` in the four packages pass, `silk test` in `jit` 130 passed, `baseline_scripts.py`
+60 scripts and `regexp_scripts.py` 7 agree, seed 96056 passes, differential over the eight
+configurations, 500 programs, seeds 98001 to 98500, all agree (register backend 1,128 compiles
+in `opt`), the eight x20 runs print `done` (register / slots: richards 2 / 12, deltablue 21 /
+90, crypto 13 / 154, raytrace 17 / 118, earley-boyer 4 / 30, regexp 0 / 8, splay 2 / 42,
+navier-stokes 0 / 3). G3 against M0's recorded counts: Richards -9.28%, DeltaBlue -25.32%,
+Crypto -44.63%, RayTrace -0.84%, EarleyBoyer +0.37%, RegExp +0.74%, Splay +0.02%,
+NavierStokes +0.00%. The budget is not run again: this verification changes no engine file,
+and the merged engine is the branch's, whose budget F3 and its verification measured.

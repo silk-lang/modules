@@ -329,6 +329,7 @@ output to `ce23b53` on all 600 literal programs and the first 300 of the others.
 | differential, all eight configurations, `--count 500 --timeout 60`, seeds 91001 to 91500 | 500 agree, 0 mismatch; register backend 1,124 functions in `opt` |
 | `verify_regexp_intrinsics.py` (pinned QuickJS `7d1c13c`, fetched here) | PASS: 37 semantic cases, 11 allocation sweeps, zero ledgers |
 | `verify_regexp.py`, `verify_regexp_values.py` | 1,366 disagreements (1,320 metadata, 0 VM, 46 end-to-end) and 84,384 of 109,839, the counts R1 records (decision 9) |
+| after merging the branch (F3, the known-read fix and their verifications, `69220dd`), at `3a883ba`, rebuilt: `silk check` in the four packages, `js_regexp_native_tests`, `silk test` in `jit`, `baseline_scripts.py`, differential 500 over the eight configurations (seeds 92001 to 92500) | pass, no warnings; 6 passed; 129 passed; 59 scripts agree; 500 agree, 0 mismatch (register backend 1,000 functions in `opt`). The merge changed no regexp file, so the budget and G3 below stand |
 | Test262 RegExp subset | not run: the native runner has no build entry in the package and needs its own manifest; no matching code changed in this verification |
 
 **The headline numbers reproduce.** Interpreter budget (`v8bench.py --instructions`, both build

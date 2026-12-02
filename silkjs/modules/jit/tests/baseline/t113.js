@@ -61,3 +61,16 @@ out.push(sign(carried(arr, 65536, 40)), sign(carried(arr, -65536, 40)), sign(car
 // The tests the sign reads: a double -0 added to a -0 product, and a -0 product returned.
 out.push(sign(withDouble(0, -5, -0, 3)), sign(withDouble(-5, 0, 0, 3)), sign(returned(0, -5, 3)), sign(twice(0, -5, 3)));
 print(out.join(" "));
+
+// A product thrown: the catch reads its sign. An exit at the add (o.x a double) leaves the
+// sum on the stack, and the bytecode's next step is the throw.
+function thrown(a, b, o) {
+  for (var i = 0; i < 2; i++) {}
+  throw a * b + o.x;
+}
+for (var r = 0; r < 100; r++) try { thrown(3, 5, { x: 1 }); } catch (e) {}
+var caught = [];
+try { thrown(0, -5, { x: -0 }); } catch (e) { caught.push(sign(e)); }
+try { thrown(0, -5, { x: 0 }); } catch (e) { caught.push(sign(e)); }
+try { thrown(3, 5, { x: 0.5 }); } catch (e) { caught.push(sign(e)); }
+print("thrown " + caught.join(","));

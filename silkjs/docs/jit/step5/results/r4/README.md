@@ -45,7 +45,7 @@ on this machine as `~/bin/sjs-laneC-r4b`. R4 changes only `modules/jit`; the eng
 | `regexp_scripts.py` | 7 scripts in the four configurations: all agree |
 | `regexp_corpus.py` | 107,060 lines in the four configurations (with `--jit-regexp-check`): all agree, no trap |
 | corpus refusals (`--jit-regexp=1 --jit-stats`, one process) | 2,534 compiled; refused: `unsupported-wide` 1,624 (R5a), `literal` 153, `size` 8, `table-full` 9; no `unsupported-<op>` |
-| differential | DIFF |
+| differential | 1,500 programs (seeds 1 to 1,500) in `plain`, `observed`, `opt`, `regexp`, `regexp-check`, `regexp-off`, `node`: 0 mismatches, 43 reference-only; 200 programs of the `regexps` flavour (seeds 70001 to 70200, `--hot 30 --no-minimize`) in `plain`, `regexp`, `regexp-check`, `node`: 0 mismatches, 9 reference-only, and seed 70159 reported as a mismatch that is a timeout (below) |
 | interpreter budget | not run: R4 changes no engine path |
 | G3 against M0 | every benchmark within 5%; RegExp -1.07% (below) |
 
@@ -94,6 +94,29 @@ native code against
 All eight print `done`. RegExp falls 191M from R3's 15,609M: its programs with word boundaries,
 lookaheads and back references now run as native code. Crypto's count varies between runs by
 its compile count, as R0 and R3 noted.
+
+**After stacking on the pushed R3** (`8d1d708`, R3 merged with the branch at `d241361`; no
+conflict), the shell passes the type checks of `jit`, `jit/shell` and `jit/embed-smoke`,
+`silk test` in `jit` (143), `baseline_scripts.py` (81 scripts), `regexp_scripts.py` and the
+corpus in the four configurations, and G3 from the same directory:
+
+| benchmark | M0 (`025179d`) | R4 on `8d1d708` | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,763,212,466 | 1,405,284,167 | -20.30% |
+| deltablue | 6,684,639,549 | 4,973,879,920 | -25.59% |
+| crypto | 25,081,521,822 | 12,784,380,355 | -49.03% |
+| raytrace | 21,060,710,464 | 21,549,516,753 | +2.32% |
+| earley-boyer | 19,330,370,898 | 20,221,123,343 | +4.61% |
+| regexp | 15,583,885,735 | 15,098,096,829 | -3.12% |
+| splay | 1,773,529,495 | 1,805,264,237 | +1.79% |
+| navier-stokes | 14,016,975,112 | 14,017,811,815 | +0.01% |
+
+RegExp falls 193M from R3 merged (15,291M), as it fell 191M before merging.
+
+Seed 70159 is reported because `plain` and `regexp-check` (both of which run every match in the
+interpreter) reach the 60-second timeout while `regexp` finishes; run without a timeout, the
+interpreter takes 83 seconds on the loaded machine and prints exactly node's output, which is
+also `regexp`'s. Native code is faster on its backtracking, not different.
 
 ## Decisions
 

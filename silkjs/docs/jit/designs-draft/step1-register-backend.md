@@ -619,6 +619,55 @@ end, by the translator; the flag goes when the counted form goes):
 The ownership rules (consumed exactly once, predecessors agree, borrow roots) apply only to the
 counted form and are deleted with it.
 
+### 5.7 The `am3` analyses (increment 4x)
+
+Added 2 December 2026 with increment 4x. Increment 4 left `am3` at 113.7 instructions per inner
+iteration (114.7 after its verification's fix) against the gate's 48.0 and clang's 38.4. Of what
+is left, the plan names five analyses. Each runs on the uncounted form after `ssa_repr.finish`
+(the values are `i32` and `ref` by then) and before the backend, and each says why it is sound.
+
+**Element load reuse (`ssa_elements`).** A `get.elem a, i` of a fast Array (`ELEM_ARRAY`)
+whose block holds an earlier `get.elem a, i` of the same two values, with nothing between that
+can change an element, is the earlier one's value: its uses take that value, and the read and
+its exit go. What can change an element: a `put.elem` of any array (two arrays may be one), and
+anything that can run the program's code or a helper that writes arrays (a call, an
+instruction the slot backend may step, `ssa_calls.steppable`, every helper call). The test is a
+whitelist: only instructions known to write no element may stand between (arithmetic,
+compares, boxes and unboxes, constants, element and field reads, guards). In `am3`,
+`this_array[i]` is read twice in a row (`l` and `h`).
+
+**The store's old value (`ssa_elements`).** `put.elem a, v, i` loads the element it replaces
+to drop its count. When the block read `a[i]` earlier, the read's value was proven an Int (an
+`unbox.i32` of it that has passed), and nothing between can change an element, the replaced
+value is that Int: it holds no count, so the store loads nothing and tests nothing about it.
+The fact is a side table the backend reads (`Elements.oldInt`), as `ssa_shapes` hands its
+facts over. In `am3`, `w_array[j]` is read as an Int and stored at the same index.
+
+**Ranges (`ssa_range`).** An interval for every `i32` value of the function, from constants,
+`and.i32` with a non-negative constant (`[0, mask]`), `sar.i32` and `shr` by a constant, `shl`
+by a constant when the shifted interval fits, `add`, `sub` and `mul` when the exact result
+interval fits; block parameters, unboxes and everything else are the whole range (no
+widening, so no fixed point to reach). An `add.i32`, `sub.i32` or `mul.i32` whose exact
+interval fits in 32 bits cannot overflow; a `mul.i32` neither of whose operand intervals
+reaches below zero, or neither of which contains zero, cannot make -0. Such an instruction
+needs no exit: the pass marks it (`I32_PROVEN` in `k`) and drops its exit, which also shortens
+what the exit kept alive. The verifier accepts an `add`, `sub` or `mul` without an exit only
+when marked so; the templates make no test for it.
+
+**Truncation, not taken.** The plan also names truncation (a product whose every use ignores
+-0 needs no -0 test). The products of `am3` that may be -0 (`xh * l`, `h * xl`, `xh * h`) have
+only truncating uses in the SSA, but exits name them too, and the baseline code an exit resumes
+in may use the value in a way the optimized code pruned (a path the code left at). An exit
+would then hand baseline code +0 for a -0. Proving that safe needs the bytecode's own uses after
+each exit, which no pass reads today; the -0 tests stay.
+
+**Bounds and the elements pointer, not taken in this increment.** Hoisting the bounds test of
+`this_array[i]` and `w_array[j]` needs the loop's induction variables tied to its trip count
+(`i` and `j` step by one while `n` counts down to the exit) and the arrays' lengths proven
+unchanged by the loop's stores; hoisting the elements pointer needs the same proof for the
+elements' storage. Neither exists yet; what they would save is reported with the increment
+(`step1/results/4x`).
+
 ## 6. The register backend
 
 New files:

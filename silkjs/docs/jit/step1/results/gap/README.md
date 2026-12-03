@@ -727,6 +727,11 @@ is on; its row is not a reading of this change):
 | splay | 1,810,591,080 | 1,814,682,909 | +0.23% |
 | navier-stokes | 14,052,886,093 | 14,055,885,870 | +0.02% |
 
+Merged with the element-store temporaries and the counted-loop rule (`6bdff0e`), shell
+rebuilt, the light check again: `silk check` clean in the four packages, 156 tests passed, 97
+scripts agree at the three thresholds and both stress modes, the eight `x20` runs print `done`,
+and the differential on the eight configurations, 500, seeds 15,001 to 15,500, agrees.
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

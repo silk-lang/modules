@@ -135,3 +135,8 @@ No engine file changed, so the interpreter rule does not apply.
   modes; differential, 8 configurations x 500 (seed 94001), and the intloop, numloop,
   elements, writes and throws flavours x 500 (seed 94501): all agree; `gen_counted` and
   `gen_ranges`, 300 programs each (seed 47001): 0 failed.
+- After merging the branch (lane A's exit-only values in their home, `033d20eb`; shell rp6):
+  the am3 allocation golden regenerated (8 to 6 spills against the branch's); `silk test`
+  156 passed; 96 baseline scripts agree in all five modes; differential, 8 configurations x
+  500 (seed 95001): 500 agree; `gen_counted`, 300 programs (seed 48001): 0 failed. am3 76.1
+  an iteration; Richards code:opt 872,097,932 and function 9 207.1 an iteration.

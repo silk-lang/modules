@@ -651,6 +651,82 @@ packages, 156 tests passed, 96 scripts agree at the three thresholds and both st
 eight `x20` runs print `done`, and the differential on the eight configurations, 500, seeds
 12,001 to 12,500, agrees.
 
+## The 5b CD handover: the test on a call's return path
+
+5b left one `check.deps` in Richards' function 9 ([`../5b/README.md`](../5b/README.md), item 8):
+the scheduler's method call at bytecode 142 has three inlined arms and a general arm that
+calls, and the arms meet at a join. A call can end a watch, so `ssa_consts` put the test
+before the first instruction with an exit after the call, which was past the join (the known
+read at bytecode 194): every iteration ran it, though the general arm never runs in Richards.
+A test on the call's own path needs an exit with the state after the call, which the SSA does
+not have.
+
+It has one in the exit the join's path reaches. Where a block's last instruction that can end
+a watch is a call and the block ends in a `jump`, the test now goes before the jump
+(`ssa_consts.returns`). It copies the exit of the first instruction with an exit along the
+jumps, reached through instructions that change nothing an exit records (frames, constants,
+boxes, `retain`), with the jumps' arguments in place of the parameters of the blocks they
+enter (the call's result for the join's). The `release`s an inlined body makes as it returns
+on that path become the copy's drops, which `jitFrameExit` releases after the slots of the
+inlined bodies the exit leaves, as it does after the frame's own. A path that crosses anything
+else, or whose exit names a value made on the way or a value the path releases, keeps the
+test where it was. The join then starts tested, and the register backend's lowering (F2)
+drops the test there.
+
+Decision: the drops go on an exit that leaves inlined bodies part way, which the translator
+never makes. The runtime reads release entries after the inlined bodies' slots whatever the
+frames, so this needed no change there, and without it Richards' path (its exit is in the
+inlined frame 1) would keep its test.
+
+Measured on the pushed `033d20e`:
+
+| | `033d20e` | this commit |
+| --- | ---: | ---: |
+| Richards optimized code over the run (`code:opt`, breakdown.py, gate lines 650M/800M) | 873.3M | 865.7M |
+| function 9 over the run (opclass, per iteration x 3,830,889) | 794.3M | 786.6M |
+| function 9, per schedule-loop iteration (gate lines 152.0/187.0) | 207.3 | 205.3 |
+| `check.deps` an iteration, executions (instructions) | 1.00 (2.00) | 0.00 (0.00) |
+| JIT compiler (the compile cost measure) | 223.4M | 223.3M |
+
+Against their own lines, the `code:opt` total is still above 800M and function 9 per
+iteration is still above 187.0.
+
+Test: script [`t150`](../../../../modules/jit/tests/baseline/t150.js) (a method call with
+four inlined targets and a calling arm, in a function with no loop inlined into a loop and in
+a loop compiled again after a new receiver; the receiver only the calling arm runs rewrites
+the globals and replaces the methods that the code past the join reads as known, so the test
+before the arm's jump fails and the interpreter resumes past the join with the call's result;
+its output matches node).
+
+Checks on this commit:
+
+| check | result |
+| --- | --- |
+| `silk check` in `engine`, `jit`, `jit/shell`, `jit/embed-smoke` | clean |
+| `silk test --timeout 900` in `jit` | 156 passed, 0 failed |
+| `baseline_scripts.py`, release shell | 97 scripts at thresholds 1, 5, 60 and both stress modes: all agree |
+| memcheck, dev shell, `t79`, `t111` and `t150` at `--jit-opt=2 --jit-threshold=1`, plain and both stress modes | 0 errors in 9 runs, output equal across modes |
+| the eight `x20-<bench>.js` | all print `done` |
+| differential, the eight configurations, 1,500, seeds 13,001 to 14,500 | 1,500 agree; register backend in `opt` 9,356 compiles, `opt-eager` 14,480, `opt-stress` 19,811, `opt-reconcile` 14,455 |
+| flavours `constglobals,calls,frames,fields,loop`, 500, seeds 14,001 to 14,500, `plain,opt,opt-eager,opt-stress,opt-reconcile` | 500 agree; register backend in `opt` 4,765 compiles |
+| G3 | every benchmark within 5% of M0 (below) |
+| interpreter budget, `scripts/check.py` | not run: no engine file changed |
+
+**G3, by instruction count**, against the M0 readings above (Crypto's whole-run count moves by
+up to 1.9% between runs of one shell, from address-dependent work in the optimizer that lane C
+is on; its row is not a reading of this change):
+
+| benchmark | M0 | this commit | against M0 |
+| --- | ---: | ---: | ---: |
+| richards | 1,799,104,677 | 1,246,533,091 | -30.71% |
+| deltablue | 6,731,993,439 | 4,998,697,609 | -25.75% |
+| crypto | 25,289,744,767 | 11,877,806,699 | -53.03% |
+| raytrace | 21,115,632,327 | 21,065,596,628 | -0.24% |
+| earley-boyer | 19,389,694,366 | 19,508,315,678 | +0.61% |
+| regexp | 15,625,587,528 | 15,060,165,251 | -3.62% |
+| splay | 1,810,591,080 | 1,814,682,909 | +0.23% |
+| navier-stokes | 14,052,886,093 | 14,055,885,870 | +0.02% |
+
 ## Handovers
 
 - **Lane B (front end), the method values of a shape dispatch.** In function 9, `v108 = get.field

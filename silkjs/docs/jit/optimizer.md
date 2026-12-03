@@ -165,8 +165,12 @@ code made from a poll, as on-stack replacement would, must not start a watch the
 
 A cached field site (`get_field2`: method reads, reads through the prototype) has no key in the
 bytecode. The engine records, for each such site, the shapes its site cache entries were filled
-for: `SiteShapes` in a table the embedder lends (`CompiledTable.siteShapes`, 2,048 entries, lent
-only with the optimizer on), written where a cache miss fills an entry. An entry holds up to
+for: `SiteShapes` in a table the embedder lends (`CompiledTable.siteShapes`, 4,096 entries, lent
+only with the optimizer on), written wherever the engine fills a site's cache entry (the interpreter's reads and the
+helpers baseline and optimized code call). The
+table is open-addressed and never evicts: a site takes a free entry while fewer than half
+are held, so which sites are recorded, and what, does not depend on addresses
+(`step1/results/compile-determinism`). An entry holds up to
 four pairs: the receiver's shape version and slot for an own property, or the receiver's
 version and the holder's version and slot for a property of the direct prototype.
 

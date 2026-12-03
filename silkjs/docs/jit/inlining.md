@@ -22,10 +22,12 @@ target, from one of two sources:
   went with the compiled-entry tier in Step 1, increment 0: optimized code on the baseline
   frame takes its targets from the methods its `get_field2` sites read for the shapes they
   recorded (`jit_runtime.candidates`);
-- **the site cache**, for a `call_method` whose function operand is the value of a
-  `get_field2` of the same code, when the recording has nothing for the call: the
-  interpreter's cache entry for the `get_field2` is current (its site, a prototype key, the
-  runtime's shape epoch) and the slot it names holds a bytecode closure.
+- **the site's record**, for a `call_method` whose function operand is the value of a
+  `get_field2` of the same code: the shapes the `get_field2` recorded (`SiteShapes`, one to
+  four of them) name prototype slots, current at the runtime's shape epoch, that hold
+  bytecode closures. Never the interpreter's field cache: which site holds an entry of it
+  depends on where the bytecode lies, and the compile would depend on that too
+  (`step1/results/compile-determinism`).
 
 In both cases:
 
@@ -38,7 +40,7 @@ In both cases:
 - the body of a plain call does not read `this` (what it is depends on the callee's mode).
 
 The target is a snapshot taken when the caller is compiled (`jit_runtime.candidates`,
-`js_compiled_inline.methodTarget` and `plainTarget`). It is a hint. The code checks the
+`js_compiled_inline.methodTargets` and `plainTarget`). It is a hint. The code checks the
 callee's identity every time (section 3), so a wrong hint costs a deoptimization, never a
 wrong result.
 
@@ -50,7 +52,7 @@ inlined again: the next compilation makes an ordinary call there.
 
 `--jit-no-inline` turns all of it off. `--jit-dump` prints, per compilation, `jit: not
 inlined: <why>` for each call that stayed a call and `jit: no inline target: <why>` for
-each `get_field2` whose site cache named none.
+each `get_field2` whose record names none.
 
 ## 2. The SSA
 

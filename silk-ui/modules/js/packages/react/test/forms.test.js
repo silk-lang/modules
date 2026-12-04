@@ -435,3 +435,138 @@ test("checkbox indeterminate, radio groups + arrows, color, file, progress, mete
     host.remove();
   }
 });
+
+test("label activation toggles checkbox via for/containment, button controls, dynamic re-typing, and guards interactive descendants", async () => {
+  const host = createBox();
+  document.body.appendChild(host);
+  try {
+    // 1. <label for="agree"> checks <input id="agree" type="checkbox"> and fires click, input, change.
+    const cb = createElement("input", { type: "checkbox" });
+    cb.id = "agree";
+    const lbl = createElement("label");
+    lbl.htmlFor = "agree";
+    const lblText = core.createText("Agree");
+    lbl.appendChild(lblText);
+    const events = [];
+    for (const ev of ["click", "input", "change"]) {
+      cb.addEventListener(ev, () => events.push(ev));
+    }
+    host.append(lbl, cb);
+    mock.click(lblText.nodeId);
+    assert.equal(cb.checked, true);
+    assert.deepEqual(events, ["click", "input", "change"]);
+
+    // 2. <label> wrapping <button type="button" role="checkbox"> and htmlFor pointing to a button checkbox.
+    let wrappedClicks = 0;
+    let wrappedChecked = false;
+    function WrappedCheckbox() {
+      const [checked, setChecked] = useState(false);
+      wrappedChecked = checked;
+      return h(
+        "label",
+        null,
+        h("button", {
+          type: "button",
+          role: "checkbox",
+          "aria-checked": String(checked),
+          onClick: () => {
+            wrappedClicks++;
+            setChecked((v) => !v);
+          },
+        }),
+        h("span", null, "Save card"),
+      );
+    }
+    const rHost = createBox();
+    host.appendChild(rHost);
+    createRoot(rHost).render(h(WrappedCheckbox));
+    const reactLabel = rHost.firstChild;
+    const reactBtn = reactLabel.firstChild;
+    const reactSpanText = reactLabel.lastChild.firstChild;
+
+    // Clicking label caption toggles once via synthetic click on button.
+    mock.click(reactSpanText.nodeId);
+    await tick();
+    assert.equal(wrappedClicks, 1);
+    assert.equal(wrappedChecked, true);
+
+    // Clicking button directly toggles once (no double toggle from ancestor label).
+    mock.click(reactBtn.nodeId);
+    await tick();
+    assert.equal(wrappedClicks, 2);
+    assert.equal(wrappedChecked, false);
+
+    // <label htmlFor="btn-cb"> pointing to <button type="button" role="checkbox">.
+    let forBtnClicks = 0;
+    const forBtn = createElement("button");
+    forBtn.type = "button";
+    forBtn.id = "btn-cb";
+    forBtn.setAttribute("role", "checkbox");
+    forBtn.addEventListener("click", () => { forBtnClicks++; });
+    const forLbl = createElement("label");
+    forLbl.htmlFor = "btn-cb";
+    const forLblText = core.createText("Enable option");
+    forLbl.appendChild(forLblText);
+    host.append(forLbl, forBtn);
+    mock.click(forLblText.nodeId);
+    assert.equal(forBtnClicks, 1);
+
+    // 3. Dynamically re-typed input (`createElement("input"); el.type = "checkbox"`) registers CLICK listen bit (4) and toggles via label.
+    mock.take();
+    const dyn = createElement("input");
+    dyn.type = "checkbox";
+    const dynCalls = mock.take();
+    assert.ok(
+      dynCalls.some((c) => c[0] === "listen" && c[1] === dyn.nodeId && (c[2] & 4) !== 0),
+      "re-typed input registers LISTEN_CLICK bit",
+    );
+    const dynAttr = createElement("input");
+    mock.take();
+    dynAttr.setAttribute("type", "checkbox");
+    const dynAttrCalls = mock.take();
+    assert.ok(
+      dynAttrCalls.some((c) => c[0] === "listen" && c[1] === dynAttr.nodeId && (c[2] & 4) !== 0),
+      "setAttribute('type', 'checkbox') registers LISTEN_CLICK bit",
+    );
+    const dynLbl = createElement("label");
+    const dynText = core.createText("Dynamic");
+    dynLbl.append(dyn, dynText);
+    host.append(dynLbl);
+    mock.click(dynText.nodeId);
+    assert.equal(dyn.checked, true);
+
+    // 4. Interactive descendant (<a href>) inside <label>, preventDefault, and disabled control.
+    const linkCb = createElement("input", { type: "checkbox" });
+    const linkLbl = createElement("label");
+    const anchor = createElement("a");
+    anchor.setAttribute("href", "https://example.com");
+    const anchorText = core.createText("terms");
+    anchor.appendChild(anchorText);
+    const tailText = core.createText(" apply");
+    linkLbl.append(linkCb, anchor, tailText);
+    host.append(linkLbl);
+    mock.click(anchorText.nodeId);
+    assert.equal(linkCb.checked, false, "clicking link inside label does not toggle checkbox");
+
+    // preventDefault on label click cancels toggling.
+    const preventLbl = (e) => e.preventDefault();
+    linkLbl.addEventListener("click", preventLbl);
+    mock.click(tailText.nodeId);
+    assert.equal(linkCb.checked, false, "preventDefault on label prevents toggle");
+    linkLbl.removeEventListener("click", preventLbl);
+
+    // preventDefault on control click cancels toggling.
+    const preventCb = (e) => e.preventDefault();
+    linkCb.addEventListener("click", preventCb);
+    mock.click(tailText.nodeId);
+    assert.equal(linkCb.checked, false, "preventDefault on control prevents toggle");
+    linkCb.removeEventListener("click", preventCb);
+
+    // Disabled checkbox does not toggle when label is clicked.
+    linkCb.disabled = true;
+    mock.click(tailText.nodeId);
+    assert.equal(linkCb.checked, false, "disabled checkbox does not toggle");
+  } finally {
+    host.remove();
+  }
+});

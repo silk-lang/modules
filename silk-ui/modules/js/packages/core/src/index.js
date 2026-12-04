@@ -1613,8 +1613,10 @@ export class Input extends Node {
     super.setAttribute("type", String(value));
     if (next === "checkbox" || next === "radio") {
       native.attribute(this.nodeId, "role", next);
+      this._relisten();
     } else if (next === "button" || next === "submit" || next === "reset" || next === "image") {
       native.attribute(this.nodeId, "role", "button");
+      this._relisten();
     }
     syncValidationState(this);
   }
@@ -1987,8 +1989,10 @@ export class Input extends Node {
       this._inputType = next;
       if (next === "checkbox" || next === "radio") {
         native.attribute(this.nodeId, "role", next);
+        this._relisten();
       } else if (next === "button" || next === "submit" || next === "reset" || next === "image") {
         native.attribute(this.nodeId, "role", "button");
+        this._relisten();
       }
     }
     super.setAttribute(name, value);
@@ -5729,10 +5733,29 @@ export class FieldSetElement extends Node {
   }
 }
 
+function isInteractiveDescendant(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node._href) return true;
+  const tag = node._tag;
+  if (tag === "button" || tag === "select" || tag === "textarea" || tag === "label" || tag === "summary") return true;
+  if (tag === "input" && node.type !== "hidden") return true;
+  if ((tag === "audio" || tag === "video") && node.hasAttribute("controls")) return true;
+  return false;
+}
+
+function hasInteractiveBetween(target, label) {
+  for (let node = target; node && node !== label; node = node.parentNode) {
+    if (isInteractiveDescendant(node)) return true;
+  }
+  return false;
+}
+
 /**
  * `<label>`: associates a caption with a labelable form control via `for` or containment.
  */
 export class LabelElement extends Node {
+  #activating = false;
+
   constructor() {
     super("box");
     this._tag = "label";
@@ -5749,7 +5772,7 @@ export class LabelElement extends Node {
     const id = this.getAttribute("for");
     if (id !== null) {
       if (id === "") return null;
-      const target = findById(id);
+      const target = findByIdIn(rootOf(this), id);
       return isLabelable(target) ? target : null;
     }
     let found = null;
@@ -5764,14 +5787,17 @@ export class LabelElement extends Node {
     return c ? (c.form ?? null) : null;
   }
 
-  _activate() {
+  _activate(target = null) {
+    if (this.#activating) return true;
     const control = this.control;
     if (!control || isControlDisabled(control)) return false;
-    if (control instanceof CheckInput || control instanceof ButtonElement || control instanceof ButtonInput || control instanceof SelectElement) {
+    if (target && (control.contains(target) || hasInteractiveBetween(target, this))) return false;
+    this.#activating = true;
+    try {
       control.focus();
-      control._activate();
-    } else {
-      control.focus();
+      syntheticClick(control);
+    } finally {
+      this.#activating = false;
     }
     return true;
   }
@@ -6016,6 +6042,16 @@ function eachDescendant(node, visit) {
     visit(child);
     if (child.childNodes.length) eachDescendant(child, visit);
   }
+}
+
+function findByIdIn(root, id) {
+  if (!root || !id) return null;
+  if (root._elementId === id) return root;
+  let found = null;
+  eachDescendant(root, (node) => {
+    if (!found && node._elementId === id) found = node;
+  });
+  return found;
 }
 
 function findById(id) {
@@ -17199,7 +17235,7 @@ function syntheticClick(node) {
 // control, a summary opens its details, a submit button submits its form. True when one ran.
 function activate(target) {
   for (let node = target; node; node = node.parentNode) {
-    if (node._activate) return node._activate() !== false;
+    if (node._activate) return node._activate(target) !== false;
     if (node._href) return false;
   }
   return false;

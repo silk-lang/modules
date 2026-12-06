@@ -28,6 +28,8 @@ Pad edits one note. It has a menu bar, opens and saves files through the system'
 | `Shell.saveFile(title, name)` | Opens a save dialog and returns `Option<String>` when it closes |
 | `Shell.openFileDialog(dialog)` / `Shell.saveFileDialog(dialog)` | Opens customized `FileDialog` variants |
 | `Shell.copy(text)`, `Shell.paste()` | Writes and reads the clipboard |
+| `Shell.copyItem(text, html)` | Copies text with an HTML form of it, for programs that paste rich text |
+| `Shell.copyImage(png, text, html)` | Copies a PNG picture, with text and HTML for programs that take no picture |
 | `Shell.dark()` | Whether the system asks for a dark appearance |
 | `Shell.quit()` | Closes the window and ends the app |
 | `Shell.setTray(tray)`, `Shell.removeTray()` | Shows an icon in the system tray, or takes it away |

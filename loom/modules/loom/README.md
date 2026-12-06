@@ -230,8 +230,8 @@ fn main() -> i32 {
 - `Window`: the title and size, `font`, `image`, `icon`, `lowLatency`, `uninspected`. `open` is
   `show` with the failures typed instead of printed.
 - `Shell` (a service, so commands call `run Shell.copy(text)`): `setTitle`, `setSize`,
-  `minimize`, `toggleFullScreen`, `quit`, `copy`, `paste`, `dark`, `setMenu(Menu)`, `openFile`
-  and `saveFile`. `window.shell()` is the real one; `ShellLog` writes down what was asked, for
+  `minimize`, `toggleFullScreen`, `quit`, `copy`, `copyItem` (text and HTML), `copyImage` (a PNG
+  picture), `paste`, `dark`, `setMenu(Menu)`, `openFile` and `saveFile`. `window.shell()` is the real one; `ShellLog` writes down what was asked, for
   tests.
 - Subscriptions for what the window says: `menuAction`, `files` (a closed dialog),
   `appearance`, `windowFocus` and `closeRequested`. A program that subscribes to
